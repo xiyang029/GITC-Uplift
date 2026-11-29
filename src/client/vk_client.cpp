@@ -473,26 +473,26 @@ bool VkClient::RunCpuOrdered(vk::GameHost& host, const vk::ImageInfo& back_buffe
   return true;
 }
 
-MaskCopy VkClient::CopyMask(vk::GameHost& host, const vk::ImageInfo& mask, NrLink& link) {
-  if (!latch_.empty()) return {};
-  if (fenced_ && to11_vk_ == VK_NULL_HANDLE) return {};
-  if (in_flight_ || (pending_out_ != 0u && interop_.Counter(to11_vk_) < pending_out_)) return {.busy = true};
+void VkClient::CopyMask(vk::GameHost& host, const vk::ImageInfo& mask, NrLink& link) {
+  if (!latch_.empty()) return;
+  if (fenced_ && to11_vk_ == VK_NULL_HANDLE) return;
+  if (in_flight_ || (pending_out_ != 0u && interop_.Counter(to11_vk_) < pending_out_)) return;
   const std::optional<color::MaskFormatInfo> format = color::DescribeMaskFormat(mask.format);
   if (!format || mask.samples != 1u || vk::VkFormatOf(format->view_format) == VK_FORMAT_UNDEFINED) {
     ReleaseMask(host);
-    return {.unsupported = true};
+    return;
   }
-  if (mask.image == VK_NULL_HANDLE || !host.Valid()) return {};
+  if (mask.image == VK_NULL_HANDLE || !host.Valid()) return;
   // Shared in the typed view format; the source keeps its own (a sRGB RGBA8 mask copies as raw texels).
   if (mask_.vulkan.image == VK_NULL_HANDLE || mask_.size != mask.size || mask_.format != format->view_format) {
     ReleaseMask(host);
-    if (mask_failure_ && mask_failure_->Matches(mask.size, format->view_format)) return {};
+    if (mask_failure_ && mask_failure_->Matches(mask.size, format->view_format)) return;
     const ipc::Share share = {.width = mask.size.width, .height = mask.size.height, .dxgi_format = static_cast<uint32_t>(format->view_format)};
     mask_ask_ = {.size = mask.size, .format = format->view_format};
     const std::optional<ipc::Reply> shared = link.Share(ipc::RequestKind::SHARE_MASK, share);
     if (!shared) {
       in_flight_ = true;  // late: the handle arrives with a later reply
-      return {.busy = true};
+      return;
     }
     HANDLE handle = nullptr;
     std::string failure = "the helper refused";
@@ -506,13 +506,12 @@ MaskCopy VkClient::CopyMask(vk::GameHost& host, const vk::ImageInfo& mask, NrLin
       mask_failure_ = ShareFailure{.size = mask.size, .format = format->view_format, .cause = failure};
       nr::Logf(nr::LogLevel::WARN, "UPLIFT_MASK could not be shared with Uplift's helper (DXGI_FORMAT {}, {})", static_cast<int>(format->view_format),
                failure);
-      return {};
+      return;
     }
     mask_failure_.reset();
   }
   vk::RecordMaskCopy(host, mask.image, mask_.vulkan.image);
   mask_fresh_ = true;
-  return {.size = mask.size};
 }
 
 bool VkClient::FreeRetired(vk::GameHost& host) {

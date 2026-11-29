@@ -36,7 +36,9 @@ std::optional<bool> ParseBoolSetting(std::string_view text) {
   return std::nullopt;
 }
 
-std::errc ApplySettingText(Settings& settings, const SettingDescriptor& descriptor, std::string_view text) {
+namespace {
+
+std::errc ApplySettingTextImpl(Settings& settings, const SettingDescriptor& descriptor, std::string_view text, bool migrate) {
   if (descriptor.kind == SettingKind::TEXT) {
     descriptor.set_text(settings, text);
     return {};
@@ -57,9 +59,20 @@ std::errc ApplySettingText(Settings& settings, const SettingDescriptor& descript
     if (error != std::errc{} || end != text.data() + text.size()) return std::errc::invalid_argument;
     value = parsed;
   }
-  if (!InRange(descriptor, value)) return std::errc::result_out_of_range;
+  if (!InRange(descriptor, value)) {
+    constexpr double LEGACY_LOOK_MAX = 10.0;
+    if (!migrate || (descriptor.flags & setting_flags::CLAMP_LEGACY_LOOK) == 0u
+        || value <= descriptor.max || value > LEGACY_LOOK_MAX) return std::errc::result_out_of_range;
+    value = descriptor.max;
+  }
   descriptor.set(settings, value);
   return {};
+}
+
+}  // namespace
+
+std::errc ApplySettingText(Settings& settings, const SettingDescriptor& descriptor, std::string_view text) {
+  return ApplySettingTextImpl(settings, descriptor, text, false);
 }
 
 Settings LoadSettings(const ConfigStore& store, std::vector<std::string>* warnings) {
@@ -74,7 +87,7 @@ Settings LoadSettings(const ConfigStore& store, std::vector<std::string>* warnin
   for (const SettingDescriptor& descriptor : SettingsSchema()) {
     std::optional<std::string> text = store.Get(descriptor.key);
     if (!text) continue;
-    const auto error = ApplySettingText(settings, descriptor, *text);
+    const auto error = ApplySettingTextImpl(settings, descriptor, *text, true);
     if (warnings != nullptr && error != std::errc{}) {
       rejected.push_back({&descriptor, std::move(*text), error});
     }

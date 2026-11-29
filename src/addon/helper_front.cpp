@@ -396,7 +396,6 @@ void HelperFront::Present(HelperDevice& entry, const HelperFrame& frame, Microso
   const bool early = frame.early_marker.Rendered() && frame.early_marker.technique == frame.marker;
   ipc::Frame wire = {
       .settings_generation = settings_generation_,
-      .drag_bits = ipc::DragBits(frame.overlay->drag),
       .marker_expected = (!early && frame.marker.handle != 0u ? 1u : 0u),
       .nr_allowed = (frame.nr_allowed ? 1u : 0u),
       .unreported_point = static_cast<uint32_t>(entry.unreported_point),
@@ -414,15 +413,10 @@ void HelperFront::Present(HelperDevice& entry, const HelperFrame& frame, Microso
         (frame.runtime != nullptr && frame.runtime->get_effects_state())
             ? frame.runtime->find_texture_variable(nullptr, uplift::text::UPLIFT_MASK_TEXTURE)
             : api::effect_texture_variable{0u};
-    const bool mask_declared = mask_variable.handle != 0u;
-    mask_running = mask_declared && MaskEffectRunning(frame.runtime, mask_variable);
+    mask_running = mask_variable.handle != 0u && MaskEffectRunning(frame.runtime, mask_variable);
     if (!mask_running) {
       entry.ReleaseMask(hosts.Pointers());
-      entry.mask_note = mask_declared ? "NR mask: the UPLIFT_MASK effect is off" : "NR mask: no effect writes UPLIFT_MASK";
     }
-  } else {
-    entry.mask_note = (d3d10 ? "NR mask: not available on this Direct3D 10 device (no fences)"
-                             : "NR mask: not available on this Direct3D 11 device (no fences)");
   }
   wire.mask_running = (mask_running ? 1u : 0u);
   if (frame.now - entry.last_memory_query >= MEMORY_PERIOD) {
@@ -578,14 +572,13 @@ void HelperFront::Technique(HelperDevice& device, api::effect_runtime* runtime, 
 
 void HelperFront::FinishEffects(HelperDevice& device, api::effect_runtime* runtime) {
   // This frame's UPLIFT_MASK, copied now that the effects have run, into the shared mask the next
-  // RUN hands to NR. Direct3D 9, and 10 and 11 with fences (the note is set in the present event otherwise).
+  // RUN hands to NR.
   if (!device.SharesImages()) return;
   const api::effect_texture_variable variable = runtime->find_texture_variable(nullptr, uplift::text::UPLIFT_MASK_TEXTURE);
   if (variable.handle == 0u) return;
   Hosts hosts = HostsOf(device, runtime->get_device(), runtime->get_command_queue());  // OpenGL: no present queue in an effect event
   if (!MaskEffectRunning(runtime, variable)) {
     device.ReleaseMask(hosts.Pointers());
-    device.mask_note = "NR mask: the UPLIFT_MASK effect is off";
     return;
   }
   api::resource_view view = {0u};
@@ -594,33 +587,19 @@ void HelperFront::FinishEffects(HelperDevice& device, api::effect_runtime* runti
   if (view.handle == 0u) return;
   const api::resource mask = runtime->get_device()->get_resource_from_view(view);
   if (mask.handle == 0u || !remote_) return;
-  if (remote_->LastStatus().session_state != static_cast<uint32_t>(nr::SessionState::ACTIVE)) {
-    device.mask_note = "NR mask: waiting for NR to run";
-    return;
-  }
-  client::MaskCopy copied;
+  if (remote_->LastStatus().session_state != static_cast<uint32_t>(nr::SessionState::ACTIVE)) return;
   if (device.vulkan) {
-    copied = device.vulkan->CopyMask(*hosts.Vulkan(), VulkanImageInfo(runtime->get_device(), mask), *remote_);
+    device.vulkan->CopyMask(*hosts.Vulkan(), VulkanImageInfo(runtime->get_device(), mask), *remote_);
   } else if (device.gl) {
-    copied = device.gl->CopyMask(*hosts.opengl, GlImageInfo(runtime->get_device(), mask), *remote_);
+    device.gl->CopyMask(*hosts.opengl, GlImageInfo(runtime->get_device(), mask), *remote_);
   } else if (device.d3d12) {
-    copied = device.d3d12->CopyMask(*hosts.d3d12, AsNative<ID3D12Resource>(mask.handle), *remote_);
+    device.d3d12->CopyMask(*hosts.d3d12, AsNative<ID3D12Resource>(mask.handle), *remote_);
   } else if (device.d3d9) {
-    copied = device.d3d9->CopyMask(AsNative<IDirect3DTexture9>(mask.handle), *remote_);
+    device.d3d9->CopyMask(AsNative<IDirect3DTexture9>(mask.handle), *remote_);
   } else if (device.d3d10) {
-    copied = device.d3d10->CopyMask(AsNative<ID3D10Resource>(mask.handle), *remote_);
+    device.d3d10->CopyMask(AsNative<ID3D10Resource>(mask.handle), *remote_);
   } else {
-    copied = device.d3d11->CopyMask(AsNative<ID3D11Resource>(mask.handle), *remote_);
-  }
-  if (copied.size) {
-    device.mask_note = std::format("NR mask: UPLIFT_MASK ({}x{})", copied.size->width, copied.size->height);
-  } else if (copied.unsupported) {
-    device.mask_note = (device.d3d9 ? std::format("NR mask: UPLIFT_MASK's format is not supported on Direct3D 9 (D3DFMT {})", copied.d3d9_format)
-                                    : std::string("NR mask: UPLIFT_MASK's format is not supported"));
-  } else if (copied.relay_failed) {
-    device.mask_note = "NR mask: UPLIFT_MASK could not be shared with Uplift's relay device";  // Direct3D 10 keyed share
-  } else if (!copied.busy) {
-    device.mask_note = "NR mask: UPLIFT_MASK could not be shared with Uplift's helper";
+    (void)device.d3d11->CopyMask(AsNative<ID3D11Resource>(mask.handle), *remote_);
   }
 }
 
@@ -760,11 +739,8 @@ void HelperFront::Overlay(api::device* game_device, const HelperDevice* device, 
     view->status_line = std::string(ipc::TextOf(status->status_line));
     for (size_t i = 0; i < view->pass_models.size(); ++i) view->pass_models[i] = {static_cast<nr::RecordedNetwork>(status->models[i].network), status->models[i].style};
     view->output_size = {status->frame_width, status->frame_height};
-    view->output_space = device->output_space;
-    view->lumenite_motion = device->uplift_mv_lumenite;
     view->legacy_runtime = status->legacy_runtime != 0u;
     view->ui_correction_note = std::string(ipc::TextOf(status->ui_correction_note));
-    view->mask_note = device->mask_note;
     view->intermediate_bytes = status->intermediate_bytes;
     if (status->has_runtime_bytes != 0u) {
       view->runtime_bytes = status->runtime_bytes;

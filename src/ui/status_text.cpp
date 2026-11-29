@@ -512,24 +512,23 @@ std::string FormatDlssLive(const std::string& mode_name, const std::string& pres
     if (mode_name.empty()) return {};
     line = std::format("DLSS: {}", named);
   } else {
-    line = std::format("DLSS: {} (preset {})", named, preset_name);
+    line = std::format("DLSS: {} (selected preset {})", named, preset_name);
   }
   if (sized) line += std::format(" {}x{} -> {}x{}", render_width, render_height, output_width, output_height);
-  // The sizes are a plain suffix rather than a format field: Localize matches the sentence, and a
-  // placeholder at the very end would swallow any trailing text.
+  // Localize has patterns both with and without the size suffix, so the selection stays translated
+  // when the game has supplied dimensions.
   return line;
 }
 
 std::string FormatRrLive(const std::string& preset_name) {
   if (preset_name.empty()) return {};
-  return std::format("Ray Reconstruction: preset {}", preset_name);
+  return std::format("Ray Reconstruction: selected preset {}", preset_name);
 }
 
-std::string FormatFgPresetLive(const std::string& preset_name, bool live_switch, bool pending_drain) {
+std::string FormatFgPresetLive(const std::string& preset_name, bool pending_drain) {
   if (preset_name.empty()) return {};
-  if (pending_drain) return std::format("Frame generation model: switching to {} (one frame off)", preset_name);
-  if (live_switch) return std::format("Frame generation model: {} (applied live)", preset_name);
-  return std::format("Frame generation model: {} (next start: no Streamline)", preset_name);
+  if (pending_drain) return std::format("Frame generation model: selected {} (switch in progress)", preset_name);
+  return std::format("Frame generation model: selected {}", preset_name);
 }
 
 std::string FormatMultiplierLive(bool dynamic, uint32_t multiplier, bool panel_multiplier, uint32_t panel_choice) {
@@ -602,13 +601,21 @@ std::string FormatDynamicMfgLive(const DynamicMfgFacts& facts) {
   return "Dynamic MFG: applies at the next call";
 }
 
-std::string FormatReflexLive(bool known, uint32_t mode, uint32_t fps_cap) {
-  // A game submits SetSleepMode once at startup on most engines, so this must not expire: it says what
-  // the driver holds, not what happened this second. "None seen" is itself the answer for a game without
-  // Reflex, and that is worth showing.
-  if (!known) return "Reflex: no call seen (the game does not use it)";
-  // Mode 0 turns Reflex off and the driver then ignores the interval; reporting it as a cap printed
-  // "off, cap 60 FPS" -- two statements that cannot both be true.
+std::string FormatReflexLive(bool known, uint32_t mode, uint32_t fps_cap, bool software_cap, bool rejected, bool unavailable,
+                             bool software_before_frame_generation) {
+  if (software_cap) {
+    const auto cap = software_before_frame_generation ? std::format("Software cap (real frames): {} FPS", fps_cap)
+                                                      : std::format("Software FPS cap: {} FPS", fps_cap);
+    if (!known) return cap;
+    // Mode and pacing are independent: show only the native mode actually accepted by the driver.
+    const auto native = FormatReflexLive(true, mode, 0u, false, false, false, false);
+    return native + '\n' + cap;
+  }
+  if (unavailable) return "Reflex: native settings unavailable";
+  if (rejected && fps_cap != 0u) return std::format("Reflex: cap change refused (last accepted {} FPS)", fps_cap);
+  if (rejected) return "Reflex: driver refused the requested settings";
+  if (!known) return "Reflex: no settings observed";
+  if (mode == 0u && fps_cap != 0u) return std::format("Reflex: off, cap {} FPS", fps_cap);
   if (mode == 0u) return "Reflex: off";
   if (fps_cap == 0u) return (mode == 2u ? "Reflex: on + boost" : "Reflex: on");
   return std::format("Reflex: {}, cap {} FPS", (mode == 2u ? "on + boost" : "on"), fps_cap);
@@ -627,7 +634,7 @@ std::string_view KeepFacesUnavailable(const KeepFacesFacts& facts) {
 
 std::string_view BeforeFgUnavailable(const BeforeFgFacts& facts) {
   if (!facts.api_supported) return BEFORE_FG_API_REASON;
-  if (!facts.hooks_installed) return text::BeforeFgNoteInfo(text::BeforeFgNote::HOOKS_UNAVAILABLE).line;
+  if (!facts.hooks_installed) return text::BeforeFgNoteLine(text::BeforeFgNote::HOOKS_UNAVAILABLE);
   if (!facts.streamline_loaded) return BEFORE_FG_NO_STREAMLINE_REASON;
   if (!facts.frame_generation_running) return BEFORE_FG_FG_OFF_REASON;
   return {};
@@ -734,7 +741,7 @@ StatusCard BuildStatusCard(const CardFacts& facts) {
       return card(CardStage::PLACEMENT, "NR after DLSS is off", facts.placement_note,
                   {"The device was removed soon after NR ran inside the game's frame.",
                    "Clear the latch to try again from the next start."},
-                  CardButton::CLEAR_LATCH);
+                  CardButton::NONE);
     }
     return card(CardStage::PLACEMENT, "Waiting", facts.placement_note, {}, CardButton::NONE);
   }

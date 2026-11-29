@@ -62,6 +62,7 @@ class DlssSwap {
     const void* device = nullptr;
     NVSDK_NGX_Handle* handle = nullptr;        // null while the last create failed (or none yet)
     ngx_hooks::SrOverrides applied;            // the choices `handle` was created with
+    ngx_hooks::SrOverrides refused;            // only this failed choice waits for `retry_at`
     bool failed = false;                       // the last create failed: backed off until `retry_at`
     uint64_t retry_at = 0u;
   };

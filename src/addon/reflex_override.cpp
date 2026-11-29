@@ -1,286 +1,337 @@
 #include "addon/reflex_override.hpp"
 
+#include <d3d11.h>
+#include <d3d12.h>
 #include <MinHook.h>
+#include <wrl/client.h>
 
+#include <array>
 #include <atomic>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 
-#include "addon/nvapi_query.hpp"
+#include "addon/reflex_limiter.hpp"
 #include "ngx_hooks/minhook_once.hpp"
 #include "nr/log.hpp"
 
 namespace uplift::addon::reflex {
 namespace {
 
-using SetSleepModeFn = nvapi::Status(__cdecl*)(IUnknown*, nvapi::SleepModeParams*);
+using SetSleepModeFn = decltype(&NvAPI_D3D_SetSleepMode);
+using Microsoft::WRL::ComPtr;
 
-std::atomic<uint32_t> g_desired_mode{0u};  // ReflexModeOverride; 0 = follow the game
-std::atomic<uint32_t> g_desired_cap_fps{0u};  // 0 = leave the game's own limiter alone
+std::atomic<uint32_t> g_choices{0u};  // mode in low 2 bits, cap above; publish the pair together
 std::atomic<SetSleepModeFn> g_original{nullptr};
+std::atomic<uint32_t> g_install{0u};  // not started, hooking, hooked, failed
 
-// 1e6 / fps, rounded to nearest: a cap of N FPS is an interval of 1e6/N microseconds. Rounding
-// down would overrun the cap, so round to nearest like MFGAdaUnlock's TargetFpsToFrameLimitUs.
-uint32_t CapToIntervalUs(uint32_t fps) {
-  if (fps == 0u) return 0u;
-  return static_cast<uint32_t>((1'000'000ull + fps / 2ull) / fps);
-}
+// Serialize native calls with replay so a panel refresh cannot undo a newer game request.
+std::mutex g_device_mutex;
+struct NativeTrace {
+  struct Attempt {
+    uint32_t mode = 0u;
+    uint32_t boost = 0u;
+    uint32_t interval = 0u;
+    nvapi::Status result = nvapi::kOk;
+  };
+  using Refusal = std::array<std::optional<nvapi::Status>, 3>;
+  std::array<Attempt, 3> attempts{};
+  size_t count = 0u;
 
-// NV_SET_SLEEP_MODE_PARAMS_V1 has one official spelling (nvapi_query.hpp): NvBool is one byte, so
-// the structure is 44 bytes and a caller's version reads 0x1002c. Anything else passes through
-// untouched rather than being written by guesswork about a layout this project has never seen.
-bool KnownSleepModeVersion(uint32_t version) {
-  return (version & 0xffff0000u) != 0u && (version & 0xffffu) == sizeof(nvapi::SleepModeParams);
-}
-
-// Applies the panel's choices to a params block, leaving every field the override does not own as
-// it was. False means no choice is active and the block is the game's own; the detour hands that
-// one straight through, while a live refresh submits it either way (that is how a cleared cap or
-// mode returns the game's values to the driver).
-bool ApplyPanelChoices(nvapi::SleepModeParams* params, uint32_t mode, uint32_t cap_us) {
-  const bool rewrite_mode = mode != static_cast<uint32_t>(ReflexModeOverride::GAME);
-  if (rewrite_mode) {
-    params->bLowLatencyMode = (mode == static_cast<uint32_t>(ReflexModeOverride::ON)
-                               || mode == static_cast<uint32_t>(ReflexModeOverride::BOOST))
-                                  ? 1u
-                                  : 0u;  // OFF
-    params->bLowLatencyBoost = mode == static_cast<uint32_t>(ReflexModeOverride::BOOST) ? 1u
-                               : mode == static_cast<uint32_t>(ReflexModeOverride::OFF) ? 0u
-                                                                                       : params->bLowLatencyBoost;
+  nvapi::Status Submit(SetSleepModeFn original, IUnknown* device, nvapi::SleepModeParams* params) {
+    auto& attempt = attempts[count++];  // override, mode only, then game packet
+    attempt = {params->bLowLatencyMode, params->bLowLatencyBoost, params->minimumIntervalUs};
+    return attempt.result = original ? original(device, params) : nvapi::kUnavailable;
   }
-  // Only ever tighten: the stricter (larger) interval wins, so the game's own limiter is safe.
-  const uint32_t native_interval = params->minimumIntervalUs;
-  const uint32_t limit_us = cap_us == 0u || native_interval > cap_us ? native_interval : cap_us;
-  const bool rewrite_limit = limit_us != native_interval;
-  if (rewrite_limit) params->minimumIntervalUs = limit_us;
-  return rewrite_mode || rewrite_limit;
+
+  bool RefusalChanged(std::optional<Refusal>& previous) const {
+    if (attempts[0].result == nvapi::kOk) return std::exchange(previous, std::nullopt).has_value();
+    // A game may change its interval every frame without changing the driver outcome.
+    Refusal outcome{};
+    for (size_t i = 0; i < count; ++i) outcome[i] = attempts[i].result;
+    if (previous == outcome) return false;
+    previous = outcome;
+    return true;
+  }
+
+  void LogFallbacks(IUnknown* identity) const {
+    for (size_t i = 1; i < count; ++i) {
+      const auto& attempt = attempts[i];
+      nr::Logf(nr::LogLevel::INFO, "reflex: SetSleepMode fallback #{} on device {}: mode {} boost {} interval {} us -> {}",
+               i, static_cast<void*>(identity), attempt.mode, attempt.boost, attempt.interval, static_cast<int32_t>(attempt.result));
+    }
+  }
+};
+
+struct DeviceState {
+  DeviceLimiter limiter;
+  std::optional<NativeTrace::Refusal> game_refusal;
+  std::optional<NativeTrace::Refusal> replay_refusal;
+  bool logged_native = false;
+};
+// Only presenting devices known to ReShade use this software-only cache. Native packets must
+// outlive neither an unobserved device nor its COM address.
+std::unordered_map<IUnknown*, DeviceLimiter> g_software_devices;
+constexpr GUID REFLEX_STATE_ID = {0x71839410,0x24ef,0x4d2d,{0xb4,0x55,0xf9,0x82,0xfc,0x33,0xc0,0x09}};
+
+class DeviceAttachment final : public IUnknown {
+ public:
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (iid != __uuidof(IUnknown)) return E_NOINTERFACE;
+    *out = static_cast<IUnknown*>(this);
+    AddRef();
+    return S_OK;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    const ULONG refs = --refs_;
+    if (refs == 0u) delete this;
+    return refs;
+  }
+  const std::shared_ptr<DeviceState> state = std::make_shared<DeviceState>();
+ private:
+  std::atomic<ULONG> refs_{1u};
+};
+
+template<class D3DDevice>
+std::shared_ptr<DeviceState> AttachedState(D3DDevice& device, bool create) {
+  ComPtr<IUnknown> existing;
+  UINT size = sizeof(IUnknown*);
+  if (SUCCEEDED(device.GetPrivateData(REFLEX_STATE_ID, &size, existing.GetAddressOf())) && existing) {
+    return static_cast<DeviceAttachment&>(*existing.Get()).state;
+  }
+  if (!create) return {};
+  ComPtr<DeviceAttachment> attachment;
+  attachment.Attach(new DeviceAttachment());
+  if (FAILED(device.SetPrivateDataInterface(REFLEX_STATE_ID, attachment.Get()))) return {};
+  return attachment->state;
 }
 
-// The cached game submission: the device and the game's own params from the last observed call,
-// for a live panel change to re-submit (SetSleepMode is a driver call, not a render submit; the
-// replay goes through the trampoline from the add-on's Present poll).
-std::atomic<IUnknown*> g_seen_device{nullptr};
-std::atomic<uint32_t> g_seen_version{0u};
-nvapi::SleepModeParams g_seen_params{};  // written only inside the detour (the game's calling thread)
-std::atomic<bool> g_refresh_pending{false};
-// What the driver last accepted, for the panel's live row: 0 = nothing submitted yet, else the accepted
-// low-latency mode (0 off, 1 on, 2 boost) and minimum interval in microseconds.
-std::atomic<uint32_t> g_live_mode{UINT32_MAX};
-std::atomic<uint32_t> g_live_interval_us{0u};
+// Called under g_device_mutex. Only the installed, pinned detour creates these COM objects.
+std::shared_ptr<DeviceState> NativeState(IUnknown* device, bool create = false) {
+  ComPtr<ID3D11Device> d3d11;
+  if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&d3d11)))) return AttachedState(*d3d11.Get(), create);
+  ComPtr<ID3D12Device> d3d12;
+  if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&d3d12)))) return AttachedState(*d3d12.Get(), create);
+  return {};
+}
 
-// The values the driver holds, recorded by every call that actually reached it (the game's detour and the
-// panel's live refresh), so the row says what the driver took rather than what was asked for.
-void RecordLive(const nvapi::SleepModeParams& params) {
-  g_live_mode.store(params.bLowLatencyMode == 0u ? 0u : (params.bLowLatencyBoost != 0u ? 2u : 1u),
-                    std::memory_order_relaxed);
-  g_live_interval_us.store(params.minimumIntervalUs, std::memory_order_relaxed);
+void WaitForPresent(DeviceLimiter::Clock::time_point deadline) {
+  if (deadline <= DeviceLimiter::Clock::now()) return;
+  struct Timer {
+    HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE);
+    ~Timer() { if (handle) CloseHandle(handle); }
+  };
+  thread_local const Timer timer;
+  using Tick = std::chrono::duration<int64_t, std::ratio<1, 10'000'000>>;
+  const auto remaining = deadline - DeviceLimiter::Clock::now();
+  if (remaining <= Tick::zero()) return;
+  LARGE_INTEGER due{};
+  due.QuadPart = -std::chrono::ceil<Tick>(remaining).count();
+  if (!timer.handle || !SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE)
+      || WaitForSingleObject(timer.handle, INFINITE) != WAIT_OBJECT_0) {
+    std::this_thread::sleep_until(deadline);
+  }
+}
+
+// Use COM identity, not the particular interface pointer passed to SetSleepMode. The caller keeps
+// the device alive; only the ReShade-owned software table borrows this identity.
+IUnknown* Identity(IUnknown* device) {
+  IUnknown* identity = nullptr;
+  if (device && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&identity))) && identity) {
+    identity->Release();
+    return identity;
+  }
+  return device;
+}
+
+void LogGameRequest(IUnknown* identity, const nvapi::SleepModeParams& params, const NativeTrace& trace, DeviceState& state) {
+  // Always identify new devices and refusal/recovery transitions, plus early calls and new request shapes.
+  static uint32_t calls = 0u;
+  static uint64_t shapes[16]{};
+  const uint64_t shape = (static_cast<uint64_t>(params.minimumIntervalUs) << 3u)
+                       | (params.bLowLatencyBoost ? 4u : 0u) | (params.bLowLatencyMode ? 2u : 0u) | 1u;
+  const bool refusal_changed = (trace.attempts[0].result != nvapi::kOk || !state.limiter.State().rejected)
+      && trace.RefusalChanged(state.game_refusal);
+  const bool first_on_device = !std::exchange(state.logged_native, true);
+  bool log = (++calls <= 5u) || first_on_device || refusal_changed;
+  for (auto& seen : shapes) {
+    if (seen == shape) break;
+    if (seen == 0u) {
+      seen = shape;
+      log = true;
+      break;
+    }
+  }
+  if (log) {
+    const auto& first = trace.attempts[0];
+    nr::Logf(nr::LogLevel::INFO,
+             "reflex: SetSleepMode call #{} on device {}: version {:#x}, game mode {} boost {} interval {} us; submitted mode {} boost {} interval {} us -> {}",
+             calls, static_cast<void*>(identity), params.version, static_cast<uint32_t>(params.bLowLatencyMode),
+             static_cast<uint32_t>(params.bLowLatencyBoost), params.minimumIntervalUs,
+             first.mode, first.boost, first.interval, static_cast<int32_t>(first.result));
+    trace.LogFallbacks(identity);
+  }
 }
 
 nvapi::Status __cdecl SetSleepModeDetour(IUnknown* device, nvapi::SleepModeParams* params) {
-  const SetSleepModeFn original = g_original.load(std::memory_order_acquire);
-  if (original == nullptr || params == nullptr) return original == nullptr ? nvapi::kUnavailable : original(device, params);
+  const auto original = g_original.load(std::memory_order_acquire);
+  if (original == nullptr) return nvapi::kUnavailable;
+  if (device == nullptr) return original(device, params);
 
-  const uint32_t mode = g_desired_mode.load(std::memory_order_relaxed);
-  const uint32_t cap_fps = g_desired_cap_fps.load(std::memory_order_relaxed);
-  // Call counting and the request shapes already logged: the lines below fire on the first few calls
-  // and then once per distinct shape. Only this detour reads them.
-  static std::atomic<uint32_t> calls_seen{0u};
-  // Every (mode, interval) pair seen, not just the previous one: a frame-generation game alternates
-  // its interval between 0 and the frame time on every call, and comparing against the previous value
-  // alone made each call look like a change -- one line per frame, forever.
-  static std::atomic<uint64_t> logged_shapes[16]{};
-  const uint32_t call_number = calls_seen.fetch_add(1u, std::memory_order_relaxed) + 1u;
-  // Log the first few calls and then only changes: these lines are how a live test tells whether
-  // the game's Reflex path reaches NvAPI_D3D_SetSleepMode at all (an OptiScaler-style shim may
-  // never call it), and what was rewritten.
-  // Doubled and offset so that (mode 0, interval 0) -- Reflex off -- is not the empty slot's 0.
-  const uint64_t shape = ((static_cast<uint64_t>(params->bLowLatencyMode) << 32) | params->minimumIntervalUs) * 2u + 1u;
-  bool log_this_call = call_number <= 5u;
-  if (!log_this_call) {
-    for (auto& slot : logged_shapes) {
-      uint64_t known = slot.load(std::memory_order_relaxed);
-      if (known == shape) break;
-      if (known == 0u && slot.compare_exchange_strong(known, shape, std::memory_order_relaxed)) {
-        log_this_call = true;
-        break;
-      }
-    }
+  const auto identity = Identity(device);
+  const std::lock_guard lock(g_device_mutex);
+  std::shared_ptr<DeviceState> state;
+  try {
+    state = NativeState(device, params && params->version == NV_SET_SLEEP_MODE_PARAMS_VER);
+  } catch (...) {
   }
-  if (log_this_call) {
-    nr::Logf(nr::LogLevel::INFO,
-             "reflex: SetSleepMode call #{}: params version {:#x}, native mode {} boost {} interval {} us, markers {} min queue {}; panel: mode {} cap {} FPS",
-             call_number, params->version, static_cast<uint32_t>(params->bLowLatencyMode),
-             static_cast<uint32_t>(params->bLowLatencyBoost), params->minimumIntervalUs,
-             static_cast<uint32_t>(params->bUseMarkersToOptimize),
-             static_cast<uint32_t>(params->bUseMinQueueTime), mode, cap_fps);
+  if (!state) return original(device, params);
+  const bool known = params && params->version == NV_SET_SLEEP_MODE_PARAMS_VER;
+  const auto game = known ? *params : nvapi::SleepModeParams{};
+  NativeTrace trace;
+  const auto result = state->limiter.OnNative(params, Desired(), [&](auto* options) {
+    return known ? trace.Submit(original, device, options) : original(device, options);
+  });
+  if (known) LogGameRequest(identity, game, trace, *state);
+  else if (result == nvapi::kOk) {
+    state->game_refusal.reset();
+    state->replay_refusal.reset();
   }
-
-  // Anything this rewrite does not own -- a params version other than the official V1 spelling, or
-  // no panel choice at all -- passes through untouched.
-  if (!KnownSleepModeVersion(params->version)) {
-    if (log_this_call) {
-      nr::Logf(nr::LogLevel::INFO, "reflex: params version {:#x} is unknown; passed through", params->version);
-    }
-    return original(device, params);
-  }
-
-  // Cache the submission for a live panel change to re-submit later (RefreshFromPanel).
-  {
-    g_seen_params = *params;
-    g_seen_version.store(params->version, std::memory_order_release);
-    IUnknown* expected = g_seen_device.load(std::memory_order_relaxed);
-    if (expected != device) {
-      if (device != nullptr) device->AddRef();
-      g_seen_device.store(device, std::memory_order_release);
-      if (expected != nullptr) expected->Release();
-    }
-  }
-
-  // The cap is a final output-FPS ceiling and the driver's minimumIntervalUs is the output frame
-  // interval: a 200 FPS cap with 2x generation submits 5000 us, and the driver's own read-back then
-  // reports twice that (the source interval) while the rendered output still runs at 200.
-  const uint32_t cap_us = CapToIntervalUs(cap_fps);
-  // Rewrite a copy, so the game's own block is only ever handed back untouched on a passthrough.
-  nvapi::SleepModeParams rewritten = *params;
-  if (!ApplyPanelChoices(&rewritten, mode, cap_us)) {
-    const nvapi::Status result = original(device, params);
-    if (log_this_call) nr::Logf(nr::LogLevel::INFO, "reflex: nothing to rewrite (Game mode, no tighter cap); passed through -> {}", static_cast<int32_t>(result));
-    // The panel's row reports the driver, not the override: leaving the state unwritten here made a
-    // game that calls Reflex every frame read as "no call seen".
-    if (result == nvapi::kOk) RecordLive(*params);
-    g_refresh_pending.store(false, std::memory_order_relaxed);
-    return result;
-  }
-
-  nvapi::Status result = original(device, &rewritten);
-  // What the driver actually holds: the rewrite, or the game's own block after the fallback below.
-  const nvapi::SleepModeParams* accepted = &rewritten;
-  if (result != nvapi::kOk) {
-    // One bounded retry with the game's own request: never leave the player without Reflex
-    // because the rewritten mode was refused (a rejected SetSleepMode can disable latency
-    // markers entirely on some driver versions).
-    result = original(device, params);
-    if (result != nvapi::kOk) {
-      static std::atomic_bool warned{false};
-      if (!warned.exchange(true, std::memory_order_relaxed)) {
-        nr::Logf(nr::LogLevel::WARN, "the Reflex override's rewrite was refused (NvAPI status {}); forwarding the game's own settings", static_cast<int32_t>(result));
-      }
-      return result;
-    }
-    accepted = params;
-  } else {
-    if (log_this_call) {
-      nr::Logf(nr::LogLevel::INFO, "reflex: rewritten submission accepted: mode {} boost {} interval {} us",
-               static_cast<uint32_t>(rewritten.bLowLatencyMode),
-               static_cast<uint32_t>(rewritten.bLowLatencyBoost), rewritten.minimumIntervalUs);
-    }
-  }
-  RecordLive(*accepted);
-  g_refresh_pending.store(false, std::memory_order_relaxed);
   return result;
 }
 
-std::atomic<uint32_t> g_install{0u};  // 0 = not tried, 1 = hooked, 2 = failed, 3/4 = install in progress / thread started
-
-void InstallReflexHook() {
-  uint32_t state = g_install.load(std::memory_order_relaxed);
-  if (state == 1u || state == 2u) return;
-  if (!g_install.compare_exchange_strong(state, 3u, std::memory_order_acq_rel)) return;
-
+bool InstallReflexHook(const std::function<bool()>& pin_host) {
   const auto target = nvapi::Interface<SetSleepModeFn>(nvapi::SetSleepModeId());
-  if (target == nullptr) {
-    // The interface id is public SDK ABI; a null here means this driver has no Reflex at all.
-    g_install.store(2u, std::memory_order_release);
-    return;
-  }
-  // Pin the driver's NvAPI like every other hook target this project takes.
+  if (!target) return false;
+
   HMODULE pinned = nullptr;
   GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                      reinterpret_cast<LPCWSTR>(target), &pinned);
-
-  if (const MH_STATUS status = hooks::EnsureMinHook(); status != MH_OK) {
+  if (const auto status = hooks::EnsureMinHook(); status != MH_OK) {
     nr::Logf(nr::LogLevel::WARN, "the Reflex override could not start MinHook: {}", MH_StatusToString(status));
-    g_install.store(2u, std::memory_order_release);
-    return;
+    return false;
   }
-
   void* original = nullptr;
-  if (MH_CreateHook(reinterpret_cast<void*>(target), reinterpret_cast<void*>(&SetSleepModeDetour), &original) != MH_OK
-      || MH_EnableHook(reinterpret_cast<void*>(target)) != MH_OK) {
-    nr::Logf(nr::LogLevel::WARN, "the Reflex override could not hook NvAPI_D3D_SetSleepMode; the panel's Reflex rows stay off");
-    g_install.store(2u, std::memory_order_release);
-    return;
+  if (MH_CreateHook(reinterpret_cast<void*>(target), reinterpret_cast<void*>(&SetSleepModeDetour), &original) != MH_OK) {
+    nr::Log(nr::LogLevel::WARN, "the Reflex override could not hook NvAPI_D3D_SetSleepMode");
+    return false;
+  }
+  // NVAPI may be the only hook installed; keep its detour alive independently of NGX and Streamline.
+  if (!pin_host() || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                        reinterpret_cast<LPCWSTR>(&SetSleepModeDetour), &pinned)) {
+    MH_RemoveHook(reinterpret_cast<void*>(target));
+    return false;
   }
   g_original.store(reinterpret_cast<SetSleepModeFn>(original), std::memory_order_release);
+  if (MH_EnableHook(reinterpret_cast<void*>(target)) != MH_OK) {
+    g_original.store(nullptr, std::memory_order_release);
+    MH_RemoveHook(reinterpret_cast<void*>(target));
+    nr::Log(nr::LogLevel::WARN, "the Reflex override could not enable the NvAPI_D3D_SetSleepMode hook");
+    return false;
+  }
   hooks::HoldMinHook();
-
-  g_install.store(1u, std::memory_order_release);
   nr::Logf(nr::LogLevel::INFO, "the Reflex override hooked NvAPI_D3D_SetSleepMode at {}", reinterpret_cast<void*>(target));
+  return true;
 }
 
 }  // namespace
 
 void SetDesired(ReflexModeOverride mode, uint32_t fps_cap) {
-  const uint32_t new_mode = static_cast<uint32_t>(mode);
-  const uint32_t new_cap = fps_cap > 1000u ? 0u : fps_cap;
-  // Every settings change re-pushes all live choices (PushFgRuntimeChoices), so an unrelated row's
-  // drag would otherwise re-submit SetSleepMode on each frame; only a different choice needs one.
-  const uint32_t previous_mode = g_desired_mode.exchange(new_mode, std::memory_order_relaxed);
-  const uint32_t previous_cap = g_desired_cap_fps.exchange(new_cap, std::memory_order_relaxed);
-  if (previous_mode == new_mode && previous_cap == new_cap) return;
-  g_refresh_pending.store(true, std::memory_order_release);  // RefreshFromPanel (the Present poll) submits it
+  g_choices.store(((fps_cap > 1000u ? 0u : fps_cap) << 2u) | static_cast<uint32_t>(mode), std::memory_order_relaxed);
 }
 
-void RefreshFromPanel() {
-  if (!g_refresh_pending.exchange(false, std::memory_order_acq_rel)) return;
-  const auto original = g_original.load(std::memory_order_acquire);
-  IUnknown* device = g_seen_device.load(std::memory_order_acquire);
-  const uint32_t version = g_seen_version.load(std::memory_order_acquire);
-  if (original == nullptr || device == nullptr || version == 0u) {
-    // Nothing has been submitted yet, so there is nothing to re-submit: the detour reads the
-    // desired values itself on the game's first SetSleepMode call. Re-arming here would only
-    // repeat this line every Present for games that never call Reflex.
-    nr::Logf(nr::LogLevel::INFO, "reflex: panel change is waiting for the game's first SetSleepMode call");
-    return;
-  }
-  // Output-FPS semantics, like the detour above: the interval is the output frame interval.
-  nvapi::SleepModeParams fields = g_seen_params;
-  ApplyPanelChoices(&fields, g_desired_mode.load(std::memory_order_relaxed),
-                    CapToIntervalUs(g_desired_cap_fps.load(std::memory_order_relaxed)));
-  const nvapi::Status result = original(device, &fields);
-  if (result == nvapi::kOk) RecordLive(fields);
-  // Once per panel save: the values submitted live and the driver's verdict.
-  nr::Logf(nr::LogLevel::INFO,
-           "reflex: live refresh submitted version {:#x}: mode {} boost {} interval {} us, markers {} min queue {} -> {}",
-           version, static_cast<uint32_t>(fields.bLowLatencyMode),
-           static_cast<uint32_t>(fields.bLowLatencyBoost), fields.minimumIntervalUs,
-           static_cast<uint32_t>(fields.bUseMarkersToOptimize),
-           static_cast<uint32_t>(fields.bUseMinQueueTime), static_cast<int32_t>(result));
+Choices Desired() noexcept {
+  const uint32_t packed = g_choices.load(std::memory_order_relaxed);
+  return {static_cast<ReflexModeOverride>(packed & 3u), packed >> 2u};
 }
 
-void EnsureReflexHook() {
-  uint32_t state = g_install.load(std::memory_order_relaxed);
-  if (state != 0u) return;
-  if (!g_install.compare_exchange_strong(state, 4u, std::memory_order_acq_rel)) return;
-  // Module() loads nvapi64.dll itself, so there is nothing to wait for: the thread only keeps the
-  // load and the MinHook setup off the add-on's init path. A null is cached for the process's life
-  // (nvapi_query.hpp), so an absent driver is a final failure rather than something to poll for.
-  std::thread([] {
-    if (nvapi::Module() == nullptr) {
-      g_install.store(2u, std::memory_order_release);
-      return;
+void EnsureReflexHook(const std::function<bool()>& pin_host) {
+  uint32_t expected = 0u;
+  if (!g_install.compare_exchange_strong(expected, 1u, std::memory_order_relaxed)) return;
+  g_install.store(InstallReflexHook(pin_host) ? 2u : 3u, std::memory_order_release);
+}
+
+bool HookInstalled() noexcept { return g_original.load(std::memory_order_acquire) != nullptr; }
+
+void OnPresent(IUnknown* device, Choices choices, bool before_frame_generation) noexcept try {
+  if (!device) return;
+  const auto identity = Identity(device);
+  DeviceLimiter::Clock::time_point deadline;
+  {
+    const std::lock_guard lock(g_device_mutex);
+    // A panel change while this Present was in flight takes effect on the next Present.
+    if (choices != Desired()) return;
+    const auto original = g_original.load(std::memory_order_acquire);
+    const auto state = original ? NativeState(device) : nullptr;
+    DeviceLimiter* limiter = state ? &state->limiter : nullptr;
+    if (limiter) {
+      g_software_devices.erase(identity);
+    } else {
+      auto found = g_software_devices.find(identity);
+      if (found == g_software_devices.end()) {
+        if (choices.fps == 0u) return;
+        found = g_software_devices.try_emplace(identity).first;
+      }
+      limiter = &found->second;
     }
-    InstallReflexHook();
-  }).detach();
+    // GetSleepStatus does not expose the submitted minimumIntervalUs. Without an observed packet,
+    // even a device reporting "Reflex off" may already have a game-set cap. Never write over it.
+    const auto before = limiter->State();
+    NativeTrace trace;
+    deadline = limiter->OnPresent(choices, DeviceLimiter::Clock::now(), [&](auto* options) {
+      return trace.Submit(original, device, options);
+    }, before_frame_generation);
+    const auto live = limiter->State();
+    if (state && trace.count != 0u) {
+      const bool refusal_changed = (trace.attempts[0].result != nvapi::kOk || !live.rejected)
+          && trace.RefusalChanged(state->replay_refusal);
+      const auto& first = trace.attempts[0];
+      if (!live.rejected || refusal_changed) {
+        nr::Logf(live.rejected ? nr::LogLevel::WARN : nr::LogLevel::INFO,
+                 "reflex: native settings refresh on primary Present device {}: requested {} FPS, submitted mode {} boost {} interval {} us -> {}; {} {} FPS",
+                 static_cast<void*>(identity), choices.fps, first.mode, first.boost, first.interval, static_cast<int32_t>(first.result),
+                 live.software_cap ? "software cap" : "last accepted cap", live.fps_cap);
+        trace.LogFallbacks(identity);
+      }
+    }
+    if ((before.software_cap || live.software_cap) &&
+        (before.software_cap != live.software_cap || before.fps_cap != live.fps_cap)) {
+      nr::Logf(nr::LogLevel::INFO, "reflex: software cap on primary Present device {}: {} -> {} FPS (0 = off)",
+               static_cast<void*>(identity), before.software_cap ? before.fps_cap : 0u, live.software_cap ? live.fps_cap : 0u);
+    }
+  }
+  // Do not hold the add-on lock or the NVAPI serialization lock while pacing the render thread.
+  WaitForPresent(deadline);
+} catch (...) {
 }
 
-LiveState ReadLiveState() {
-  const uint32_t mode = g_live_mode.load(std::memory_order_relaxed);
-  LiveState state;
-  state.known = mode != UINT32_MAX;
-  state.mode = (mode == UINT32_MAX ? 0u : mode);
-  const uint32_t interval_us = g_live_interval_us.load(std::memory_order_relaxed);
-  state.fps_cap = interval_us == 0u ? 0u : static_cast<uint32_t>((1'000'000ull + interval_us / 2ull) / interval_us);
+void OnDestroyDevice(IUnknown* device) noexcept try {
+  if (!device) return;
+  const auto identity = Identity(device);
+  const std::lock_guard lock(g_device_mutex);
+  g_software_devices.erase(identity);
+} catch (...) {
+}
+
+LiveState ReadLiveState(IUnknown* device) noexcept try {
+  if (!device) return {.unavailable = true};
+  const auto identity = Identity(device);
+  const std::lock_guard lock(g_device_mutex);
+  const auto native = HookInstalled() ? NativeState(device) : nullptr;
+  const auto software = g_software_devices.find(identity);
+  auto state = native ? native->limiter.State() : (software != g_software_devices.end() ? software->second.State() : LiveState{});
+  if (!state.known && !state.software_cap && !state.rejected) {
+    state.unavailable = g_install.load(std::memory_order_acquire) == 3u;
+  }
   return state;
+} catch (...) {
+  return {};
 }
 
 }  // namespace uplift::addon::reflex

@@ -17,6 +17,10 @@
 
 namespace uplift::ui {
 
+constexpr bool HotkeyInUse(uint32_t key, uint32_t other_key, uint32_t third_key) {
+  return key != 0u && (key == other_key || key == third_key);
+}
+
 using nr::MAX_PASSES;
 
 inline constexpr char CONFIG_SECTION[] = "Uplift";
@@ -218,12 +222,13 @@ struct Settings {
   bool enabled = false;
   uint32_t enable_key = 0x76u;                   // VK_F7: switches NR on and off; 0 = no hotkey
   uint32_t panel_key = 0x2Du;                    // VK_INSERT: opens this panel; ReShade's own panel keeps Home
+  uint32_t reflex_fps_cap_key = 0u;               // unbound by default
   float intensity = 1.f;     // slider 0-1; typed values up to 10 pass through
   uint32_t style = 0u;       // 0-2 = Model A/B/C
   float local_structure = 1.f;
   float local_tone = 1.f;
   bool auto_mask = true;
-  float skin_structure = 1.f;  // SKIN_SAME_AS_STRUCTURE or 0-1
+  float skin_structure = 1.f;  // SKIN_SAME_AS_STRUCTURE or 0-2
   // Keep faces: pass 1 runs a second time with the Character mask on and Skin structure at `face_protection`; on characters only the part
   // of NR's change broader than `lighting_scale` (% of the image height) is kept from the user's own run.
   bool keep_faces = false;
@@ -267,7 +272,9 @@ struct Settings {
   // switch is live either way, and the core's own generation is never patched.
   bool xmx_generator = false;
   ReflexOverride reflex_mode = ReflexOverride::GAME;
+  bool reflex_fps_cap_enabled = true;  // preserve an existing nonzero cap when loading older configs
   uint32_t reflex_fps_cap = 0u;  // 0 = no cap; an output-FPS cap submitted through Reflex
+  uint32_t EffectiveReflexFpsCap() const { return reflex_fps_cap_enabled ? reflex_fps_cap : 0u; }
   enum class FgPresent : uint8_t { OFF, AFTER, BEFORE };
   FgPresent fg_present = sizeof(void*) == 8 ? FgPresent::BEFORE : FgPresent::OFF;
   enum class FgMotion : uint8_t { SELECT, OFF, DLSS };

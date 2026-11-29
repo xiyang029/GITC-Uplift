@@ -34,7 +34,6 @@ enum class BeforeFgNote {
 };
 
 // UNAVAILABLE marks hand-off blockers shown in Details; INFO includes progress and recording outcomes.
-enum class BeforeFgSeverity { NONE, INFO, UNAVAILABLE };
 
 inline constexpr char BEFORE_FG_DETAIL_LINE[] = "Before FG: {}";
 
@@ -62,37 +61,32 @@ inline constexpr char VK_RECORDING_FUNCTIONS_LINE[] = "Vulkan recording function
 inline constexpr char VK_BRIDGE_NOT_READY_LINE[] = "The Vulkan bridge is not ready";
 inline constexpr char VK_COPYBACK_RECORDING_LINE[] = "The Vulkan copy-back submission did not finish recording";
 
-struct BeforeFgNoteSpec {
-  BeforeFgSeverity severity;
-  std::string_view line;
-};
-
-inline constexpr auto BEFORE_FG_NOTES = std::to_array<BeforeFgNoteSpec>({
-    {BeforeFgSeverity::NONE, ""},  // NONE
-    {BeforeFgSeverity::UNAVAILABLE, "Before FG unavailable: Present1 updates only part of the image"},  // PARTIAL_PRESENT
-    {BeforeFgSeverity::UNAVAILABLE, "Before FG unavailable: nonblocking Present can retry the same image"},  // NONBLOCKING_PRESENT
-    {BeforeFgSeverity::INFO, "Before FG: game-facing DX12 Present"},  // DX12_PRESENT
-    {BeforeFgSeverity::INFO, BEFORE_FG_DETAIL_LINE},  // DETAIL
-    {BeforeFgSeverity::UNAVAILABLE, "Before FG unavailable: the game's Vulkan queue is untracked"},  // VK_QUEUE_UNTRACKED
-    {BeforeFgSeverity::INFO, "Before FG: Vulkan relay submission failed"},  // VK_RELAY_FAILED
-    {BeforeFgSeverity::INFO, "Before FG: game-facing Vulkan Present"},  // VK_PRESENT
-    {BeforeFgSeverity::UNAVAILABLE, "Before FG unavailable: the active ReShade mask cannot be associated with a real frame"},  // MASK_UNAVAILABLE
-    {BeforeFgSeverity::UNAVAILABLE, "ReShade motion runs after frame generation: choose DLSS motion or Off in Advanced"},  // MOTION_SELECTION_REQUIRED
-    {BeforeFgSeverity::UNAVAILABLE, "Before FG is waiting for the selected DLSS motion source"},  // WAITING_DLSS_MOTION
-    {BeforeFgSeverity::UNAVAILABLE, "Before FG: DLSS motion is unavailable on the helper route"},  // HELPER_DLSS_MOTION
-    {BeforeFgSeverity::INFO, "Before FG: waiting for the real frame through the Vulkan helper"},  // WAITING_HELPER_FRAME
-    {BeforeFgSeverity::UNAVAILABLE, "Before FG unavailable: no verified game-facing Vulkan Present"},  // NO_VK_PRESENT
-    {BeforeFgSeverity::INFO, "Before FG: ReShade on the game-facing Vulkan swapchain"},  // VK_RESHADE_PRESENT
-    {BeforeFgSeverity::INFO, "Before FG: waiting for the next real Vulkan frame"},  // WAITING_VK_FRAME
-    {BeforeFgSeverity::UNAVAILABLE, "Before FG unavailable: Streamline presentation hooks could not be initialized"},  // HOOKS_UNAVAILABLE
-    {BeforeFgSeverity::UNAVAILABLE, "Before FG unavailable: the selected bridge has no verified real-frame handoff"},  // BRIDGE_HANDOFF_UNAVAILABLE
-    {BeforeFgSeverity::INFO, "Before FG: ReShade on the game-facing DX12 swapchain"},  // DX12_RESHADE_PRESENT
-    {BeforeFgSeverity::INFO, "Before FG: waiting for the next real frame"},  // WAITING_DX12_FRAME
-    {BeforeFgSeverity::UNAVAILABLE, "Before FG unavailable: no verified game-facing Streamline Present"},  // NO_STREAMLINE_PRESENT
+inline constexpr auto BEFORE_FG_NOTES = std::to_array<std::string_view>({
+    "",  // NONE
+    "Before FG unavailable: Present1 updates only part of the image",  // PARTIAL_PRESENT
+    "Before FG unavailable: nonblocking Present can retry the same image",  // NONBLOCKING_PRESENT
+    "Before FG: game-facing DX12 Present",  // DX12_PRESENT
+    BEFORE_FG_DETAIL_LINE,  // DETAIL
+    "Before FG unavailable: the game's Vulkan queue is untracked",  // VK_QUEUE_UNTRACKED
+    "Before FG: Vulkan relay submission failed",  // VK_RELAY_FAILED
+    "Before FG: game-facing Vulkan Present",  // VK_PRESENT
+    "Before FG unavailable: the active ReShade mask cannot be associated with a real frame",  // MASK_UNAVAILABLE
+    "ReShade motion runs after frame generation: choose DLSS motion or Off in Advanced",  // MOTION_SELECTION_REQUIRED
+    "Before FG is waiting for the selected DLSS motion source",  // WAITING_DLSS_MOTION
+    "Before FG: DLSS motion is unavailable on the helper route",  // HELPER_DLSS_MOTION
+    "Before FG: waiting for the real frame through the Vulkan helper",  // WAITING_HELPER_FRAME
+    "Before FG unavailable: no verified game-facing Vulkan Present",  // NO_VK_PRESENT
+    "Before FG: ReShade on the game-facing Vulkan swapchain",  // VK_RESHADE_PRESENT
+    "Before FG: waiting for the next real Vulkan frame",  // WAITING_VK_FRAME
+    "Before FG unavailable: Streamline presentation hooks could not be initialized",  // HOOKS_UNAVAILABLE
+    "Before FG unavailable: the selected bridge has no verified real-frame handoff",  // BRIDGE_HANDOFF_UNAVAILABLE
+    "Before FG: ReShade on the game-facing DX12 swapchain",  // DX12_RESHADE_PRESENT
+    "Before FG: waiting for the next real frame",  // WAITING_DX12_FRAME
+    "Before FG unavailable: no verified game-facing Streamline Present",  // NO_STREAMLINE_PRESENT
 });
 static_assert(BEFORE_FG_NOTES.size() == static_cast<size_t>(BeforeFgNote::COUNT));
 
-constexpr const BeforeFgNoteSpec& BeforeFgNoteInfo(BeforeFgNote note) {
+constexpr std::string_view BeforeFgNoteLine(BeforeFgNote note) {
   return BEFORE_FG_NOTES[static_cast<size_t>(note)];
 }
 
@@ -100,9 +94,8 @@ struct BeforeFgMessage {
   BeforeFgNote id = BeforeFgNote::NONE;
   std::string detail;  // A recording result may borrow context storage that changes before the overlay reads it.
 
-  BeforeFgSeverity Severity() const { return BeforeFgNoteInfo(id).severity; }
   std::string Text() const {
-    return id == BeforeFgNote::DETAIL ? std::format(BEFORE_FG_DETAIL_LINE, detail) : std::string(BeforeFgNoteInfo(id).line);
+    return id == BeforeFgNote::DETAIL ? std::format(BEFORE_FG_DETAIL_LINE, detail) : std::string(BeforeFgNoteLine(id));
   }
 };
 

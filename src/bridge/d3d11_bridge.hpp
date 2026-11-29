@@ -83,7 +83,6 @@ struct BridgeFrame {
 struct MaskCopy {
   std::optional<nr::Size> size;  // copied: the next recording gets it
   bool unsupported = false;      // NR cannot read this format; any other failure is a share that failed
-  bool relay_failed = false;     // that share was the D3D10 relay's own keyed one, not the private device's
 };
 
 // Which DLSS stage a hand-off runs.

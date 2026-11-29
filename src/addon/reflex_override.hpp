@@ -6,10 +6,15 @@
 // NvAPI_D3D_SetSleepMode calls in transit (the implementation nvapi_QueryInterface resolves for
 // that id, like the FG preset hook reaches NvAPI_DRS_GetSetting's). Native Reflex games and
 // Streamline's sl.reflex both funnel into this call, so one hook covers both.
-// The rewrite is fail-safe: an unknown params version or a rejected call falls back to
-// the game's own request, and a frame limit is only ever tightened, never relaxed.
+// Unknown versions pass through. Rejected caps fall back to the requested mode with the game's cap,
+// then to the game's packet if needed. The game's frame limit is only ever tightened.
+// Mode overrides still follow native calls; a cap is only added once Present can replay the device's settings.
+// If the native cap is missing or too loose, software paces Present without changing the game's settings.
 
 #include <cstdint>
+#include <functional>
+
+struct IUnknown;
 
 namespace uplift::addon::reflex {
 
@@ -20,26 +25,34 @@ enum class ReflexModeOverride : uint32_t {
   OFF = 3u,
 };
 
-// The panel's current choice; applies on the game's next SetSleepMode call.
+struct Choices {
+  ReflexModeOverride mode{};
+  uint32_t fps{};
+  bool operator==(const Choices&) const = default;
+};
+
+// The panel's current choice. An unmatched native device waits for its next game call for mode changes.
 void SetDesired(ReflexModeOverride mode, uint32_t fps_cap);
+[[nodiscard]] Choices Desired() noexcept;
 
-// Installs the hook on a one-shot thread (nvapi_query.hpp loads nvapi64.dll on demand). Safe to
-// call from any poll; a no-op once installed or failed for good.
-void EnsureReflexHook();
+// One attempt from AddonInit, outside the loader lock. The host must stay loaded before enabling the detour.
+void EnsureReflexHook(const std::function<bool()>& pin_host);
+[[nodiscard]] bool HookInstalled() noexcept;
 
-// Submits a pending panel change through the last observed (device, params), so the mode and cap
-// land without waiting for the game's own next call. Called from the add-on's Present poll.
-void RefreshFromPanel();
+// Called on the actual D3D11/12 device of the selected swapchain, outside the add-on lock.
+void OnPresent(IUnknown* device, Choices choices, bool before_frame_generation = false) noexcept;
+void OnDestroyDevice(IUnknown* device) noexcept;
 
-// What the driver last accepted, for the panel's live row. known is false until a submission reached it
-// (a game that never calls SetSleepMode keeps it false, which is what the row should say). mode is the
-// accepted low-latency mode: 0 off, 1 on, 2 boost. fps_cap is the accepted minimum interval as an
-// output-FPS ceiling, 0 for none.
+// What the driver last accepted for this device, or the current software cap. Mode is 0 off, 1 on, 2 boost.
 struct LiveState {
   bool known = false;
   uint32_t mode = 0u;
   uint32_t fps_cap = 0u;
+  bool software_cap = false;
+  bool rejected = false;
+  bool unavailable = false;
+  bool software_before_frame_generation = false;
 };
-[[nodiscard]] LiveState ReadLiveState();
+[[nodiscard]] LiveState ReadLiveState(IUnknown* device) noexcept;
 
 }  // namespace uplift::addon::reflex

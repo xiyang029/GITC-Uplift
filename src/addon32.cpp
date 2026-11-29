@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -88,8 +89,8 @@ struct AddonState32 {
   ui::Settings settings;
   ui::EnabledPoller poller;
   ui::OverlayState overlay;
-  // ReShade calls the overlay event on every frame, open or not, so the panel draws only while its overlay is
-  // open. Written by OnOpenOverlay; the initial value suits a ReShade that starts with the overlay closed.
+  addon::SwapchainSelector input_runtime;
+  std::unordered_set<api::effect_runtime*> reshade_open_runtimes;
   std::unordered_map<api::device*, DeviceEntry32> devices;
   std::vector<api::effect_runtime*> runtimes;
   addon::NrClaim claim;  // at most one device runs NR
@@ -222,7 +223,6 @@ void OnPresent(api::command_queue* queue, api::swapchain* swapchain, const api::
                                            .marker = entry.marker,
                                            .early_marker = early_marker,
                                            .settings = &settings,
-                                           .overlay = &state.overlay,
                                            .nr_allowed = nr_allowed,
                                            .claimed_elsewhere = (settings.enabled && !nr_allowed && state.claim.Owner() != device),
                                            .now = now,
@@ -264,25 +264,20 @@ void OnReshadePresent(api::effect_runtime* runtime) {
       found->second.helper.trigger.EndFrame();
       found->second.motion_links.early.BeginObserving();
     }
+    if (!addon::host::OwnsPanelInput(state, runtime)) return;
     ui::ExpireKeyCapture(&state.overlay, std::chrono::steady_clock::now());
     // The panel hotkey toggles this panel only; ReShade's own key is never touched. The two windows exclude each other:
     // opening this one closes ReShade's first, and ReShade opening its own closes this one (host::OnOpenOverlay).
     const uint32_t panel_key = state.settings.panel_key;
-    const bool panel_key_pressed =
-        (panel_key != 0u && runtime->is_key_pressed(panel_key) && found != state.devices.end() && found->second.runtime == runtime);
+    const bool panel_key_pressed = panel_key != 0u && runtime->is_key_pressed(panel_key);
     // Only capture game input if the standalone panel actually draws. A press that closes it blocks nothing: from the next
     // frame on the panel is gone, so the game must have its input back at once.
     const bool panel_drew = std::exchange(state.overlay.panel_drew, false);
     if (state.overlay.panel_open && panel_drew && !panel_key_pressed) runtime->block_input_next_frame();
-    if (state.overlay.key_captured_this_frame) {
-      // The press that bound the hotkey is still in this frame's input: do not let it toggle Enable.
-      state.overlay.key_captured_this_frame = false;
-      return;
-    }
-    if (state.overlay.capturing_key || state.overlay.capturing_panel_key) return;  // a capture owns the next press
+    if (ui::ConsumeHotkeyInput(&state.overlay).capture_owns_press) return;
     if (panel_key_pressed) {
       if (state.overlay.panel_open) {
-        ui::ClosePanel(&state.overlay);
+        if (ui::ClosePanel(&state.settings, &state.overlay)) SaveAndApply(&state);
       } else {
         // open_overlay dispatches reshade_open_overlay synchronously and that handler takes this same lock, so the
         // lock is released around the call. OpenPanel then owns the state: the panel starts from a clean slate whatever
@@ -290,6 +285,7 @@ void OnReshadePresent(api::effect_runtime* runtime) {
         lock.unlock();
         runtime->open_overlay(false, api::input_source::keyboard);
         lock.lock();
+        if (state.input_runtime.Primary() != runtime) return;
         ui::OpenPanel(&state.overlay);
       }
       nr::Logf(nr::LogLevel::INFO, "Hotkey: Uplift panel {}", state.overlay.panel_open ? "open" : "closed");
@@ -297,9 +293,6 @@ void OnReshadePresent(api::effect_runtime* runtime) {
     }
     const uint32_t key = state.settings.enable_key;
     if (key == 0u || !runtime->is_key_pressed(key)) return;
-    if (found == state.devices.end()) return;
-    [[maybe_unused]] const auto& [device, entry] = *found;
-    if (entry.runtime != runtime) return;  // toggle once per frame: the primary swap chain's runtime only
     state.settings.enabled = !state.settings.enabled;
     nr::Logf(nr::LogLevel::INFO, "Hotkey: NR {}", (state.settings.enabled ? "enabled" : "disabled"));
     SaveAndApply(&state);
@@ -312,7 +305,7 @@ void OnReshadeOverlay(api::effect_runtime* runtime) {
   try {
     const std::unique_lock lock(g_state->mutex);
     AddonState32& state = *g_state;
-    if (!state.overlay.panel_open || state.overlay.reshade_overlay_open) {
+    if (!addon::host::OwnsPanelInput(state, runtime) || !state.overlay.panel_open || state.overlay.reshade_overlay_open) {
       state.panel_renderer.Suspend(runtime);
       return;
     }
@@ -406,7 +399,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
   reshade::register_event<reshade::addon_event::present>(OnPresent);
   reshade::register_event<reshade::addon_event::reshade_render_technique>(OnRenderTechnique);
   reshade::register_event<reshade::addon_event::reshade_finish_effects>(OnFinishEffects);
-  reshade::register_event<reshade::addon_event::reshade_open_overlay>(addon::host::OnOpenOverlay<g_state>);
+  reshade::register_event<reshade::addon_event::reshade_open_overlay>(addon::host::OnOpenOverlay<g_state, SaveAndApply>);
   // The panel's own window is drawn here: ReShade dispatches this inside its ImGui frame, so a window opened from it is
   // drawn by the same frame (and block_input_next_frame is what keeps its clicks out of the game).
   reshade::register_event<reshade::addon_event::reshade_overlay>(OnReshadeOverlay);

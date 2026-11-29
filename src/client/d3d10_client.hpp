@@ -59,7 +59,7 @@ class D3D10Client {
   [[nodiscard]] bool LastRunSent() const { return run_sent_; }  // the last Run put a RUN on the wire
   // At the end of the effects: UPLIFT_MASK through a keyed mask into the D3D11 client's shared mask (FENCED only). A mask the helper could
   // not share is not handed over again until NR is re-enabled.
-  MaskCopy CopyMask(ID3D10Resource* mask, NrLink& link);
+  void CopyMask(ID3D10Resource* mask, NrLink& link);
   void ReleaseMask();
   void ReleaseAll();  // destroy_device, the helper gone
   // VRAM this side made: the keyed textures (the helper's transport counts the shared ones) plus D3D11Client's own.
@@ -76,13 +76,8 @@ class D3D10Client {
   D3D10Client() = default;
 
   using Keyed = bridge::KeyedRelay::Keyed;
-  // Why a keyed texture could not be made.
-  struct RelayShareCause {
-    HRESULT result = S_OK;
-    bool helper = false;  // the mask only: the helper could not share it (D3D11Client::CopyMask), not the relay's own keyed texture
-  };
   // A keyed texture that could not be made: retried only for another size or format, or after a re-enable.
-  using ShareFailure = bridge::ShareFailureOf<RelayShareCause>;
+  using ShareFailure = bridge::ShareFailureOf<HRESULT>;
 
   [[nodiscard]] bool Stopped() const { return relay_->Stopped() || !d3d11_->Latch().empty(); }
   // The one latch is the D3D11 client's: a key that did not come in the relay stops it (the helper latches and CPU-signals its fences),
@@ -98,7 +93,7 @@ class D3D10Client {
   Keyed motion_;
   bridge::MotionShareKeep motion_keep_;  // the run of recordings without UPLIFT_MV while motion_ is held
   std::optional<ShareFailure> color_failure_;
-  std::optional<ShareFailure> mask_failure_;
+  std::optional<bridge::MaskShareFailure> mask_failure_;
   std::optional<ShareFailure> motion_failure_;
   std::string problem_;  // this side's problem with the back buffer, logged once per change
   bool run_sent_ = false;

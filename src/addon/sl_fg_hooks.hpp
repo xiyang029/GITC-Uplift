@@ -33,11 +33,6 @@ void TraceHudInputs(uint64_t hudless, uint64_t opacity, bool recent_hudless, boo
 // and pacing. `target_fps` 0 = follow the active display refresh rate.
 void SetDynamicMfg(bool enabled, uint32_t target_fps);
 
-// Raise DLSSGState::numFramesToGenerateMax in the game's GetState answers, so native
-// multiplier selectors built from it (STALKER 2) offer more than 2x. 0 = do not advertise.
-// Never raises above the runtime's own ceiling.
-void SetAdvertisedMaxGenerated(uint32_t generated_frames);
-
 // XMX owns the multiplier through its own ported model (src/xmx/), so the provider is never asked
 // for NVIDIA's Dynamic MFG: that row stands down while this is on.
 void SetXmxMode(bool xmx);
@@ -48,6 +43,11 @@ void NotifyDynamicD3D12(bool d3d12);
 // Installs the slGetFeatureFunction hook once sl.interposer.dll is mapped. Must land before
 // the game asks for the function pointer (it asks once); call from every poll.
 void EnsureSlFgHooks();
+
+// Bracket slShutdown: invalidate plugin-owned addresses and runtime caches before unloading,
+// then allow fresh slGetFeatureFunction queries. Panel choices and the interposer hook survive.
+void BeforeShutdown();
+void AfterShutdown();
 
 // Re-submits a pending panel change through the cached last enabled submission, so the multiplier
 // and Dynamic MFG land without the game's own next call. Called from the add-on's Present poll.

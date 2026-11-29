@@ -69,7 +69,7 @@ class VkClient {
            NrLink& link, vk::GameHost* present_host = nullptr);
   [[nodiscard]] bool LastRunSent() const { return run_sent_; }  // the last Run put a RUN on the wire
   // At the end of the effects: UPLIFT_MASK into the shared mask, for the next Run.
-  MaskCopy CopyMask(vk::GameHost& host, const vk::ImageInfo& mask, NrLink& link);
+  void CopyMask(vk::GameHost& host, const vk::ImageInfo& mask, NrLink& link);
   void ReleaseMask(vk::GameHost& host);
   // The helper is gone (or this transport is): every shared surface and imported fence goes behind a fence of the queue. True when it held any.
   bool ReleaseAll(vk::GameHost& host);

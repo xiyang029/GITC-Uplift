@@ -1,7 +1,6 @@
 #include "addon/hud_tags.hpp"
 
 #include <algorithm>
-#include <cstring>
 #include <string_view>
 
 #include <unknwn.h>
@@ -18,24 +17,17 @@ constexpr uintptr_t NO_FRAME = 0u;
 
 IUnknown* AsUnknown(uint64_t native) { return reinterpret_cast<IUnknown*>(static_cast<uintptr_t>(native)); }
 
-uint32_t ViewportId(const void* viewport) {
-  if (viewport == nullptr) return 0u;
-  uint32_t id = 0u;
-  std::memcpy(&id, static_cast<const uint8_t*>(viewport) + sl_layout::VIEWPORT_ID_OFFSET, sizeof(id));
-  return id;
-}
-
-std::string_view BufferTypeName(uint32_t type) {
+std::string_view BufferTypeName(sl::BufferType type) {
   switch (type) {
-    case sl_layout::HUDLESS_COLOR: return "HUDLessColor";
-    case sl_layout::UI_COLOR_AND_ALPHA: return "UIColorAndAlpha";
-    case sl_layout::UI_ALPHA: return "UIAlpha";
+    case sl::kBufferTypeHUDLessColor: return "HUDLessColor";
+    case sl::kBufferTypeUIColorAndAlpha: return "UIColorAndAlpha";
+    case sl::kBufferTypeUIAlpha: return "UIAlpha";
     default: return "other";
   }
 }
 
-TaggedImage Read(const sl_layout::ResourceTag& tag) {
-  const sl_layout::Resource& resource = *tag.resource;
+TaggedImage Read(const sl::ResourceTag& tag) {
+  const sl::Resource& resource = *tag.resource;
   TaggedImage image = {
       .native = reinterpret_cast<uint64_t>(resource.native),
       .state = resource.state,
@@ -45,13 +37,13 @@ TaggedImage Read(const sl_layout::ResourceTag& tag) {
       .extent_w = tag.extent.width,
       .extent_h = tag.extent.height,
   };
-  if (resource.base.type == sl_layout::RESOURCE_TYPE) {
+  if (HasHudResourceDescription(resource)) {
     image.described = true;
     image.width = resource.width;
     image.height = resource.height;
-    image.format = resource.native_format;
-    image.mips = resource.mip_levels;
-    image.layers = resource.array_layers;
+    image.format = resource.nativeFormat;
+    image.mips = resource.mipLevels;
+    image.layers = resource.arrayLayers;
     image.samples = 1u;  // sl::Resource carries no sample count; Direct3D 12 asks the resource itself
     image.usage = resource.usage;
   }
@@ -75,36 +67,32 @@ void HudTags::SetStoring(bool storing) noexcept {
   if (!storing) ClearLocked();
 }
 
-void HudTags::Record(const void* viewport, const void* tags, uint32_t count) noexcept {
+void HudTags::Record(const sl::ViewportHandle* viewport, const sl::ResourceTag* tags, uint32_t count) noexcept {
   const std::lock_guard lock(mutex_);
   RecordLocked(NO_FRAME, viewport, tags, count);
 }
 
-void HudTags::RecordForFrame(const void* frame, const void* viewport, const void* tags, uint32_t count) noexcept {
-  // The token arrives as a reference to an abstract Streamline object; a game may pass a null one (MFG Unlocker
-  // records a crash from reading it). Test its address through a volatile so the null test is not folded away.
-  const void* volatile address = frame;
-  if (address == nullptr) return;
+void HudTags::RecordForFrame(const sl::FrameToken* frame, const sl::ViewportHandle* viewport, const sl::ResourceTag* tags, uint32_t count) noexcept {
+  if (frame == nullptr) return;
   const std::lock_guard lock(mutex_);
-  RecordLocked(reinterpret_cast<uintptr_t>(address), viewport, tags, count);
+  RecordLocked(reinterpret_cast<uintptr_t>(frame), viewport, tags, count);
 }
 
-void HudTags::RecordLocked(uintptr_t key, const void* viewport, const void* tags, uint32_t count) {
+void HudTags::RecordLocked(uintptr_t key, const sl::ViewportHandle* viewport, const sl::ResourceTag* tags, uint32_t count) {
   if (api_ == TagApi::UNKNOWN || tags == nullptr) return;
-  const uint32_t viewport_id = (storing_ ? ViewportId(viewport) : 0u);
-  const auto* const list = static_cast<const sl_layout::ResourceTag*>(tags);
+  const uint32_t viewport_id = storing_ && viewport ? static_cast<uint32_t>(*viewport) : 0u;
   for (uint32_t index = 0u; index < count; ++index) {
-    const sl_layout::ResourceTag& tag = list[index];
-    if (!(tag.base.type == sl_layout::RESOURCE_TAG_TYPE)) continue;
+    const sl::ResourceTag& tag = tags[index];
+    if (tag.structType != sl::ResourceTag::s_structType) continue;
     if (std::ranges::find(observed_types_, tag.type) == observed_types_.end()) {
       observed_types_.push_back(tag.type);
       nr::Logf(nr::LogLevel::INFO, "Streamline ResourceTag BufferType {} ({}) observed", tag.type, BufferTypeName(tag.type));
     }
     if (!storing_) continue;
     size_t slot = SLOTS;
-    if (tag.type == sl_layout::HUDLESS_COLOR) slot = SLOT_HUDLESS;
-    if (tag.type == sl_layout::UI_ALPHA) slot = SLOT_ALPHA;
-    if (tag.type == sl_layout::UI_COLOR_AND_ALPHA) slot = SLOT_COLOUR;
+    if (tag.type == sl::kBufferTypeHUDLessColor) slot = SLOT_HUDLESS;
+    if (tag.type == sl::kBufferTypeUIAlpha) slot = SLOT_ALPHA;
+    if (tag.type == sl::kBufferTypeUIColorAndAlpha) slot = SLOT_COLOUR;
     if (slot == SLOTS) continue;
     auto frame = std::ranges::find_if(frames_, [&](const Frame& f) { return f.viewport == viewport_id && f.key == key; });
     if (frame == frames_.end()) {

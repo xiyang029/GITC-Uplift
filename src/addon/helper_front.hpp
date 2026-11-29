@@ -91,7 +91,6 @@ struct HelperDevice {
   bool ex_checked = false;
   uint32_t ex_presents = 0u;  // present events of a 9Ex device, counted up to 2: the second proves the first real Present returned
   bool d3d9_ex = false;       // a Direct3D 9Ex device (KMT)
-  std::string mask_note;      // the overlay's "NR mask" line
   // Launchpad's technique and the Uplift technique are both enabled (Setup's Launchpad option); the host sets it at each present.
   bool launchpad_ready = false;
   bool lumenite_ready = false;      // the same for Lumenite's Kernel (Setup's Lumenite option)
@@ -192,7 +191,6 @@ struct HelperFrame {
   reshade::api::effect_technique marker = {0u};  // 0 when the Uplift technique is off
   RenderedMarker early_marker{};
   const ui::Settings* settings = nullptr;
-  const ui::OverlayState* overlay = nullptr;
   bool nr_allowed = true;          // the host's NrClaim
   bool claimed_elsewhere = false;  // NR is on and the claim went to another device: Present returns after noting it
   bool drain_now = false;          // transitions (64-bit Vulkan): NR's owner moved away from the helper, which drains with no grace

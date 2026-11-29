@@ -53,19 +53,15 @@ nr::foveation::Plan FoveatedWorkPlan(bool enabled, const nr::foveation::Shares& 
                                          landscape ? nr::MIN_NR_SHORT_SIDE : nr::MIN_NR_LONG_SIDE);
 }
 
-nr::Size WorkSizeSettle::Update(nr::Size target, std::chrono::steady_clock::time_point now, bool held) {
+nr::Size WorkSizeSettle::Update(nr::Size target, std::chrono::steady_clock::time_point now,
+                                std::optional<CustomWorkScale> custom_scale) {
   if (target != last_target_) {
     last_target_ = target;
     target_since_ = now;
   }
-  if (held) {
-    was_held_ = true;
-    if (applied_.Empty()) {
-      applied_ = target;  // nothing applied yet: there is nothing to hold
-    }
-    return applied_;
-  }
-  if (applied_.Empty() || std::exchange(was_held_, false)) {
+  const auto previous_scale = std::exchange(custom_scale_, custom_scale);
+  const bool new_custom_scale = previous_scale && custom_scale && previous_scale != custom_scale;
+  if (applied_.Empty() || new_custom_scale) {
     applied_ = target;
     differing_since_.reset();
     return applied_;
@@ -93,7 +89,7 @@ void WorkSizeSettle::Reset() {
   applied_ = {};
   last_target_ = {};
   differing_since_.reset();
-  was_held_ = false;
+  custom_scale_.reset();
 }
 
 }  // namespace uplift::sources

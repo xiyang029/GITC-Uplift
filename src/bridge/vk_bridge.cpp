@@ -421,19 +421,19 @@ bool VkBridge::RunCpuOrdered(vk::GameHost& host, const VkImageInfo& back_buffer,
   return true;
 }
 
-MaskCopy VkBridge::CopyMask(vk::GameHost& host, const VkImageInfo& mask) {
-  if (!latch_.empty()) return {};
+void VkBridge::CopyMask(vk::GameHost& host, const VkImageInfo& mask) {
+  if (!latch_.empty()) return;
   const std::optional<color::MaskFormatInfo> format = color::DescribeMaskFormat(mask.format);
   if (!format || mask.samples != 1u || vk::VkFormatOf(format->view_format) == VK_FORMAT_UNDEFINED) {
     ReleaseMask(host);
-    return {.unsupported = true};
+    return;
   }
-  if (mask.image == VK_NULL_HANDLE || !host.Valid()) return {};
+  if (mask.image == VK_NULL_HANDLE || !host.Valid()) return;
   // Shared in the typed view format; the source keeps its own (a sRGB RGBA8 mask copies as raw texels).
   if (!mask_.d3d12 || mask_.size != mask.size || mask_.format != format->view_format) {
     Retire(host, &mask_);
     mask_fresh_ = false;
-    if (mask_failure_ && mask_failure_->Matches(mask.size, format->view_format)) return {};
+    if (mask_failure_ && mask_failure_->Matches(mask.size, format->view_format)) return;
     std::string failure;
     if (!CreateShared(mask.size, format->view_format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
                       format->bytes_per_pixel, L"Uplift shared mask", &mask_, &failure)) {
@@ -441,13 +441,12 @@ MaskCopy VkBridge::CopyMask(vk::GameHost& host, const VkImageInfo& mask) {
       mask_failure_ = ShareFailure{.size = mask.size, .format = format->view_format, .cause = failure};
       nr::Logf(nr::LogLevel::WARN, "UPLIFT_MASK could not be shared with the private Direct3D 12 device (DXGI_FORMAT {}, {})",
                static_cast<int>(format->view_format), failure);
-      return {};
+      return;
     }
     mask_failure_.reset();
   }
   vk::RecordMaskCopy(host, mask.image, mask_.vulkan.image);
   mask_fresh_ = true;
-  return {.size = mask.size};
 }
 
 void VkBridge::ReleaseMask(vk::GameHost& host) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 
 namespace uplift::addon {
 
@@ -22,12 +23,16 @@ class SwapchainSelector {
   // ever compared, never dereferenced, so a stale pointer from an already-destroyed swap chain is
   // safe to pass and to keep as `Primary()` until something else earns the handover.
   bool OnPresent(const void* swapchain, std::chrono::steady_clock::time_point now);
+  void BeginPacing() { ++pacing_; }
+  void EndPacing(std::chrono::steady_clock::time_point now);
+  void Forget(const void* swapchain);
   [[nodiscard]] const void* Primary() const { return primary_; }
 
  private:
   std::chrono::milliseconds handover_;
   const void* primary_ = nullptr;
   std::chrono::steady_clock::time_point last_present_;
+  std::size_t pacing_ = 0u;
 };
 
 }  // namespace uplift::addon

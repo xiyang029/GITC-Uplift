@@ -26,14 +26,20 @@ inline constexpr double PERFORMANCE_SCALE = 0.5;
 // A smaller image remains unwarped and will be skipped by the recording.
 [[nodiscard]] nr::foveation::Plan FoveatedWorkPlan(bool enabled, const nr::foveation::Shares& shares, nr::Size output, nr::Size uniform);
 
+struct CustomWorkScale {
+  double width;
+  double height;
+  bool operator==(const CustomWorkScale&) const = default;
+};
+
 // The applied size moves to the target:
 // - once the target has differed from it by more than SETTLE_PERCENT in either side for SETTLE_TIME;
 // - once the target has rested (stayed unchanged) for SETTLE_TIME, whatever the difference;
-// - at once on the first update after construction or Reset, and on the first update after a hold.
-// While `held` (the Custom slider is being dragged) the applied size waits.
+// - at once on the first update after construction or Reset, or when a committed Custom scale changes.
 class WorkSizeSettle {
  public:
-  nr::Size Update(nr::Size target, std::chrono::steady_clock::time_point now, bool held);
+  nr::Size Update(nr::Size target, std::chrono::steady_clock::time_point now,
+                  std::optional<CustomWorkScale> custom_scale = std::nullopt);
   void Reset();
 
  private:
@@ -41,7 +47,7 @@ class WorkSizeSettle {
   nr::Size last_target_;
   std::chrono::steady_clock::time_point target_since_;
   std::optional<std::chrono::steady_clock::time_point> differing_since_;
-  bool was_held_ = false;
+  std::optional<CustomWorkScale> custom_scale_;
 };
 
 }  // namespace uplift::sources

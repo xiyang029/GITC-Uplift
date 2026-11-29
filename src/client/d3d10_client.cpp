@@ -65,7 +65,7 @@ ipc::Target D3D10Client::Describe(ID3D10Resource* back_buffer, bool enabled, boo
       if (relay_->CreateKeyed(size, back_buffer_format, format->bytes_per_pixel, &color_, &result)) {
         color_failure_.reset();
       } else {
-        color_failure_ = ShareFailure{.size = size, .format = back_buffer_format, .cause = {.result = result}};
+        color_failure_ = ShareFailure{.size = size, .format = back_buffer_format, .cause = result};
       }
     }
   }
@@ -89,7 +89,7 @@ ipc::Target D3D10Client::Describe(ID3D10Resource* back_buffer, bool enabled, boo
   std::string problem;
   if (usable && color_failure_ && color_failure_->Matches(size, back_buffer_format)) {
     problem = std::format("The back buffer could not be shared with the Direct3D 11 relay (DXGI_FORMAT {}, HRESULT {:#010x})",
-                          static_cast<int>(back_buffer_format), static_cast<uint32_t>(color_failure_->cause.result));
+                          static_cast<int>(back_buffer_format), static_cast<uint32_t>(color_failure_->cause));
   } else if (relay_->Stopped() && d3d11_->Latch().empty()) {
     problem = bridge::KeyedRelay::Sentence(relay_->Reason());
   }
@@ -132,7 +132,7 @@ bool D3D10Client::Run(ID3D10Resource* back_buffer, ID3D10Resource* motion, addon
         motion_failure_.reset();
       } else {
         // Logged once: not retried for this size.
-        motion_failure_ = ShareFailure{.size = size, .format = DXGI_FORMAT_R16G16_FLOAT, .cause = {.result = result}};
+        motion_failure_ = ShareFailure{.size = size, .format = DXGI_FORMAT_R16G16_FLOAT, .cause = result};
         nr::Logf(nr::LogLevel::WARN,
                  "UPLIFT_MV could not be shared with the Direct3D 11 relay (HRESULT {:#010x}); NR runs without LaunchPad's motion",
                  static_cast<uint32_t>(result));
@@ -178,32 +178,31 @@ bool D3D10Client::Run(ID3D10Resource* back_buffer, ID3D10Resource* motion, addon
   return copied_back;
 }
 
-MaskCopy D3D10Client::CopyMask(ID3D10Resource* mask, NrLink& link) {
+void D3D10Client::CopyMask(ID3D10Resource* mask, NrLink& link) {
   SyncLatches(link);
-  if (d3d11_->Kind() != ipc::Transport::FENCED) return {.unsupported = true};  // no mask or motion on the CPU-ordered path (the notes say so)
-  if (Stopped()) return {};
+  if (d3d11_->Kind() != ipc::Transport::FENCED) return;  // no mask or motion on the CPU-ordered path (the notes say so)
+  if (Stopped()) return;
   const std::optional<D3D10_TEXTURE2D_DESC> description = bridge::TextureDesc(mask);
   const std::optional<color::MaskFormatInfo> format =
       (description ? color::DescribeMaskFormat(description->Format) : std::nullopt);
   if (!format || description->SampleDesc.Count != 1u) {
     ReleaseMask();
-    return {.unsupported = true};
+    return;
   }
   const nr::Size size = {description->Width, description->Height};
   if (mask_.relay && (mask_.size != size || mask_.format != format->view_format)) {
     relay_->Drop(&mask_);
   }
   if (!mask_.relay) {
-    // Which step failed decides the mask note's wording.
-    if (mask_failure_ && mask_failure_->Matches(size, format->view_format)) return {.relay_failed = !mask_failure_->cause.helper};
+    if (mask_failure_ && mask_failure_->Matches(size, format->view_format)) return;
     HRESULT result = S_OK;
     // In the typed view format: a D3D10 copy stays inside one typeless group, as on D3D11.
     if (!relay_->CreateKeyed(size, format->view_format, format->bytes_per_pixel, &mask_, &result)) {
       // Logged once: not retried for this size and format.
-      mask_failure_ = ShareFailure{.size = size, .format = format->view_format, .cause = {.result = result}};
+      mask_failure_ = bridge::MaskShareFailure{.size = size, .format = format->view_format};
       nr::Logf(nr::LogLevel::WARN, "UPLIFT_MASK could not be shared with the Direct3D 11 relay (DXGI_FORMAT {}, HRESULT {:#010x})",
                static_cast<int>(format->view_format), static_cast<uint32_t>(result));
-      return {.relay_failed = true};
+      return;
     }
     mask_failure_.reset();
   }
@@ -211,13 +210,13 @@ MaskCopy D3D10Client::CopyMask(ID3D10Resource* mask, NrLink& link) {
   // The colour's hand-off.
   if (!relay_->Hand(mask_, mask)) {
     SyncLatches(link);
-    return {};
+    return;
   }
   game_->Flush();
   std::optional<bridge::KeyedRelay::KeyGuard> key;
   if (!relay_->Take(mask_, &key)) {
     SyncLatches(link);
-    return {};
+    return;
   }
   const MaskCopy copied = d3d11_->CopyMask(mask_.relay.Get(), link);
   key.reset();
@@ -225,11 +224,10 @@ MaskCopy D3D10Client::CopyMask(ID3D10Resource* mask, NrLink& link) {
   if (!copied.size && !copied.unsupported && !copied.busy) {
     // The helper could not share it (RGBA32F, for one): not handed over again for this size and format until a re-enable, instead of two
     // full-frame copies a frame for nothing.
-    mask_failure_ = ShareFailure{.size = size, .format = format->view_format, .cause = {.result = E_FAIL, .helper = true}};
+    mask_failure_ = bridge::MaskShareFailure{.size = size, .format = format->view_format};
     relay_->Drop(&mask_);
   }
   relay_->Flush();
-  return copied;
 }
 
 void D3D10Client::ReleaseMask() {

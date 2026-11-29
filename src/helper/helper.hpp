@@ -17,7 +17,6 @@
 #include "ipc/protocol.hpp"
 #include "nr/budget.hpp"
 #include "nr/log.hpp"
-#include "ui/controls_coalescer.hpp"
 #include "ui/settings.hpp"
 
 namespace uplift::helper {
@@ -91,7 +90,6 @@ class Helper {
   ui::Settings settings_;
   uint64_t settings_generation_ = 0u;
   bool settings_loaded_ = false;
-  ui::ControlsCoalescer coalescer_;
   std::optional<nr::MemoryInfo> last_game_memory_;  // the add-on's figures, for RealHost::QueryMemory
   bool snippet_found_ = false;
 #ifdef UPLIFT_HELPER_IDENTITY_NR

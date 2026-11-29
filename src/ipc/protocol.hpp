@@ -84,7 +84,7 @@ struct Frame {
   uint64_t settings_generation = 0u;
   uint64_t game_budget = 0u;  // the game process's DXGI local budget and usage; 0 = not measured this frame
   uint64_t game_usage = 0u;
-  uint32_t drag_bits = 0u;  // ui::DragState, bit i = its i-th field in declaration order
+  uint32_t reserved_drag_bits = 0u;  // former drag preview bits; retain the wire layout
   uint32_t marker_expected = 0u;
   uint32_t nr_allowed = 1u;
   uint32_t unreported_point = 0u;  // addon::TriggerPoint the add-on reached last frame without a RUN

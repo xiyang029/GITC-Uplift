@@ -38,42 +38,40 @@ constexpr ImVec4 Fade(const ImVec4& color, float alpha) {
 
 constexpr ImVec4 kTransparent = ImVec4(0.f, 0.f, 0.f, 0.f);
 
-// Near-black panel, neutral controls and one accent.
-constexpr ImVec4 kBgWindow = Hex(0x090B10, 0.97f);
-constexpr ImVec4 kBgControl = Hex(0x1F2024);
-constexpr ImVec4 kBgPopup = Hex(0x2A2B31);
-constexpr ImVec4 kBgControlHover = Mix(kBgControl, kBgPopup, 0.70f);
-constexpr ImVec4 kBgControlActive = Mix(kBgPopup, Hex(0xFFFFFF), 0.10f);
-constexpr ImVec4 kTextPrimary = Hex(0xF7F8F8);
-constexpr ImVec4 kTextSecondary = Hex(0xB2B7BB);
-constexpr ImVec4 kTextTertiary = Hex(0x8A8F98);  // hints, captions, the 11 px footnotes
-constexpr ImVec4 kTextFaint = Hex(0x62666D);     // the quietest line in a card
-constexpr ImVec4 kBad = Hex(0xF18B89);  // semantic safety warning only
-// Controls use a brighter accent; primary action fills are darker for white-text contrast.
-constexpr ImVec4 kAccent = Hex(0x828FFF);
-constexpr ImVec4 kPrimary = Hex(0x5E6AD2);
-constexpr ImVec4 kPrimaryHover = Hex(0x6C78E8);
-constexpr ImVec4 kPrimaryActive = Hex(0x4C55B8);
+// Low-contrast neutral surfaces; colour is reserved for active controls and status.
+constexpr ImVec4 kBgWindow = Hex(0x0D0F13);
+constexpr ImVec4 kBgPanel = Hex(0x15171C);
+constexpr ImVec4 kBgControl = Hex(0x222429);
+constexpr ImVec4 kBgPopup = Hex(0x1C1E24);
+constexpr ImVec4 kBgControlHover = Hex(0x2B2E35);
+constexpr ImVec4 kBgControlActive = Hex(0x33363E);
+constexpr ImVec4 kBorder = Hex(0x2D3038);
+constexpr ImVec4 kTextPrimary = Hex(0xF4F5F7);
+constexpr ImVec4 kTextSecondary = Hex(0xC2C5CE);
+constexpr ImVec4 kTextTertiary = Hex(0x9DA2AF);
+constexpr ImVec4 kTextFaint = Hex(0x848997);
+constexpr ImVec4 kBad = Hex(0xF18B89);
+constexpr ImVec4 kAccent = Hex(0xA1ADFF);
+constexpr ImVec4 kPrimary = Hex(0x4D5CB7);
+constexpr ImVec4 kPrimaryHover = Hex(0x5765BF);
+constexpr ImVec4 kPrimaryActive = Hex(0x424E9D);
 constexpr ImVec4 kOnPrimary = Hex(0xFFFFFF);
-constexpr ImVec4 kAccentHalo = Fade(kAccent, 0.32f);
+constexpr ImVec4 kAccentHalo = Fade(kAccent, 0.22f);
 constexpr ImVec4 kAccentStrong = Fade(kAccent, 0.70f);
-constexpr ImVec4 kSelected = Mix(kBgControl, kAccent, 0.19f);
-constexpr ImVec4 kSelectedHover = Mix(kBgControlHover, kAccent, 0.24f);
-constexpr ImVec4 kSelectedActive = Mix(kBgControlActive, kAccent, 0.30f);
-constexpr ImVec4 kSurfaceHover = Fade(kTextPrimary, 0.08f);
-constexpr ImVec4 kSurfaceActive = Fade(kTextPrimary, 0.16f);
-// White is reserved for the navigation. Body rows use tonal fills to keep the text and controls readable.
-constexpr ImVec4 kPlateInk = Hex(0x0A0A0B);
+constexpr ImVec4 kSelected = Mix(kBgPanel, kAccent, 0.09f);
+constexpr ImVec4 kSurfaceHover = Fade(kTextPrimary, 0.065f);
+constexpr ImVec4 kSurfaceActive = Fade(kTextPrimary, 0.12f);
 
 constexpr float kBaseFont = 13.f;      // unit reference for the existing panel geometry
 constexpr float kBodyFont = 19.f;      // body size in pixels at 96 DPI
-constexpr float kHeadingScale = 1.2f;   // card and group headings: the reference panel's bold captions
-constexpr float kRowLabelScale = 1.03f;  // row labels, a touch larger than the body so they read as bold
+constexpr float kTitleScale = 1.22f;
+constexpr float kHeadingScale = 1.15f;
+constexpr float kCaptionScale = 0.86f;
 constexpr float kGroupHeadingScale = 1.08f;
 
 // Row geometry measured in the body font; the width limit is relative to the current column.
-constexpr float kLabelEm = 10.5f;
-constexpr float kLabelShare = 0.42f;
+constexpr float kLabelEm = 16.f;
+constexpr float kLabelShare = 0.46f;
 constexpr float kTooltipEm = 35.f;
 
 }  // namespace tokens
@@ -100,46 +98,17 @@ inline float CardInset() { return Units(3); }
 inline float CardGap() { return Units(4); }
 inline float SnapDown(float size) { const float step = Units(1); return std::floor(size / step) * step; }
 inline float SnapUp(float size) { const float step = Units(1); return std::ceil(size / step) * step; }
-// Radii, one step rounder than Linear's 5-7 / 8 bound, towards the reference panel: 6 for a control, 10 for a
-// card, and a capsule wherever a control is a pill (a tab, a footer action).
-inline float ControlRadius() { return SnapUp(Units(1.5f)); }
-inline float CardRadius() { return SnapUp(Units(2.5f)); }
+inline float ControlRadius() { return Units(1.5f); }
+inline float CardRadius() { return Units(2.f); }
 inline float CapsuleRadius() { return 999.f; }
-
-// Leave two body lines of room before snapping to the panel grid.
-inline float RowHeight() { return SnapUp(gui::GetFontSize() * 2.3f); }
+inline float Hairline() { return (std::max)(1.f, std::round(Px(0.8f))); }
+inline float HeaderHeight() { return SnapUp(gui::GetFontSize() * 1.95f); }
+inline float CloseSize() { return SnapUp(gui::GetFontSize() * 1.75f); }
 
 inline ImU32 ToU32(const ImVec4& color) { return ImGui::GetColorU32(color); }
 
-
-// A soft shadow: stacked rounded rects, each a step wider and fainter than the one inside it, so the edge
-// falls off instead of ending on a line. ImGui has no blurred primitive, and this is what replaces the single
-// hairline border a surface used to draw. Draw it before the surface, into a draw list that is not clipped to
-// the surface's own rect.
-inline void SoftShadow(ImDrawList* draw, const ImVec2& lo, const ImVec2& hi, float rounding, float strength = 1.f) {
-  constexpr int kLayers = 4;
-  const float unit = (std::max)(1.f, Px(1.f));
-  // The shadow falls downward: the surface sits above what it covers, so the offset grows with each layer.
-  for (int layer = kLayers; layer >= 1; --layer) {
-    const float grow = unit * static_cast<float>(layer);
-    const float drop = grow * 0.55f;
-    const ImU32 ink = ToU32(tokens::Fade(tokens::kPlateInk, strength * 0.10f / static_cast<float>(layer)));
-    draw->AddRectFilled(ImVec2(lo.x - grow, lo.y - grow + drop), ImVec2(hi.x + grow, hi.y + grow + drop), ink,
-                        rounding + grow);
-  }
-}
-
-// The translucent fill of a raised surface: no border, and light enough that the panel behind it still reads.
-inline void SurfaceFill(ImDrawList* draw, const ImVec2& lo, const ImVec2& hi, float fill_alpha) {
-  draw->AddRectFilled(lo, hi, ToU32(tokens::Fade(tokens::kBgControl, fill_alpha)), CardRadius());
-}
-
-// A raised surface in one call, for a caller whose draw list is not clipped to the rect: the shadow falls
-// outside the rect, so whatever follows has to leave it room.
-inline void RaisedSurface(ImDrawList* draw, const ImVec2& lo, const ImVec2& hi, float fill_alpha,
-                          float strength = 1.f) {
-  SoftShadow(draw, lo, hi, CardRadius(), strength);
-  SurfaceFill(draw, lo, hi, fill_alpha);
+inline void PanelSurface(ImDrawList* draw, const ImVec2& lo, const ImVec2& hi) {
+  draw->AddRectFilled(lo, hi, ToU32(tokens::kBgPanel), CardRadius());
 }
 
 // Small, ID-backed transitions keep animation state with ImGui's window and disappear with it.
@@ -162,12 +131,12 @@ inline float Animate(ImGuiID id, float target, float duration) {
 // The panel's transitions, one duration each, so the whole panel speeds up or slows down together.
 namespace motion {
 constexpr float kSliderFollow = 0.06f;  // the rail catching up with a knob that is being dragged, not a transition
-constexpr float kToggle = 0.20f;        // a switch's track and thumb sliding over
-constexpr float kHover = 0.22f;         // a control's hover and press wash, and a tab's own
+constexpr float kToggle = 0.12f;
+constexpr float kHover = 0.09f;
 constexpr float kChoiceFeedback = 0.075f;
 constexpr float kChoiceSlide = 0.16f;
-constexpr float kTabSlide = 0.32f;      // the plate and content moving between tabs
-constexpr float kIntro = 0.36f;         // the panel's opening slide and fade
+constexpr float kTabSlide = 0.15f;
+constexpr float kIntro = 0.22f;
 
 constexpr float EaseOut(float t) { return 1.f - (1.f - t) * (1.f - t); }
 }  // namespace motion
@@ -199,8 +168,9 @@ class StyleScope {
     ++vars_;
     return *this;
   }
-  // The accent as a control's fill and the window's colour as its words: the panel's primary action.
-  StyleScope& AccentButton() { return Button(tokens::kPrimary, tokens::kPrimaryHover, tokens::kPrimaryActive, tokens::kOnPrimary); }
+  StyleScope& AccentButton() {
+    return Button(tokens::kPrimary, tokens::kPrimaryHover, tokens::kPrimaryActive, tokens::kOnPrimary);
+  }
   // A button with no surface of its own: the reset arrows and other quiet icon actions.
   StyleScope& FlatButton(const ImVec4& text = tokens::kTextSecondary) {
     return Button(tokens::kTransparent, tokens::kSurfaceHover, tokens::kSurfaceActive, text);
@@ -219,9 +189,7 @@ class StyleScope {
 
 namespace detail {
 
-// Every colour the panel puts into ImGui's style, as one table: a single list to read, and no call site
-// left to drift from the tokens. The tinted states are composed with tokens::Mix, so the accent is the
-// only saturated hue anywhere in the panel.
+// Native widgets share the same roles as the custom-drawn controls.
 struct SlotColor {
   ImGuiCol slot;
   ImVec4 color;
@@ -229,10 +197,12 @@ struct SlotColor {
 
 constexpr SlotColor kPalette[] = {
     {ImGuiCol_Text, tokens::kTextPrimary},
+    {ImGuiCol_TextDisabled, tokens::kTextFaint},
     {ImGuiCol_TextLink, tokens::kTextSecondary},
     {ImGuiCol_WindowBg, tokens::kBgWindow},
     {ImGuiCol_PopupBg, tokens::kBgPopup},
-    {ImGuiCol_Border, tokens::kTransparent},
+    {ImGuiCol_Border, tokens::kBorder},
+    {ImGuiCol_BorderShadow, tokens::kTransparent},
 
     // Text fields and native slider fallbacks.
     {ImGuiCol_FrameBg, tokens::kBgControl},
@@ -250,8 +220,8 @@ constexpr SlotColor kPalette[] = {
     {ImGuiCol_ScrollbarGrabActive, tokens::Fade(tokens::kTextPrimary, 0.36f)},
 
     // Native sliders remain available for narrow rows and for text input.
-    {ImGuiCol_SliderGrab, tokens::kAccent},
-    {ImGuiCol_SliderGrabActive, tokens::kPrimary},
+    {ImGuiCol_SliderGrab, tokens::kTextSecondary},
+    {ImGuiCol_SliderGrabActive, tokens::kAccent},
     {ImGuiCol_InputTextCursor, tokens::kAccent},
     {ImGuiCol_NavCursor, tokens::kAccentStrong},
     {ImGuiCol_TextSelectedBg, tokens::kAccentHalo},
@@ -268,14 +238,14 @@ inline void ApplyPanelStyle() {
   style.WindowBorderSize = 0.f;
   style.ChildBorderSize = 0.f;
   style.FrameBorderSize = 0.f;
-  style.PopupBorderSize = 0.f;
+  style.PopupBorderSize = Hairline();
 
   const float step = GridStep(scale);
   style.WindowRounding = CardRadius();
   style.PopupRounding = CardRadius();
   style.ScrollbarRounding = ControlRadius();
   style.WindowPadding = ImVec2(3.f * step, 3.f * step);
-  style.FramePadding = ImVec2(10.f * scale, 6.f * scale);
+  style.FramePadding = ImVec2(2.f * step, step);
   style.FrameRounding = ControlRadius();
   style.GrabRounding = ControlRadius();
   style.ItemSpacing = ImVec2(step, step);
@@ -285,7 +255,7 @@ inline void ApplyPanelStyle() {
   style.ScrollbarPadding = 0.f;
   style.WindowMinSize = ImVec2(32.f * scale, 32.f * scale);
 
-  style.DisabledAlpha = 0.55f;
+  style.DisabledAlpha = 0.62f;
 
   for (const SlotColor& entry : kPalette) {
     style.Colors[entry.slot] = entry.color;

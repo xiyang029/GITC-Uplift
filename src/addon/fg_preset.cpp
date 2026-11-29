@@ -2,11 +2,15 @@
 
 #include <MinHook.h>
 #include <nvapi.h>
+#include <NvApiDriverSettings.h>
 
 #include <atomic>
 #include <cstring>
 #include <intrin.h>
+#include <mutex>
+#include <optional>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <psapi.h>
@@ -15,6 +19,7 @@
 #include "ngx_hooks/hook_installer.hpp"  // IsNgxCoreFileName: the core is a preset reader too
 #include "ngx_hooks/minhook_once.hpp"
 #include "nr/log.hpp"
+#include "ui/settings.hpp"
 
 namespace uplift::addon {
 namespace {
@@ -24,34 +29,99 @@ namespace {
 using DrsSetting = NVDRS_SETTING;
 constexpr uint32_t SETTING_VERSION = NVDRS_SETTING_VER;
 
-// The DLSS-FG preset setting, and the values the provider understands (MFG-Unlocker's findings).
-// The setting id itself is not in nvapi.h: NVIDIA documents the DRS API
-// (https://docs.nvidia.com/nvapi/group__drsapi.html), not the per-feature setting ids, which each
-// feature's own integration introduces. The id was read out of the runtime, not guessed.
-constexpr uint32_t FG_PRESET_ID = 0x10E41DF1u;
+// Driver-setting IDs and preset values come from the pinned official NVAPI header.
+constexpr uint32_t FG_PRESET_ID = NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION_ID;
 // DLSS Super Resolution's and Ray Reconstruction's own preset settings, read once per provider at its
 // initialization (NGXDLAA / NGXDLSSD's ReadValuesFromDRS) exactly like the FG one. A value found there
 // -- an NVIDIA App override, or the driver's -- outranks the per-Create hint keys the live SR/RR swap
 // writes (ngx_hooks/dlss_overrides.hpp) for the whole session. That read is therefore always answered
 // "not set" -- the suppression below, which MFG-Unlocker's dlss_sr_policy.h documents -- and those
-// hints decide. Ids after MFG-Unlocker, MIT.
-constexpr uint32_t SR_PRESET_ID = 0x10E41DF3u;
-constexpr uint32_t RR_PRESET_ID = 0x10E41DF7u;
+// hints decide.
+constexpr uint32_t SR_PRESET_ID = NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION_ID;
+constexpr uint32_t RR_PRESET_ID = NGX_DLSS_RR_OVERRIDE_RENDER_PRESET_SELECTION_ID;
+
+constexpr uint32_t NativeFgPreset(uint32_t choice) {
+  switch (static_cast<ui::FgPresetOverride>(choice)) {
+    case ui::FgPresetOverride::A: return NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION_RENDER_PRESET_A;
+    case ui::FgPresetOverride::B: return NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION_RENDER_PRESET_B;
+    case ui::FgPresetOverride::C: return NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION_RENDER_PRESET_C;
+    default: return NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION_OFF;
+  }
+}
+
+constexpr bool IsForcedFgPreset(uint32_t preset) {
+  switch (preset) {
+    case NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION_RENDER_PRESET_A:
+    case NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION_RENDER_PRESET_B:
+    case NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION_RENDER_PRESET_C:
+      return true;
+    default: return false;
+  }
+}
 
 // ---- The filter: rewrite the FG preset id's answer after the driver's ----
 
-std::atomic<uint32_t> g_desired{0};  // the panel's choice, 0 = follow
+std::atomic<uint32_t> g_desired{NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION_OFF};  // native preset, OFF = follow
 // The provider's cached configuration slot and the choice the cached reader last served (see the
 // configuration-slot block below).
 std::atomic<void**> g_config_slot{nullptr};
-std::atomic<uint32_t> g_last_served{0};
+std::atomic<uint32_t> g_last_served{NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION_OFF};
 // How many times the provider's cached configuration has been reset. The FG controller (sl_fg_hooks'
 // live switch) waits for this to move after it turns frame generation off for a drain.
 std::atomic<uint64_t> g_resets{0};
 // The panel value the live switch has already been asked to apply: a drain is attempted once per
 // distinct choice, never once per present (a provider that refuses the reset would otherwise be
 // driven off and on every frame).
-std::atomic<uint32_t> g_switch_requested{0};
+// Addon-only marker: Game/OFF is a real switch target too, so it cannot mean "no request".
+constexpr uint32_t kNoSwitchRequested = UINT32_MAX;
+std::atomic<uint32_t> g_switch_requested{kNoSwitchRequested};
+
+struct OriginalFgSetting {
+  bool found;
+  uint32_t preset;
+};
+std::mutex g_original_settings_mutex;
+std::unordered_map<HMODULE, OriginalFgSetting> g_original_settings;
+
+HMODULE ModuleAt(const void* address) {
+  HMODULE module = nullptr;
+  if (address) GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                 static_cast<LPCWSTR>(address), &module);
+  return module;
+}
+
+// Keep the genuine DRS answer before forcing it. The provider can cache our rewritten answer
+// for the process's lifetime, so clearing just its model configuration cannot restore Game.
+void RememberOriginalSetting(const void* caller, const void* reader, NvAPI_Status result, const DrsSetting& setting) {
+  const auto module = ModuleAt(caller);
+  if (module == nullptr) return;
+  const auto provider = ModuleAt(reader);
+  bool provider_read = (provider == module);
+  if (provider != nullptr && !provider_read) {
+    // DRS may be queried through an NGX host in a different module. Bind its genuine answer to
+    // the discovered reader only when that provider is on this read's actual call stack. Merely
+    // being loaded (or being the last caller) does not establish ownership of the setting.
+    void* frames[64]{};
+    const auto count = CaptureStackBackTrace(0u, static_cast<DWORD>(std::size(frames)), frames, nullptr);
+    for (USHORT i = 0u; i < count; ++i) {
+      if (ModuleAt(frames[i]) == provider) {
+        provider_read = true;
+        break;
+      }
+    }
+  }
+  const OriginalFgSetting original{result == NVAPI_OK, result == NVAPI_OK ? setting.u32CurrentValue : 0u};
+  const std::lock_guard lock(g_original_settings_mutex);
+  g_original_settings.try_emplace(module, original);
+  if (provider_read) g_original_settings.try_emplace(provider, original);
+}
+
+std::optional<OriginalFgSetting> OriginalSetting(const void* reader) {
+  const auto module = ModuleAt(reader);
+  const std::lock_guard lock(g_original_settings_mutex);
+  const auto found = g_original_settings.find(module);
+  return found == g_original_settings.end() ? std::nullopt : std::optional{found->second};
+}
 
 void** FindConfigSlot(HMODULE module, uintptr_t helper0, uintptr_t helper1);
 
@@ -64,19 +134,8 @@ bool CompatibleRead(NvAPI_Status result, const DrsSetting& setting) {
              || (result == NVAPI_OK && setting.settingType == NVDRS_DWORD_TYPE));
 }
 
-// Writes `preset` into `setting` as a current-profile DWORD value; a not-found answer is fabricated
-// into a well-formed setting first (the provider treats a missing setting as "no override").
+// CompatibleRead has already validated the version. Override the current-profile DWORD value.
 void OverrideRead(DrsSetting& setting, uint32_t preset) {
-  if (setting.version != SETTING_VERSION) {
-    setting = {};
-    setting.version = SETTING_VERSION;
-    setting.settingId = FG_PRESET_ID;
-    setting.settingType = NVDRS_DWORD_TYPE;
-    constexpr char name[] = "Override DLSS-FG preset";
-    for (size_t i = 0; i < sizeof(name); ++i) {
-      setting.settingName[i] = static_cast<uint16_t>(name[i]);
-    }
-  }
   setting.settingLocation = NVDRS_CURRENT_PROFILE_LOCATION;  // for this returned value only
   setting.isCurrentPredefined = 0;
   std::memset(&setting.binaryCurrentValue, 0, sizeof(setting.binaryCurrentValue));
@@ -101,11 +160,16 @@ std::atomic<HMODULE> g_hooked_modules[4] = {};  // providers whose reader (and m
 bool __cdecl CachedReaderDetour(uint32_t id, uint32_t* value) {
   const auto original = reinterpret_cast<bool (__cdecl*)(uint32_t, uint32_t*)>(g_reader_original.load(std::memory_order_acquire));
   if (original == nullptr) return false;
-  const bool result = original(id, value);
+  bool result = original(id, value);
   const uint32_t desired = g_desired.load(std::memory_order_relaxed);
-  if (result && id == FG_PRESET_ID && desired >= 1u && desired <= 3u && value != nullptr) {
-    *value = desired;
-    g_last_served.store(desired, std::memory_order_relaxed);
+  if (result && id == FG_PRESET_ID && value != nullptr) {
+    if (IsForcedFgPreset(desired)) {
+      *value = desired;
+      g_last_served.store(desired, std::memory_order_relaxed);
+    } else if (const auto native = OriginalSetting(g_reader_target.load(std::memory_order_acquire))) {
+      result = native->found;
+      if (native->found) *value = native->preset;
+    }
   }
   // Diagnostics: what this read answered, at most once a second, so a rebuild that asks again shows
   // up as another line. It runs after the rewrite, so `value given` is what the provider sees.
@@ -409,8 +473,9 @@ NvAPI_Status FilterRead(const void* caller, uint32_t id, NvAPI_Status result, Dr
                setting != nullptr ? setting->settingId : 0u, setting != nullptr ? setting->settingType : 0u);
     }
   }
-  if (id != FG_PRESET_ID || desired == 0u || desired > 3u || setting == nullptr) return result;
+  if (id != FG_PRESET_ID || !IsForcedFgPreset(desired) || setting == nullptr) return result;
   if (!CompatibleRead(result, *setting)) return result;
+  RememberOriginalSetting(caller, g_reader_target.load(std::memory_order_acquire), result, *setting);
   OverrideRead(*setting, desired);
   // g_last_served is NOT set here: it means "the provider's cached configuration already holds this
   // choice", and NotifyFgQuiescent's early return is what decides whether the cache gets reset. Rewriting
@@ -419,7 +484,8 @@ NvAPI_Status FilterRead(const void* caller, uint32_t id, NvAPI_Status result, Dr
   static std::atomic<bool> logged{false};
   if (!logged.exchange(true)) {
     nr::Logf(nr::LogLevel::INFO, "the FG preset override rewrote the driver's answer ({}); it lands at the game's next DLSS-FG create",
-             (desired == 1u ? "A" : desired == 2u ? "B" : "C"));
+             (desired == NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION_RENDER_PRESET_A ? "A"
+              : desired == NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION_RENDER_PRESET_B ? "B" : "C"));
   }
   return NVAPI_OK;
 }
@@ -433,17 +499,29 @@ using GetSettingFn = NvAPI_Status(__cdecl*)(void* session, void* profile, uint32
 std::atomic<GetSettingFn> g_internal_original{nullptr};
 std::atomic<GetSettingFn> g_public_original{nullptr};
 
+// The public export can call the hooked internal dispatcher. Filter only the outermost call,
+// whose caller is the provider: an already-rewritten inner answer is not an original DRS value.
+thread_local uint32_t g_drs_depth = 0u;
+struct DrsCallScope {
+  DrsCallScope() { ++g_drs_depth; }
+  ~DrsCallScope() { --g_drs_depth; }
+};
+
 NvAPI_Status __cdecl InternalGetSettingDetour(void* session, void* profile, uint32_t id, DrsSetting* setting) {
   const GetSettingFn original = g_internal_original.load(std::memory_order_acquire);
   if (original == nullptr) return NVAPI_SETTING_NOT_FOUND;
+  const DrsCallScope scope;
   const NvAPI_Status result = original(session, profile, id, setting);
+  if (g_drs_depth != 1u) return result;
   return FilterRead(_ReturnAddress(), id, result, setting);
 }
 
 NvAPI_Status __cdecl PublicGetSettingDetour(void* session, void* profile, uint32_t id, DrsSetting* setting) {
   const GetSettingFn original = g_public_original.load(std::memory_order_acquire);
   if (original == nullptr) return NVAPI_SETTING_NOT_FOUND;
+  const DrsCallScope scope;
   const NvAPI_Status result = original(session, profile, id, setting);
+  if (g_drs_depth != 1u) return result;
   return FilterRead(_ReturnAddress(), id, result, setting);
 }
 
@@ -454,10 +532,11 @@ std::atomic<uint32_t> g_install{0};  // 0 = not tried, 1 = hooked, 2 = failed (n
 }  // namespace
 
 void SetFgPresetDesired(uint32_t preset) {
-  g_desired.store(preset, std::memory_order_relaxed);
-  // Back on the game's/driver's own choice: nothing to switch to, so the next A/B/C selection is a
-  // fresh request whatever it was before.
-  if (preset == 0u) g_switch_requested.store(0u, std::memory_order_relaxed);
+  const uint32_t native = NativeFgPreset(preset);
+  if (g_desired.exchange(native, std::memory_order_relaxed) == native) return;
+  // Rearm once per actual choice change, including return to Game. Reapplying an unchanged
+  // setting must not drive a refused configuration reset into an Off/On loop.
+  g_switch_requested.store(kNoSwitchRequested, std::memory_order_relaxed);
 }
 
 
@@ -466,7 +545,7 @@ bool FgPresetSwitchPending() {
   // start, and turning frame generation off and on would not change that.
   if (g_config_slot.load(std::memory_order_acquire) == nullptr) return false;
   const uint32_t desired = g_desired.load(std::memory_order_relaxed);
-  if (desired < 1u || desired > 3u || desired == g_last_served.load(std::memory_order_relaxed)) return false;
+  if (desired == g_last_served.load(std::memory_order_relaxed)) return false;
   // ponytail: one drain per distinct choice. A provider that refuses the reset leaves the switch until
   // the panel changes again or the game restarts; a retry loop would keep driving FG off every frame.
   return g_switch_requested.exchange(desired, std::memory_order_acq_rel) != desired;
@@ -566,7 +645,7 @@ void InstallFgPresetHook() {
 void NotifyFgQuiescent() {
   void** const slot = g_config_slot.load(std::memory_order_acquire);
   const uint32_t desired = g_desired.load(std::memory_order_relaxed);
-  if (slot == nullptr || desired == 0u || desired > 3u || desired == g_last_served.load(std::memory_order_relaxed)) return;
+  if (slot == nullptr || desired == g_last_served.load(std::memory_order_relaxed)) return;
   // Validate the slot's live contents before touching it: object and control pointers, the control
   // block's vtable inside the provider image, and the make_shared layout with both counts at 1.
   void* object = slot[0];
@@ -603,9 +682,9 @@ void NotifyFgQuiescent() {
   // Quiescent (no FG feature lives) and the layout checks out: clear the object word. The provider's
   // next create publishes a fresh configuration, reading the preset through our hooked reader.
   if (InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(slot), nullptr, object) == object) {
-    // g_last_served stays 0: the rebuilt configuration does not hold the panel's choice yet, the cached
-    // reader records it when the provider's next create reads it.
-    g_last_served.store(0u, std::memory_order_relaxed);
+    // The cache is empty. On the next create the reader serves the chosen forced preset, or
+    // leaves the provider's original game/driver answer untouched when returning to Game.
+    g_last_served.store(NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION_OFF, std::memory_order_relaxed);
     g_resets.fetch_add(1u, std::memory_order_release);
     nr::Logf(nr::LogLevel::INFO, "the FG preset override reset the provider's cached configuration; the next FG create rebuilds it with the panel's choice");
   }

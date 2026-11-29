@@ -1,6 +1,5 @@
 #include "addon/dlss_ratio.hpp"
 
-#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <mutex>
@@ -17,14 +16,10 @@ using OptimalSettingsFn = NVSDK_NGX_Result(NVSDK_CONV*)(NVSDK_NGX_Parameter*);
 // The panel's per-mode render scales, whole percent (100 = follow the game), indexed by ui::DlssPresetMode
 // (DLAA, Ultra Quality, Quality, Balanced, Performance, Ultra Performance). Stored as ratios.
 std::atomic<float> g_scales[6] = {1.f, 1.f, 1.f, 1.f, 1.f, 1.f};
-// The callback the block carried before the plant (the snippet's, or none): the planted callback
+// The callback the block carried before the plant (the snippet's): the planted callback
 // rescales its answer. The capability blocks live for the process, so the pointers stay valid.
 std::mutex g_mutex;
 std::unordered_map<const NVSDK_NGX_Parameter*, OptimalSettingsFn> g_originals;
-
-// DLSS's own render ratios as denominators (the OptimalSettings helper's table), by ui::DlssPresetMode.
-// Only used when the block carried no snippet callback to ask first.
-constexpr float DLSS_DENOMINATORS[6] = {1.f, 1.3f, 1.5f, 1.7f, 2.f, 3.f};
 
 // Rescales one dynamic-resolution bound the snippet answered, by how far the override moved the optimal
 // size; untouched when the snippet never set it (a game then applies its own bounds).
@@ -38,65 +33,39 @@ void RescaleBound(NVSDK_NGX_Parameter* block, const char* key, double factor) {
 // selected (output) size into Width/Height and its quality mode into PerfQualityValue; the answer goes
 // back in OutWidth/OutHeight (the recommended render size) and the dynamic-resolution bounds.
 NVSDK_NGX_Result NVSDK_CONV OptimalSettingsCallback(NVSDK_NGX_Parameter* block) {
-  unsigned width = 0u, height = 0u;
-  int perf_quality = -1;
-  if (block == nullptr
-      || block->Get(NVSDK_NGX_Parameter_Width, &width) != NVSDK_NGX_Result_Success
-      || block->Get(NVSDK_NGX_Parameter_Height, &height) != NVSDK_NGX_Result_Success
-      || block->Get(NVSDK_NGX_Parameter_PerfQualityValue, &perf_quality) != NVSDK_NGX_Result_Success
-      || width == 0u || height == 0u) {
-    return NVSDK_NGX_Result_Fail;
-  }
+  if (block == nullptr) return NVSDK_NGX_Result_FAIL_InvalidParameter;
   OptimalSettingsFn original = nullptr;
   {
     const std::lock_guard lock(g_mutex);
     const auto found = g_originals.find(block);
     if (found != g_originals.end()) original = found->second;
   }
-  NVSDK_NGX_Result result = NVSDK_NGX_Result_Success;
+  if (original == nullptr) return NVSDK_NGX_Result_FAIL_MissingInput;
+  const NVSDK_NGX_Result result = original(block);
+  if (NVSDK_NGX_FAILED(result)) return result;
+  unsigned width = 0u, height = 0u;
+  int perf_quality = -1;
+  if (block->Get(NVSDK_NGX_Parameter_Width, &width) != NVSDK_NGX_Result_Success
+      || block->Get(NVSDK_NGX_Parameter_Height, &height) != NVSDK_NGX_Result_Success
+      || block->Get(NVSDK_NGX_Parameter_PerfQualityValue, &perf_quality) != NVSDK_NGX_Result_Success
+      || width == 0u || height == 0u) return result;
+  const unsigned mode = ngx_hooks::PresetSlotOf(perf_quality);
+  if (mode >= std::size(g_scales)) return result;  // Unknown modes keep the native answer.
+  const float scale = g_scales[mode].load(std::memory_order_relaxed);
+  if (scale >= 0.995f) return result;  // Game: preserve the complete native answer, including missing fields.
   unsigned snippet_w = 0u, snippet_h = 0u;
-  if (original != nullptr) {
-    result = original(block);
-    if (NVSDK_NGX_FAILED(result)) return result;
-    block->Get(NVSDK_NGX_Parameter_OutWidth, &snippet_w);
-    block->Get(NVSDK_NGX_Parameter_OutHeight, &snippet_h);
-  }
-  // ui::DlssPresetMode's index for a PerfQualityValue. 4 (Performance) for anything unknown
-  // (PresetSlotOf's sentinel 6): the mode whose scale a query that names no mode most likely wants.
-  const unsigned slot = ngx_hooks::PresetSlotOf(perf_quality);
-  const unsigned mode = slot < 6u ? slot : 4u;
-  float scale = g_scales[mode].load(std::memory_order_relaxed);
-  const bool overridden = (scale < 0.995f);  // the panel set a ratio for this mode
-  if (!overridden) {
-    if (original != nullptr && snippet_w != 0u) {
-      // Follow the snippet's own answer; the first pass-through answer is logged once, later ones are noise.
-      static std::atomic<bool> pass_through_logged{false};
-      if (!pass_through_logged.exchange(true)) {
-        nr::Logf(nr::LogLevel::INFO, "the DLSS render scale override follows the game's query: {}x{} -> {}x{}", width, height, snippet_w, snippet_h);
-      }
-      return result;
-    }
-    scale = 1.f / DLSS_DENOMINATORS[mode];  // no snippet answer: DLSS's own table
-  }
+  if (block->Get(NVSDK_NGX_Parameter_OutWidth, &snippet_w) != NVSDK_NGX_Result_Success
+      || block->Get(NVSDK_NGX_Parameter_OutHeight, &snippet_h) != NVSDK_NGX_Result_Success
+      || snippet_w == 0u || snippet_h == 0u) return result;
   // The override's answer: the game's selected size times the render scale.
   const unsigned optimal_w = (unsigned)(width * scale);
   const unsigned optimal_h = (unsigned)(height * scale);
-  if (original != nullptr && snippet_w != 0u && snippet_h != 0u) {
-    const double factor = (double)optimal_w / (double)snippet_w;
-    RescaleBound(block, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, factor);
-    RescaleBound(block, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, factor);
-    RescaleBound(block, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, factor);
-    RescaleBound(block, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, factor);
-  } else {
-    // No snippet answer to rescale: DLSS's own 0.5-1.0 DRS window, slid proportionally with the
-    // override (a half-and-half mix of the override and the table's window is what some engines
-    // misread into an illegal size). The bounds stay inside [optimal, output].
-    block->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, std::clamp(optimal_w, width / 2u, width));
-    block->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, std::clamp(optimal_h, height / 2u, height));
-    block->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, std::max(optimal_w, width));
-    block->Set(NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, std::max(optimal_h, height));
-    block->Set(NVSDK_NGX_Parameter_Sharpness, 0.0f);
-  }
+  const double factor_x = (double)optimal_w / (double)snippet_w;
+  const double factor_y = (double)optimal_h / (double)snippet_h;
+  RescaleBound(block, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, factor_x);
+  RescaleBound(block, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, factor_y);
+  RescaleBound(block, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, factor_x);
+  RescaleBound(block, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, factor_y);
   block->Set(NVSDK_NGX_Parameter_OutWidth, optimal_w);
   block->Set(NVSDK_NGX_Parameter_OutHeight, optimal_h);
   // The Scale keys stay untouched: their direction flipped across SDK versions (render/output once,
@@ -106,10 +75,10 @@ NVSDK_NGX_Result NVSDK_CONV OptimalSettingsCallback(NVSDK_NGX_Parameter* block) 
   // a runtime rebuild asks again with the same sizes, so later answers add nothing.
   static std::atomic<bool> answered_logged{false};
   if (!answered_logged.exchange(true, std::memory_order_relaxed)) {
-    nr::Logf(nr::LogLevel::INFO, "the DLSS render scale override answered: {}x{} -> {}x{} (scale {:.2f}, {})", width, height, optimal_w, optimal_h,
-             scale, (original != nullptr ? "rescaled the snippet's answer" : "DLSS's own table"));
+    nr::Logf(nr::LogLevel::INFO, "the DLSS render scale override answered: {}x{} -> {}x{} (scale {:.2f}, rescaled the snippet's answer)",
+             width, height, optimal_w, optimal_h, scale);
   }
-  return NVSDK_NGX_Result_Success;
+  return result;
 }
 
 }  // namespace
@@ -123,7 +92,8 @@ void SetDlssRenderScales(const std::array<uint32_t, 6>& scales_percent) {
 void PlantDlssRatio(ngx_hooks::NgxApi api, NVSDK_NGX_Parameter* block) {
   if (block == nullptr) return;
   void* current = nullptr;
-  block->Get(NVSDK_NGX_Parameter_DLSSOptimalSettingsCallback, &current);
+  if (block->Get(NVSDK_NGX_Parameter_DLSSOptimalSettingsCallback, &current) != NVSDK_NGX_Result_Success
+      || current == nullptr) return;  // No native callback: leave the capability block unchanged.
   {
     const std::lock_guard lock(g_mutex);
     if (current == reinterpret_cast<void*>(&OptimalSettingsCallback)) return;  // this block is ours already
@@ -132,9 +102,8 @@ void PlantDlssRatio(ngx_hooks::NgxApi api, NVSDK_NGX_Parameter* block) {
   }
   static std::atomic<bool> logged{false};
   if (!logged.exchange(true)) {
-    nr::Logf(nr::LogLevel::INFO, "the DLSS render scale override planted its OptimalSettings callback ({}; the snippet's callback {})",
-             (api == ngx_hooks::NgxApi::D3D12 ? "Direct3D 12" : api == ngx_hooks::NgxApi::D3D11 ? "Direct3D 11" : "Vulkan"),
-             (current != nullptr ? "was replaced" : "was missing (an old runtime); DLSS's own table fills in"));
+    nr::Logf(nr::LogLevel::INFO, "the DLSS render scale override wrapped the snippet's OptimalSettings callback ({})",
+             (api == ngx_hooks::NgxApi::D3D12 ? "Direct3D 12" : api == ngx_hooks::NgxApi::D3D11 ? "Direct3D 11" : "Vulkan"));
   }
 }
 

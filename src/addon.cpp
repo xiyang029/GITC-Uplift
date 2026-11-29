@@ -21,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -93,7 +94,6 @@
 #include "text/helper_messages.hpp"
 #include "text/hudless_messages.hpp"
 #include "text/nr_messages.hpp"
-#include "ui/controls_coalescer.hpp"
 #include "ui/overlay.hpp"
 #include "ui/settings.hpp"
 #include "ui/settings_schema.hpp"
@@ -215,7 +215,6 @@ struct DeviceEntry {
   bool lumenite_ready = false;      // the same for Lumenite's Kernel (Setup's Lumenite option)
   bool uplift_mv_lumenite = false;  // Uplift.fx writes Lumenite's vectors into UPLIFT_MV (the links' state; the readouts name it)
   addon::UpliftMvSource uplift_mv_source = addon::UpliftMvSource::NONE;  // 1.2.1: the source Uplift.fx is compiled with (MotionLinkStep::compiled)
-  std::string mask_note;  // the overlay's "NR mask" line
   // The device's API: d3d11, d3d10, vulkan and opengl are set together at every present, from the device's first one on.
   bool d3d11 = false;     // A D3D11 device; its NR runs through d3d11_bridge
   // The automatic UPLIFT_USE_LAUNCHPAD link and UPLIFT_USE_LUMENITE's, with Setup's "ready" for each, for `link_runtime`.
@@ -414,10 +413,9 @@ struct AddonState {
   addon::PanelRenderer panel_renderer;
   ui::Settings settings;
   ui::EnabledPoller poller;
-  ui::ControlsCoalescer coalescer;
   ui::OverlayState overlay;
-  // ReShade calls the overlay event on every frame, open or not, so the panel draws only while its overlay is
-  // open. Written by OnOpenOverlay; the initial value suits a ReShade that starts with the overlay closed.
+  addon::SwapchainSelector input_runtime;
+  std::unordered_set<api::effect_runtime*> reshade_open_runtimes;
   std::unordered_map<api::device*, DeviceEntry> devices;
   std::vector<api::effect_runtime*> runtimes;
   std::once_flag before_fg_start;
@@ -574,10 +572,8 @@ void PushFgRuntimeChoices(const ui::Settings& settings) {
   uplift::xmx::SetJitterStrip(xmx_jitter_strip);
   addon::slfg::SetForceMultiplier(multiplier);
   addon::slfg::SetDynamicMfg(settings.dynamic_mfg && !settings.xmx_generator, settings.dynamic_mfg_target_fps);
-  // Advertise the provider's full ceiling (5 generated frames = 6x) once any override is wanted.
-  addon::slfg::SetAdvertisedMaxGenerated(settings.dynamic_mfg || multiplier >= 3u ? 5u : 0u);
   addon::reflex::SetDesired(static_cast<addon::reflex::ReflexModeOverride>(static_cast<uint32_t>(settings.reflex_mode)),
-                            settings.reflex_fps_cap);
+                            settings.EffectiveReflexFpsCap());
 }
 
 // The live DLSS preset swaps' gate: whether any DLSSPreset<Mode> or RayReconstructionPreset<Mode> choice is set
@@ -632,18 +628,15 @@ void PollHooks() {
   g_state->hooks.Poll();
   addon::EnsureFgPresetHook();  // the DLSS-FG preset's driver-setting filter, once nvapi64.dll shows up
   // The FG multiplier hooks must land before the game asks slGetFeatureFunction for
-  // slDLSSGSetOptions (it asks once, during DLSS-G setup); the Reflex hook before any
-  // SetSleepMode caller.
+  // slDLSSGSetOptions (it asks once, during DLSS-G setup).
   addon::slfg::EnsureSlFgHooks();
-  addon::reflex::EnsureReflexHook();
   addon::EnsureNvfp4Hook();  // the 4-bit kernels ride on nvapi64.dll's QueryInterface, like the FG preset
-  // Live panel changes: re-submit the cached game submissions on the game's present thread.
+  // Live FG changes can re-submit cached game options here; Reflex uses the selected Present device.
   addon::slfg::RefreshFromPanel();
   addon::slfg::FgPresetTick();  // the FG model preset's live switch (a drain, once per panel choice)
   // The frame-rate row's fallback divisor, out of the overlay's draw path: the count the runtime last
   // accepted, whether or not the panel is open.
   addon::framerate::SetMultiplier(addon::slfg::ReadLiveState().multiplier);
-  addon::reflex::RefreshFromPanel();
   addon::streamline::Poll();
 }
 
@@ -1581,8 +1574,17 @@ void OnDestroyCommandQueue(api::command_queue* queue) {
   UPLIFT_CATCH("destroy_command_queue", )
 }
 
+IUnknown* ReflexDevice(api::device* device) {
+  switch (device->get_api()) {
+    case api::device_api::d3d11: return reinterpret_cast<ID3D11Device*>(device->get_native());
+    case api::device_api::d3d12: return reinterpret_cast<ID3D12Device*>(device->get_native());
+    default: return nullptr;
+  }
+}
+
 void OnDestroyDevice(api::device* device) {
   try {
+    addon::reflex::OnDestroyDevice(ReflexDevice(device));
     if (device->get_api() == api::device_api::d3d12) g_state->hud_tags.Clear();  // HUD-less: no reference outlives the device
     // A D3D11 device's bridge goes after the lock. It releases the private device ReShade
     // returned, whose destroy_device comes back into this handler on this thread.
@@ -1847,8 +1849,8 @@ void OnExecuteCommandList(api::command_queue* queue, api::command_list* cmd_list
 }
 
 // HUD-less (design §2): the tag hooks' reports. HudTags takes only its own lock and never throws.
-void BeforeFgTags(const void* viewport, const void* tags, uint32_t count) { g_state->hud_tags.Record(viewport, tags, count); }
-void BeforeFgTagsForFrame(const void* frame, const void* viewport, const void* tags, uint32_t count) {
+void BeforeFgTags(const sl::ViewportHandle* viewport, const sl::ResourceTag* tags, uint32_t count) { g_state->hud_tags.Record(viewport, tags, count); }
+void BeforeFgTagsForFrame(const sl::FrameToken* frame, const sl::ViewportHandle* viewport, const sl::ResourceTag* tags, uint32_t count) {
   g_state->hud_tags.RecordForFrame(frame, viewport, tags, count);
 }
 void BeforeFgSlShutdown() { g_state->hud_tags.Clear(); }
@@ -1892,7 +1894,6 @@ void BeforeFgDxgi(IDXGISwapChain* chain, UINT flags, const DXGI_PRESENT_PARAMETE
       const HoldsLockForNr holds;
       for (auto& [device, entry] : g_state->devices) {
         if (entry.before_fg.early_dxgi == chain && entry.before_fg.early_thread == GetCurrentThreadId()) {
-          ++entry.before_fg.activity.real;
           entry.before_fg.early_confirmed = true;
           entry.before_fg.outer_owns_frame = false;
           break;
@@ -1904,7 +1905,6 @@ void BeforeFgDxgi(IDXGISwapChain* chain, UINT flags, const DXGI_PRESENT_PARAMETE
           addon::DeviceContext* context;
           ~CloseNativeNrOnExit() { if (context) context->CloseNativeNrFrame(); }
         } close_native_nr{entry.before_fg.outer_owns_frame ? entry.context.get() : nullptr};
-        ++entry.before_fg.activity.real;
         entry.before_fg.outer_inner = route->Inner();
         entry.before_fg.outer_present_passes = 0u;
         if (!g_state->settings.enabled || addon::streamline::Mode() == addon::streamline::FgMode::OFF || !entry.before_fg.outer_owns_frame || !entry.before_fg.outer_config || !entry.context || g_state->settings.fg_present != ui::Settings::FgPresent::BEFORE) break;
@@ -2080,13 +2080,11 @@ void BeforeFgVk(VkQueue queue, const VkPresentInfoKHR* info, addon::streamline::
         for (auto& [device, entry] : g_state->devices) {
           if (!entry.vulkan || !binding.device || device->get_native() != addon::ReshadeHandleOf(binding.device)) continue;
           if (entry.before_fg.early_vk_chain == info->pSwapchains[0] && entry.before_fg.early_vk_queue == queue && entry.before_fg.early_thread == GetCurrentThreadId()) {
-            ++entry.before_fg.activity.real;
             entry.before_fg.early_confirmed = true;
             entry.before_fg.outer_owns_frame = false;
             break;
           }
           if (!binding.inner || binding.inner != entry.selector.Primary()) continue;
-          ++entry.before_fg.activity.real;
           entry.before_fg.outer_inner = binding.inner;
           entry.before_fg.outer_present_passes = 0u;
           if (!g_state->settings.enabled || g_state->settings.fg_present != ui::Settings::FgPresent::BEFORE || addon::streamline::Mode() == addon::streamline::FgMode::OFF
@@ -2168,7 +2166,7 @@ void BeforeFgInitDevice(api::device* device) {
                                                                                  .sl_shutdown = BeforeFgSlShutdown, .diagnostic_dxgi = BeforeFgTrace()})) {
         nr::Log(nr::LogLevel::INFO, "Before FG: observing Streamline and ReShade presentation");
       } else {
-        nr::Log(nr::LogLevel::WARN, uplift::text::BeforeFgNoteInfo(BeforeFgNote::HOOKS_UNAVAILABLE).line);
+        nr::Log(nr::LogLevel::WARN, uplift::text::BeforeFgNoteLine(BeforeFgNote::HOOKS_UNAVAILABLE));
       }
     });
   } UPLIFT_CATCH("before_fg_init_device", )
@@ -2310,19 +2308,15 @@ std::string BlockedReason(AddonState& state, DeviceEntry& entry) {
   return (!entry.static_block.empty() ? entry.static_block : (foreign ? std::format("{} (ForeignNr = Yield)", *foreign) : std::string()));
 }
 
-// Whether an UPLIFT_MASK is running on this device, and why not (the note). Looked up once per present, by the first path
+// Whether an UPLIFT_MASK is running on this device. Looked up once per present, by the first path
 // that needs it. A declared UPLIFT_MASK variable also needs a technique of its effect still enabled.
-std::pair<bool, std::string_view> MaskState(DeviceEntry& entry,
-                                            std::optional<std::pair<bool, std::string_view>>& mask_lookup) {
+bool MaskRunning(DeviceEntry& entry, std::optional<bool>& mask_lookup) {
   if (!mask_lookup) {
     const api::effect_texture_variable variable =
         (entry.runtime != nullptr && entry.runtime->get_effects_state())
             ? entry.runtime->find_texture_variable(nullptr, uplift::text::UPLIFT_MASK_TEXTURE)
             : api::effect_texture_variable{0u};
-    const bool declared = variable.handle != 0u;
-    mask_lookup.emplace(declared && MaskEffectRunning(entry.runtime, variable),
-                        declared ? std::string_view("NR mask: the UPLIFT_MASK effect is off")
-                                 : std::string_view("NR mask: no effect writes UPLIFT_MASK"));
+    mask_lookup = variable.handle != 0u && MaskEffectRunning(entry.runtime, variable);
   }
   return *mask_lookup;
 }
@@ -2336,7 +2330,7 @@ struct VkPresentInputs {
   const addon::BeforeFgInputs& before_fg_facts;
   const addon::RenderedMarker& early_marker;
   std::vector<std::unique_ptr<bridge::VkBridge>>& vk_after_unlock;
-  std::optional<std::pair<bool, std::string_view>>& mask_lookup;
+  std::optional<bool>& mask_lookup;
   bool& present_motion_wanted;
   bool& vk_dlss_stages_off;
 };
@@ -2392,7 +2386,7 @@ class VkDeviceRouter {
   const addon::BeforeFgInputs& before_fg_facts;
   const addon::RenderedMarker& early_marker;
   std::vector<std::unique_ptr<bridge::VkBridge>>& vk_after_unlock;
-  std::optional<std::pair<bool, std::string_view>>& mask_lookup;
+  std::optional<bool>& mask_lookup;
   bool& present_motion_wanted;
   bool& vk_dlss_stages_off;
   // Scratch shared by the steps, set in the step that first decides it.
@@ -2559,7 +2553,6 @@ void VkDeviceRouter::PresentThroughHelper(bool route_wants_nr) {
                                          .marker = entry.marker,
                                          .early_marker = early_marker,
                                          .settings = &state.settings,
-                                         .overlay = &state.overlay,
                                          .nr_allowed = (helper_allowed && in_process_allowed && in_process_off
                                             ),
                                          .claimed_elsewhere = (wants_nr && !helper_allowed && state.helper_claim.Owner() != device),
@@ -2760,8 +2753,7 @@ bool VkDeviceRouter::RunNativeContext() {
     state.claim.Forget(&native);
   }
   addon::FrameSettings native_settings = addon::BuildFrameSettings(
-      {.settings = &state.settings, .drag = state.overlay.drag, .settings_generation = state.settings_generation},
-      &state.coalescer, now);
+      {.settings = &state.settings, .settings_generation = state.settings_generation});
   addon::FrameFacts native_facts = addon::BuildFrameFacts(
       state.settings,
       {.ngx_frame_generation = addon::BeforeFgConfigCount(before_fg_facts), .nr_allowed = native_allowed, .uplift_mv_lumenite = entry.uplift_mv_lumenite});
@@ -2808,11 +2800,10 @@ bool VkDeviceRouter::RunNativeContext() {
                                                                    native_settings, native_facts, native_allowed, state.claim.Owner() == device, now, present_frame);
   ClearNativePresentMarker(device, native.NrState());
   NoteLatchIfTripped(&state, &native);
-  if (const auto [mask_running, mask_idle_note] = MaskState(entry, mask_lookup); !mask_running) {
+  if (!MaskRunning(entry, mask_lookup)) {
     // The native mask copy goes here too. The bridged context's branch below, which releases it as well, is never reached while that
     // context (or its bridge) could not start, nor when native NR alone runs the device.
     native.ReleaseMask();
-    entry.mask_note = mask_idle_note;
   }
   // The NGX hooks watch this device's Vulkan DLSS evaluates only while Source is DLSS (the context learns the game's
   // DLSS from them) or the context wants or holds NR; after a pick back to Auto or Present, once NR is released, the evaluate is a passthrough again.
@@ -2917,6 +2908,22 @@ void OnPresent(api::command_queue* queue, api::swapchain* swapchain, const api::
     std::unique_ptr<bridge::D3D10Bridge> d3d10_after_unlock;
     std::unique_ptr<bridge::GlBridge> gl_after_unlock;
     std::vector<std::unique_ptr<bridge::VkBridge>> vk_after_unlock;
+    struct ReflexAfterUnlock {
+      IUnknown* device = nullptr;
+      api::device* host_device = nullptr;
+      api::swapchain* chain = nullptr;
+      addon::reflex::Choices choices;
+      bool before_frame_generation = false;
+      ~ReflexAfterUnlock() {
+        addon::reflex::OnPresent(device, choices, before_frame_generation);
+        if (!chain) return;
+        const std::unique_lock lock(g_state->mutex);
+        const auto found = g_state->devices.find(host_device);
+        if (found != g_state->devices.end() && found->second.selector.Primary() == chain) {
+          found->second.selector.EndPacing(std::chrono::steady_clock::now());
+        }
+      }
+    } reflex;
     const std::unique_lock lock(g_state->mutex);
     // A Session may unload NR here (BeginFrame: the native Vulkan context's, and the Direct3D 12 context's), and its snippet may reach the
     // core's Shutdown1 on this thread, under the lock.
@@ -2943,6 +2950,13 @@ void OnPresent(api::command_queue* queue, api::swapchain* swapchain, const api::
       addon::host::CountVulkanPresent(entry, device);
     }
     if (!entry.selector.OnPresent(swapchain, now)) return;
+    reflex.device = ReflexDevice(device);
+    reflex.choices = addon::reflex::Desired();
+    if (reflex.device && reflex.choices.fps != 0u) {
+      entry.selector.BeginPacing();
+      reflex.host_device = device;
+      reflex.chain = swapchain;
+    }
     if (addon::slfg::HudInputsOnlyWanted() || addon::slfg::HudInputsOnlyActive()) {
       const auto tags = state.hud_tags.Totals();
       const uint64_t tick = GetTickCount64();
@@ -3015,6 +3029,9 @@ void OnPresent(api::command_queue* queue, api::swapchain* swapchain, const api::
         .motion_source = state.settings.motion_vectors,
         .before_fg_motion = state.settings.before_fg_motion,
     };
+    reflex.before_frame_generation = device_api == api::device_api::d3d12 && entry.before_fg.early_confirmed
+        && addon::streamline::FrameGenerationActive(fg_mode, before_fg_facts.ngx_live != 0u
+            || (entry.context && entry.context->HasFrameGenerationCadence()));
     // This bookkeeping runs before the context (and, on D3D11 and D3D10, the bridge) exist, so a bridged device
     // waiting for its first enable still has `entry.runtime`, which the Enable hotkey and the overlay need.
     addon::host::BindPresentRuntime(entry, state.runtimes, queue, swapchain);
@@ -3053,7 +3070,6 @@ void OnPresent(api::command_queue* queue, api::swapchain* swapchain, const api::
                                              .marker = entry.marker,
                                              .early_marker = early_marker,
                                              .settings = &state.settings,
-                                             .overlay = &state.overlay,
                                              .nr_allowed = nr_allowed,
                                              .claimed_elsewhere = (state.settings.enabled && !nr_allowed && state.helper_claim.Owner() != device),
                                              .now = now,
@@ -3061,7 +3077,7 @@ void OnPresent(api::command_queue* queue, api::swapchain* swapchain, const api::
       return;
     }
 
-    std::optional<std::pair<bool, std::string_view>> mask_lookup;
+    std::optional<bool> mask_lookup;
     bool present_motion_wanted = false;  // whether the native Vulkan context copies DLSS's vectors this present (decided in the Vulkan block below)
     bool vk_dlss_stages_off = false;     // a Vulkan device whose route is Direct3D 12 or Helper runs no DLSS stage (decided below)
     if (vulkan) {
@@ -3335,19 +3351,16 @@ void OnPresent(api::command_queue* queue, api::swapchain* swapchain, const api::
         state.claim.Update(device, settings.enabled, before.dlss_seen, before.session.state != nr::SessionState::OFF);
     // Without a running UPLIFT_MASK there is no mask to bind; the copy is released (and the native context's too, in the Vulkan block
     // above, which a device whose bridge never started reaches alone).
-    const auto [mask_running, mask_idle_note] = MaskState(entry, mask_lookup);
-    if (!mask_running) {
+    if (!MaskRunning(entry, mask_lookup)) {
       entry.context->PrepareMaskCopy(nullptr);
       ReleaseBridgeMask(entry, device);
       if (entry.vk_dlss) {
         entry.vk_dlss->ReleaseMask();  // the native context's copy on the game's device
       }
-      entry.mask_note = mask_idle_note;
     }
     // BuildFrameSettings and BuildFrameFacts are shared with the 32-bit helper.
     addon::FrameSettings frame_settings = addon::BuildFrameSettings(
-        {.settings = &settings, .drag = state.overlay.drag, .settings_generation = state.settings_generation},
-        &state.coalescer, now);
+        {.settings = &settings, .settings_generation = state.settings_generation});
     addon::FrameFacts frame_facts = addon::BuildFrameFacts(
         settings, {.ngx_frame_generation = addon::BeforeFgConfigCount(before_fg_facts), .nr_allowed = nr_allowed, .uplift_mv_lumenite = entry.uplift_mv_lumenite});
     if (entry.vk_bridge) {
@@ -3661,7 +3674,6 @@ void OnFinishEffects(api::effect_runtime* runtime, api::command_list* cmd_list, 
         masked.vk_dlss->ReleaseMask();
       }
       ReleaseBridgeMask(masked, runtime->get_device());
-      masked.mask_note = "NR mask: the UPLIFT_MASK effect is off";
       return;
     }
     api::resource_view view = {0u};
@@ -3679,10 +3691,7 @@ void OnFinishEffects(api::effect_runtime* runtime, api::command_list* cmd_list, 
       bool first = false;
       const VkImage copy = native->vk_dlss->PrepareMaskCopy((readable ? vk::VkFormatOf(format->view_format) : VK_FORMAT_UNDEFINED),
                                                             {description.texture.width, description.texture.height}, &first);
-      if (copy == VK_NULL_HANDLE) {
-        native->mask_note = (readable ? "NR mask: waiting for NR to run" : "NR mask: UPLIFT_MASK's format is not supported");
-        return;
-      }
+      if (copy == VK_NULL_HANDLE) return;
       const api::resource target = {addon::ReshadeHandleOf(copy)};
       cmd_list->barrier(mask, api::resource_usage::shader_resource, api::resource_usage::copy_source);
       cmd_list->barrier(target, (first ? api::resource_usage::undefined : api::resource_usage::shader_resource), api::resource_usage::copy_dest);
@@ -3690,53 +3699,29 @@ void OnFinishEffects(api::effect_runtime* runtime, api::command_list* cmd_list, 
       cmd_list->barrier(target, api::resource_usage::copy_dest, api::resource_usage::shader_resource);
       cmd_list->barrier(mask, api::resource_usage::copy_source, api::resource_usage::shader_resource);
       native->vk_dlss->NoteMaskCopied();
-      native->mask_note = std::format("NR mask: UPLIFT_MASK ({}x{})", description.texture.width, description.texture.height);
       return;
     }
     if (!entry->context) return;  // native Present whose context stopped (a loss): no copy anywhere
     if (Bridged(*entry)) {
       // UPLIFT_MASK crosses in the bridge's shared mask; the next bridged recording copies it
       // into NR's own. Only while NR runs, as PrepareMaskCopy gates the D3D12 copy.
-      if (entry->context->NrState() != nr::SessionState::ACTIVE) {
-        entry->mask_note = "NR mask: waiting for NR to run";
-        return;
-      }
-      bridge::MaskCopy copied;
+      if (entry->context->NrState() != nr::SessionState::ACTIVE) return;
       if (entry->vk_bridge) {
         addon::ReshadeVkHost host(runtime->get_device(), entry->queue, entry->vk_bridge->VulkanDevice().vkQueueSubmit);
-        copied = entry->vk_bridge->CopyMask(host, VulkanImageInfo(runtime->get_device(), mask));
+        entry->vk_bridge->CopyMask(host, VulkanImageInfo(runtime->get_device(), mask));
       } else if (entry->gl_bridge) {
         addon::ReshadeGlHost host(entry->gl_bridge->Gl(), entry->queue);
-        copied = entry->gl_bridge->CopyMask(host, addon::GlImageInfo(runtime->get_device(), mask));
+        entry->gl_bridge->CopyMask(host, addon::GlImageInfo(runtime->get_device(), mask));
       } else if (entry->d3d10_bridge) {
-        copied = entry->d3d10_bridge->CopyMask(reinterpret_cast<ID3D10Resource*>(mask.handle));
+        entry->d3d10_bridge->CopyMask(reinterpret_cast<ID3D10Resource*>(mask.handle));
       } else {
-        copied = entry->d3d11_bridge->CopyMask(reinterpret_cast<ID3D11Resource*>(mask.handle));
-      }
-      // "not supported" only for a format NR cannot read; any other failure is the share's.
-      if (copied.size) {
-        entry->mask_note = std::format("NR mask: UPLIFT_MASK ({}x{})", copied.size->width, copied.size->height);
-      } else if (copied.unsupported) {
-        entry->mask_note = "NR mask: UPLIFT_MASK's format is not supported";
-      } else if (copied.relay_failed) {
-        entry->mask_note = "NR mask: UPLIFT_MASK could not be shared with Uplift's relay device";  // D3D10's keyed share
-      } else {
-        entry->mask_note = "NR mask: UPLIFT_MASK could not be shared with the private Direct3D 12 device";
+        (void)entry->d3d11_bridge->CopyMask(reinterpret_cast<ID3D11Resource*>(mask.handle));
       }
       return;
     }
     const D3D12_RESOURCE_DESC description = reinterpret_cast<ID3D12Resource*>(mask.handle)->GetDesc();
     ID3D12Resource* const copy = entry->context->PrepareMaskCopy(&description);
-    if (copy == nullptr) {
-      // Split the two causes PrepareMaskCopy's nullptr can mean. The format check
-      // mirrors NrPipeline::PrepareMaskCopy's own gate (src/sources/nr_pipeline.cpp).
-      const bool format_supported = color::DescribeMaskFormat(description.Format).has_value()
-                                    && description.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                                    && description.SampleDesc.Count == 1u;
-      entry->mask_note =
-          (format_supported ? "NR mask: waiting for NR to run" : "NR mask: UPLIFT_MASK's format is not supported");
-      return;
-    }
+    if (copy == nullptr) return;
     const api::resource target = {reinterpret_cast<uint64_t>(copy)};
     cmd_list->barrier(mask, api::resource_usage::shader_resource, api::resource_usage::copy_source);
     cmd_list->barrier(target, api::resource_usage::shader_resource, api::resource_usage::copy_dest);
@@ -3744,7 +3729,6 @@ void OnFinishEffects(api::effect_runtime* runtime, api::command_list* cmd_list, 
     cmd_list->barrier(target, api::resource_usage::copy_dest, api::resource_usage::shader_resource);
     cmd_list->barrier(mask, api::resource_usage::copy_source, api::resource_usage::shader_resource);
     entry->context->NoteMaskCopied();
-    entry->mask_note = std::format("NR mask: UPLIFT_MASK ({}x{})", description.Width, description.Height);
     // ReShade keeps effect textures in shader_resource between techniques (its runtime.cpp, read-only), so the
     // barriers above name its real state.
   }
@@ -3763,25 +3747,21 @@ void OnReshadePresent(api::effect_runtime* runtime) {
       else if (NativePresent(entry)) entry.vk_dlss->EndFrame();
       else if (entry.context) entry.context->EndFrame();
     }
+    if (!addon::host::OwnsPanelInput(state, runtime)) return;
     ui::ExpireKeyCapture(&state.overlay, std::chrono::steady_clock::now());
     // The panel hotkey toggles this panel only; ReShade's own key is never touched. The two windows exclude each other:
     // opening this one closes ReShade's first, and ReShade opening its own closes this one (host::OnOpenOverlay).
     const uint32_t panel_key = state.settings.panel_key;
-    const bool panel_key_pressed =
-        (panel_key != 0u && runtime->is_key_pressed(panel_key) && found != state.devices.end() && found->second.runtime == runtime);
+    const bool panel_key_pressed = panel_key != 0u && runtime->is_key_pressed(panel_key);
     // Only capture game input if the standalone panel actually draws. A press that closes it blocks nothing: from the next
     // frame on the panel is gone, so the game must have its input back at once.
     const bool panel_drew = std::exchange(state.overlay.panel_drew, false);
     if (state.overlay.panel_open && panel_drew && !panel_key_pressed) runtime->block_input_next_frame();
-    if (state.overlay.key_captured_this_frame) {
-      // The press that bound the hotkey is still in this frame's input: do not let it toggle Enable.
-      state.overlay.key_captured_this_frame = false;
-      return;
-    }
-    if (state.overlay.capturing_key || state.overlay.capturing_panel_key) return;  // a capture owns the next press
+    const auto hotkey_input = ui::ConsumeHotkeyInput(&state.overlay);
+    if (hotkey_input.capture_owns_press) return;
     if (panel_key_pressed) {
       if (state.overlay.panel_open) {
-        ui::ClosePanel(&state.overlay);
+        if (ui::ClosePanel(&state.settings, &state.overlay)) SaveAndApply(&state);
       } else {
         // open_overlay dispatches reshade_open_overlay synchronously and that handler takes this same lock, so the
         // lock is released around the call. OpenPanel then owns the state: the panel starts from a clean slate whatever
@@ -3789,18 +3769,24 @@ void OnReshadePresent(api::effect_runtime* runtime) {
         lock.unlock();
         runtime->open_overlay(false, api::input_source::keyboard);
         lock.lock();
+        if (state.input_runtime.Primary() != runtime) return;
         ui::OpenPanel(&state.overlay);
       }
       nr::Logf(nr::LogLevel::INFO, "Hotkey: Uplift panel {}", state.overlay.panel_open ? "open" : "closed");
       return;
     }
-    const uint32_t key = state.settings.enable_key;
-    if (key == 0u || !runtime->is_key_pressed(key)) return;
-    if (found == state.devices.end()) return;
-    [[maybe_unused]] const auto& [device, entry] = *found;
-    if (entry.runtime != runtime) return;  // toggle once per frame: the primary swap chain's runtime only
-    state.settings.enabled = !state.settings.enabled;
-    nr::Logf(nr::LogLevel::INFO, "Hotkey: NR {}", (state.settings.enabled ? "enabled" : "disabled"));
+    const uint32_t nr_key = state.settings.enable_key;
+    const uint32_t reflex_key = state.settings.reflex_fps_cap_key;
+    if (nr_key != 0u && runtime->is_key_pressed(nr_key)) {
+      state.settings.enabled = !state.settings.enabled;
+      nr::Logf(nr::LogLevel::INFO, "Hotkey: NR {}", (state.settings.enabled ? "enabled" : "disabled"));
+    } else if (!hotkey_input.text_owns_press && reflex_key != 0u && runtime->is_key_pressed(reflex_key)) {
+      state.settings.reflex_fps_cap_enabled = !state.settings.reflex_fps_cap_enabled;
+      nr::Logf(nr::LogLevel::INFO, "Hotkey: Reflex FPS cap {} (target {} FPS)",
+               state.settings.reflex_fps_cap_enabled ? "enabled" : "disabled", state.settings.reflex_fps_cap);
+    } else {
+      return;
+    }
     SaveAndApply(&state);
   }
   UPLIFT_CATCH("reshade_present", )
@@ -3899,7 +3885,14 @@ void OnReshadeOverlay(api::effect_runtime* runtime) {
   try {
     const std::unique_lock lock(g_state->mutex);
     AddonState& state = *g_state;
+    if (!addon::host::OwnsPanelInput(state, runtime)) {
+      state.panel_renderer.Suspend(runtime);
+      return;
+    }
     if (!state.overlay.panel_open || state.overlay.reshade_overlay_open) {
+      if (state.overlay.reshade_overlay_open) {
+        state.overlay.text_input_this_frame = ImGui::GetIO().WantTextInput;
+      }
       state.panel_renderer.Suspend(runtime);
       return;
     }
@@ -4080,12 +4073,9 @@ void OnReshadeOverlay(api::effect_runtime* runtime) {
         });
         view.details_backend = facts.api;
         if (Bridged(entry) && !entry.vulkan) view.details_backend = std::format("{} (Direct3D 12 bridge)", facts.api);
-        view.details_note = status.chain_note;
-        view.lumenite_motion = entry.uplift_mv_lumenite;
         // Split chain: the chain's groups while it is split, and why a stored "Runs at" does not run as stored (the working card's note too).
         chain_note = status.chain_note;
         facts.chain_note = chain_note;
-        view.mask_note = entry.mask_note;
         view.ui_correction_note = status.ui_correction_note;
         // HUD-less: a Present note also applies when the game supplies tags with FG off.
         if (!entry.hud_note.empty()) {
@@ -4101,7 +4091,7 @@ void OnReshadeOverlay(api::effect_runtime* runtime) {
         view.frame_rate_line =
             ui::FormatFrameRateLine(rate.real_milli, rate.output_milli, rate.output_estimated, rate.age_ms);
         {
-          // The card's live block: what the runtime actually holds, gathered at the bottom of the card.
+          // Observed runtime state and explicitly labeled preset selections at the bottom of the card.
           const addon::slfg::LiveState fg = addon::slfg::ReadLiveState();
           const auto hud_tags = state.hud_tags.Totals();
           const uint64_t hud_tick = GetTickCount64();
@@ -4115,23 +4105,22 @@ void OnReshadeOverlay(api::effect_runtime* runtime) {
           };
           view.fg_hud_inputs_line = ui::FormatHudInputsLive(hud_inputs);
           view.fg_hud_tags_line = ui::FormatHudInputsTags(hud_inputs);
-          static constexpr std::array<std::string_view, 4> FG_NAMES = {"", "A", "B", "C"};
-          static constexpr std::array<std::string_view, 4> SR_NAMES = {"", "J", "K", "L"};
-          static constexpr std::array<std::string_view, 4> RR_NAMES = {"", "D", "E", "F"};
-          const auto name_of = [](const auto& names, uint32_t value) {
-            return std::string(value < names.size() ? names[value] : std::string_view());
+          const auto name_of = [](std::string_view key, uint32_t value) {
+            const auto* row = ui::FindSetting(key);
+            return std::string(row && value != 0u && value < row->choices.size() ? row->choices[value] : std::string_view());
           };
           const bool rr = (observed_feature && *observed_feature == NVSDK_NGX_Feature_RayReconstruction);
           // The panel's choice for the mode the game runs in (RR has one choice for every mode).
           const int mode = view.dlss_preset_mode;
-          const uint32_t sr_choice = (mode >= 0 ? static_cast<uint32_t>(state.settings.dlss_presets[static_cast<size_t>(mode)]) : 0u);
+          const uint32_t sr_choice = (mode >= 0 && static_cast<size_t>(mode) < state.settings.dlss_presets.size()
+              ? static_cast<uint32_t>(state.settings.dlss_presets[static_cast<size_t>(mode)]) : 0u);
           const uint32_t rr_choice = static_cast<uint32_t>(state.settings.rr_preset);
-          view.dlss_live_line = ui::FormatDlssLive(view.dlss_mode_name, (rr ? std::string() : name_of(SR_NAMES, sr_choice)),
+          view.dlss_live_line = ui::FormatDlssLive(view.dlss_mode_name, (rr ? std::string() : name_of("DLSSPresetDLAA", sr_choice)),
                                                   view.dlss_render.width, view.dlss_render.height,
                                                   view.dlss_output.width, view.dlss_output.height);
-          view.rr_live_line = (rr ? ui::FormatRrLive(name_of(RR_NAMES, rr_choice)) : std::string());
+          view.rr_live_line = (rr ? ui::FormatRrLive(name_of("RayReconstructionPreset", rr_choice)) : std::string());
           view.fg_live_line =
-              ui::FormatFgPresetLive(name_of(FG_NAMES, static_cast<uint32_t>(state.settings.fg_preset)), fg.streamline, fg.switching);
+              ui::FormatFgPresetLive(name_of("DLSSFGPreset", static_cast<uint32_t>(state.settings.fg_preset)), fg.switching);
           view.fg_multiplier_line = ui::FormatMultiplierLive(fg.dynamic, fg.multiplier, fg.panel_multiplier,
                                                             FgMultiplierChoice(state.settings.fg_multiplier));
           view.dynamic_mfg_line = ui::FormatDynamicMfgLive({
@@ -4145,8 +4134,10 @@ void OnReshadeOverlay(api::effect_runtime* runtime) {
               .multiplier = fg.multiplier,
               .target_fps = state.settings.dynamic_mfg_target_fps,
           });
-          const addon::reflex::LiveState reflex = addon::reflex::ReadLiveState();
-          view.reflex_live_line = ui::FormatReflexLive(reflex.known, reflex.mode, reflex.fps_cap);
+          const auto reflex = addon::reflex::ReadLiveState(ReflexDevice(device));
+          view.reflex_live_line = ui::FormatReflexLive(reflex.known, reflex.mode, reflex.fps_cap,
+                                                      reflex.software_cap, reflex.rejected, reflex.unavailable,
+                                                      reflex.software_before_frame_generation);
           if (state.settings.xmx_generator && !state.settings.fg_hud_inputs_only) {
             const uplift::xmx::Status xmx = uplift::xmx::Snapshot();
             view.xmx_live_line = ui::FormatXmxLive({.generation = xmx.generating,
@@ -4254,12 +4245,8 @@ void OnReshadeOverlay(api::effect_runtime* runtime) {
     if (found != state.devices.end()) {
       const auto& entry = found->second;
       view.output_size = entry.swapchain_size;
-      view.output_space = entry.output_space;
       view.frame_generation_active = addon::streamline::FrameGenerationShown(addon::streamline::Mode(), view.frame_generation_active,
                                                                              entry.before_fg.outer_owns_frame);
-      if (view.frame_generation_active && entry.before_fg.activity.real && (entry.before_fg.outer_owns_frame || (!HelperView(entry) && (!Bridged(entry) || NativePresent(entry))))) {
-        view.activity = entry.before_fg.activity;
-      }
       // HUD-less (design §9): what DLSS-G's evaluate last did with the game's HUD-less image, while frame generation runs.
       if (view.frame_generation_active) {
         const auto last = state.fg_input.Last(std::chrono::steady_clock::now());
@@ -4282,7 +4269,6 @@ void OnReshadeOverlay(api::effect_runtime* runtime) {
         .streamline_loaded = addon::streamline::StreamlineLoaded(),
         .frame_generation_running = view.frame_generation_active,
     }));
-    if (found != state.devices.end()) view.AddBeforeFgNote(found->second.before_fg.note);
     const bool vk = overlay_device_api == api::device_api::vulkan;
     view.AddStartupLocks(state.settings, vk, overlay_device_api == api::device_api::d3d9);
     const bool has_dlss_stages = vk || overlay_device_api == api::device_api::d3d12 || overlay_device_api == api::device_api::d3d11;
@@ -4375,6 +4361,10 @@ void OnVulkanBindPipeline(api::command_list* /*cmd_list*/, api::pipeline_stage s
   ++t_dlss_compute_binds;
 }
 
+bool KeepsAddonRegistered() {
+  return g_state->hooks.Started() || vk::DeviceHook::Installed() || addon::streamline::Installed() || addon::reflex::HookInstalled();
+}
+
 }  // namespace
 
 // ReShade calls this after loading the add-on, outside the loader lock (its add-on loader), so
@@ -4390,7 +4380,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
   // the module a second time would even be refused (ReShadeRegisterAddon takes a module once). Without the pin (best effort: it does not fail in
   // practice) this call registers again below, as a first one: a ReShade that stayed loaded refuses that with two ERROR lines and keeps the first
   // registration, and one that really unloaded starts empty and takes it.
-  if (g_state != nullptr && addon::host::ReshadePinned() && (g_state->hooks.Started() || vk::DeviceHook::Installed() || addon::streamline::Installed())) {
+  if (g_state != nullptr && addon::host::ReshadePinned() && KeepsAddonRegistered()) {
     // A ReShade runtime rebuild re-loads its add-ons: the state survives, but re-push the static/instance
     // settings gates anyway -- the preset swap's wanted flag lives in the bridge instance and a rebuild
     // that did replace the state would otherwise leave every live switch off until a settings change.
@@ -4412,7 +4402,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
   PushPresetGates(*g_state, g_state->settings);
   addon::EnsureFgPresetHook();  // the watchdog waits for nvapi64.dll, before any NvAPI caller
   addon::slfg::EnsureSlFgHooks();  // and for sl.interposer.dll, before the game asks for the FG functions
-  addon::reflex::EnsureReflexHook();
+  addon::reflex::EnsureReflexHook([reshade_module] { return addon::host::PinReshade(reshade_module); });
   addon::host::ApplyStartEnabled(*g_state);
 
   g_state->addon_directory = addon::host::ModulePath(addon_module).parent_path();
@@ -4508,7 +4498,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
   reshade::register_event<reshade::addon_event::reshade_begin_effects>(OnBeginEffects);  // 1.1.6
   reshade::register_event<reshade::addon_event::reshade_render_technique>(OnRenderTechnique);
   reshade::register_event<reshade::addon_event::reshade_finish_effects>(OnFinishEffects);
-  reshade::register_event<reshade::addon_event::reshade_open_overlay>(addon::host::OnOpenOverlay<g_state>);
+  reshade::register_event<reshade::addon_event::reshade_open_overlay>(addon::host::OnOpenOverlay<g_state, SaveAndApply>);
   // The panel's own window is drawn here: ReShade dispatches this inside its ImGui frame, so a window opened from it is
   // drawn by the same frame (and block_input_next_frame is what keeps its clicks out of the game).
   reshade::register_event<reshade::addon_event::reshade_overlay>(OnReshadeOverlay);
@@ -4551,8 +4541,8 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon_module, HMODULE reshade_module) {
   // With the NGX hooks running Uplift is pinned: its detours and events live as long as the process,
   // so it stays registered (ReShade 6.5.1+ keeps it; older versions keep its events, not its tab).
-  // Pinned by the Vulkan device hook too; its detour and the events stay for the process.
-  if (g_state == nullptr || g_state->hooks.Started() || vk::DeviceHook::Installed() || addon::streamline::Installed()) return;
+  // The Vulkan, Streamline and Reflex hooks also keep their detours and events for the process.
+  if (g_state == nullptr || KeepsAddonRegistered()) return;
   // With no module pin the Direct3D 9 helper exits here. A pinned add-on relies on QUIT, the helper's idle exit or its kill-on-close job.
   g_state->front->Quit();
   addon::RemoveLogBridge();

@@ -26,7 +26,7 @@ void SetDlssRenderScales(const std::array<uint32_t, 6>& scales_percent);
 
 // Plants the override's callback into `block` (the core's cached DLSS capability block, seen through
 // the hooked GetCapabilityParameters). Idempotent per block; keeps the snippet's own callback for
-// rescaling its answers.
+// rescaling its valid answers. A missing native callback or unknown quality mode is never guessed.
 void PlantDlssRatio(ngx_hooks::NgxApi api, NVSDK_NGX_Parameter* block);
 
 }  // namespace uplift::addon

@@ -206,6 +206,7 @@ const NVSDK_NGX_Handle* DlssSwap::BeforeEvaluate(ngx_hooks::NgxApi api, const vo
   state.api = api;
   state.device = device;
   if (!desired.Any()) {
+    state.failed = false;
     if (state.handle != nullptr) {
       ReleaseSwap(api, state.handle);
       state.handle = nullptr;
@@ -217,10 +218,11 @@ const NVSDK_NGX_Handle* DlssSwap::BeforeEvaluate(ngx_hooks::NgxApi api, const vo
     return game_handle;
   }
   if (state.handle != nullptr && SameActivePresets(state.applied, desired, record.snapshot.perf_quality)) {
+    state.failed = false;
     RefreshActive();
     return state.handle;
   }
-  if (state.failed && frames_ < state.retry_at) {
+  if (state.failed && frames_ < state.retry_at && SameActivePresets(state.refused, desired, record.snapshot.perf_quality)) {
     RefreshActive();
     return (state.handle != nullptr ? state.handle : game_handle);  // an old-preset swap beats no swap
   }
@@ -234,6 +236,7 @@ const NVSDK_NGX_Handle* DlssSwap::BeforeEvaluate(ngx_hooks::NgxApi api, const vo
     state.applied = desired;
     state.failed = false;
   } else {
+    state.refused = desired;
     state.failed = true;
     state.retry_at = frames_ + RETRY_FRAMES;
   }

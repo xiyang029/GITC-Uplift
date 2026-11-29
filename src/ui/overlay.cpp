@@ -34,6 +34,7 @@ bool DrawReset(const SettingDescriptor& descriptor, Settings& settings, OverlayS
   const std::string default_text = descriptor.key == "MotionVectors" ? "DLSS" : FormatSettingValue(descriptor, DefaultSettings());
   const bool reset = widgets::ResetButton(descriptor.key.data(), default_text.c_str());
   if (reset) {
+    state.numeric_edit.Cancel(descriptor);
     ResetSetting(&settings, descriptor);
     if (descriptor.key == "ResolutionMode") state.setup_settle.ClickedBest(SetupRow::RESOLUTION, static_cast<uint32_t>(DefaultSettings().resolution_mode), setup);
     if (descriptor.key == "MotionVectors") state.setup_settle.ClickedBest(SetupRow::MOTION, static_cast<uint32_t>(MotionPick::DLSS), setup, true);
@@ -217,9 +218,9 @@ bool DrawRow(const SettingDescriptor& descriptor, const OverlayView& view, Setti
     bool follows = (settings->skin_structure < 0.f);
     constexpr const char* title = "Skin follows Structure";
     const ImVec2 top = gui::GetCursorScreenPos();
-    widgets::RowLabel(title);
-    const bool edited = widgets::Switch("##SkinFollows", &follows);
+    const bool edited = widgets::SwitchRow(title, "##SkinFollows", &follows);
     if (edited) {
+      state->numeric_edit.Cancel(descriptor);
       settings->skin_structure = (follows ? SKIN_SAME_AS_STRUCTURE : settings->local_structure);
       changed = true;
     }
@@ -229,9 +230,9 @@ bool DrawRow(const SettingDescriptor& descriptor, const OverlayView& view, Setti
     bool automatic = (settings->diffuse_white_nits <= 0.f);
     constexpr const char* title = "Automatic diffuse white";
     const ImVec2 top = gui::GetCursorScreenPos();
-    widgets::RowLabel(title);
-    const bool edited = widgets::Switch("##AutoDiffuseWhite", &automatic);
+    const bool edited = widgets::SwitchRow(title, "##AutoDiffuseWhite", &automatic);
     if (edited) {
+      state->numeric_edit.Cancel(descriptor);
       settings->diffuse_white_nits = (automatic ? 0.f : std::clamp(view.effective_diffuse_white_nits, 48.f, 500.f));
       changed = true;
     }
@@ -254,34 +255,27 @@ bool DrawRow(const SettingDescriptor& descriptor, const OverlayView& view, Setti
   if (descriptor.key == "SkinStructure") {
     const bool follows = settings->skin_structure < 0.f;
     gui::BeginDisabled(follows);
-    float skin = (follows ? settings->local_structure : settings->skin_structure);
+    float skin = follows ? settings->local_structure : static_cast<float>(state->numeric_edit.Preview(descriptor, settings->skin_structure));
+    bool active = false;
     const bool edited = widgets::Slider(label.c_str(), &skin, static_cast<float>(descriptor.min),
-                                        static_cast<float>(SliderMax(descriptor)), "%.2f", &state->drag.skin_structure);
-    if (edited) {
-      settings->skin_structure = skin;
-      changed = true;
-    }
-    // The Slider already reported its held state through &state->drag.skin_structure; re-reading
-    // gui::IsItemActive() here asked its trailing value label instead and always said "not held", which
-    // dropped the drag coalescing (the row then re-applied, and reset NR's history, every frame).
+                                        static_cast<float>(SliderMax(descriptor)), "%.2f", &active);
+    if (!follows) changed |= state->numeric_edit.Update(*settings, descriptor, skin, edited, active);
     gui::EndDisabled();
   } else if (descriptor.key == "DiffuseWhiteNits") {
     // An Automatic checkbox, the control greyed at the value
     // in use -- shown, not hidden, so the effective value always reads even while it is automatic.
     const bool automatic = settings->diffuse_white_nits <= 0.f;
     gui::BeginDisabled(automatic);
-    float nits = (automatic ? view.effective_diffuse_white_nits : settings->diffuse_white_nits);
-    if (widgets::Slider(label.c_str(), &nits, 48.f, 500.f, "%.0f", nullptr) && !automatic) {
-      settings->diffuse_white_nits = nits;
-      changed = true;
-    }
+    float nits = automatic ? view.effective_diffuse_white_nits : static_cast<float>(state->numeric_edit.Preview(descriptor, settings->diffuse_white_nits));
+    bool active = false;
+    const bool edited = widgets::Slider(label.c_str(), &nits, 48.f, 500.f, "%.0f", &active);
+    if (!automatic) changed |= state->numeric_edit.Update(*settings, descriptor, nits, edited, active);
     gui::EndDisabled();
   } else {
     switch (descriptor.kind) {
       case SettingKind::BOOL: {
         bool value = (descriptor.get(*settings) != 0.0);
-        widgets::RowLabel(descriptor.label.data());
-        if (widgets::Switch(label.c_str(), &value)) {
+        if (widgets::SwitchRow(descriptor.label.data(), label.c_str(), &value)) {
           if (value && !descriptor.enable_warning.empty()) {
             state->enable_warning_key = descriptor.key;
           } else {
@@ -292,77 +286,30 @@ bool DrawRow(const SettingDescriptor& descriptor, const OverlayView& view, Setti
         break;
       }
       case SettingKind::UINT: {
-        const int applied = static_cast<int>(descriptor.get(*settings));
-        const bool on_release = ((descriptor.flags & setting_flags::APPLY_ON_RELEASE) != 0u);
-        const bool held_here = (on_release && state->pending_release.has_value() && state->pending_key == descriptor.key);
-        int value = (held_here ? *state->pending_release : applied);
+        int value = static_cast<int>(state->numeric_edit.Preview(descriptor, descriptor.get(*settings)));
         const int low = static_cast<int>(descriptor.min), high = static_cast<int>(descriptor.max);
-        bool active = false;  // the control's own held state: APPLY_ON_RELEASE waits for the release, not for every step
-        const bool typed = descriptor.max > 100.0 && (descriptor.flags & setting_flags::SLIDER) == 0u;  // past a slider's range: a typed field, whose own held state is the release below
+        bool active = false;
+        const bool typed = descriptor.max > 100.0 && (descriptor.flags & setting_flags::SLIDER) == 0u;
         // The render scales are shares of the output, so their number carries the sign: the label names the row
         // ("Quality render scale"), the value says what it is in.
         const char* const format = IntPercentSetting(descriptor.key) ? "%d %%" : "%d";
         const bool edited = typed ? widgets::NumberField(label.c_str(), &value, descriptor.step, descriptor.fast_step, &active)
                                   : widgets::SliderInt(label.c_str(), &value, low, high, &active, format);
-        if (!on_release) {
-          if (edited) {
-            descriptor.set(*settings, std::clamp(static_cast<double>(value), descriptor.min, descriptor.max));
-            changed = true;
-          }
-        } else {
-          // Pass Count: while held the slider shows the value under the mouse; the setting, NR's features and the
-          // Pass 2+ rows below change once, on release (also after a Ctrl+click typed value is confirmed).
-          if (edited) {
-            state->pending_release = value;
-            state->pending_key = descriptor.key;
-          }
-          // The release is read from the control's own held state, never gui::IsItemDeactivated[AfterEdit]: the
-          // row's widgets draw their rail and value after ImGui's own control, so the last item is a label with no
-          // ID and those flags never fire. That silently dropped the setting of every APPLY_ON_RELEASE row (Pass
-          // count: the slider showed 2..10, settings.pass_count stayed 1, so NR never ran the extra passes).
-          if (!active && state->pending_key == descriptor.key && state->pending_release) {
-            const int released = *std::exchange(state->pending_release, std::nullopt);
-            if (released != applied) {
-              descriptor.set(*settings, std::clamp(static_cast<double>(released), descriptor.min, descriptor.max));
-              changed = true;
-            }
-          }
-        }
+        changed |= state->numeric_edit.Update(*settings, descriptor, value, edited, active);
         break;
       }
       case SettingKind::FLOAT: {
         // Slider converts the stored value; its bounds are in display units.
         const float shown_scale = static_cast<float>(descriptor.display_scale);
-        float value = static_cast<float>(descriptor.get(*settings));
+        float value = static_cast<float>(state->numeric_edit.Preview(descriptor, descriptor.get(*settings)));
         const float high = static_cast<float>(SliderMax(descriptor)) * shown_scale;  // Ctrl+click may type past it (DescriptorMax)
         const bool percent = FloatPercentSetting(descriptor.key) || descriptor.key == "AutoExposureBlend";
         const char* const format = (percent ? "%.0f %%" : descriptor.key == "GraceSeconds" ? "%.1f"
                                                       : descriptor.key == "StabilizeMs" ? "%.0f ms" : "%.2f");
-        bool active = false;  // the slider's own held state, for the rows that gate work on the release
+        bool active = false;
         const bool edited =
             widgets::Slider(label.c_str(), &value, static_cast<float>(descriptor.min) * shown_scale, high, format, &active, shown_scale);
-        if (edited) {
-          descriptor.set(*settings, static_cast<double>(value));
-          changed = true;
-        }
-        if (descriptor.key == "LocalStructure") {
-          state->drag.local_structure = active;
-        } else if (descriptor.key == "LocalTone") {
-          state->drag.local_tone = active;
-        } else if (descriptor.key == "ResolutionScale") {
-          state->drag.resolution_scale = active;
-        } else if (descriptor.key == "ResolutionScaleY") {
-          state->drag.resolution_scale_y = active;
-        } else if (descriptor.key == "ResolutionScaleAfterDlss") {
-          state->drag.resolution_scale_after_dlss = active;  // split chain: the work size waits for the release, as Setup's
-        } else if (descriptor.key == "ResolutionScalePresent") {
-          state->drag.resolution_scale_present = active;
-        } else if (descriptor.key == "FaceProtection") {
-          state->drag.face_protection = active;
-        }
-        if (descriptor.pass != 0u && (descriptor.flags & setting_flags::RESTARTS_HISTORY) != 0u) {
-          state->drag.pass_slider |= active;
-        }
+        changed |= state->numeric_edit.Update(*settings, descriptor, value, edited, active);
         break;
       }
       case SettingKind::CHOICE: {
@@ -668,6 +615,7 @@ bool DrawDlssReflexTab(const OverlayView& view, Settings* settings, OverlayState
   const char* group = nullptr;
   for (const SettingDescriptor& descriptor : SettingsSchema()) {
     if (descriptor.section != SettingSection::DLSS_REFLEX || descriptor.kind == SettingKind::KEY) continue;
+    if (sizeof(void*) != 8 && descriptor.key == "ReflexFpsCapEnabled") continue;
     if (const char* const next = DlssReflexGroup(descriptor.key); next != nullptr && next != group) {
       if (group != nullptr) widgets::NextGap(style::BlockGap());
       widgets::GroupHeading(next);
@@ -748,8 +696,6 @@ void FinishSetup(OverlayView* view, OverlayState* state, const void* device, con
   if (state->setup_device != device) {
     state->setup_device = device;
     state->setup_settle.Reset();
-    state->activity_since = {};
-    state->activity_seconds = 0.0;
   }
   view->first_stage_input = facts.frame;
   view->first_stage_canvas = facts.canvas.Empty() ? facts.work : facts.canvas;
@@ -782,7 +728,7 @@ enum Tab : int { GENERAL, LOOK, LAYERS, FIXES, DLSS_REFLEX, ADVANCED, COUNT };
 inline constexpr std::array<const char*, COUNT> kNames{"General", "Look", "Layers", "Fixes", "DLSS / Reflex", "Advanced"};
 // What the detail column says before the pointer rests on a row.
 inline constexpr std::array<const char*, COUNT> kBlurb{
-    "Turns NR on, sets the two hotkeys and the language, and says what the panel is doing right now.",
+    "Turns NR on, sets hotkeys and the language, and shows the current status.",
     "Where the passes run, the size they work at, and the look of pass 1 and of every additional pass.",
     "Result shaping, NR change stabilisation, and mask and HUD settings.",
     "Colour, exposure and motion repair.",
@@ -811,38 +757,49 @@ std::string KeyName(uint32_t key) {
   return utf8;
 }
 
-// The key capture button and its label, shared by the two hotkeys. Returns true when the captured key changed.
+// The key capture button shared by the hotkey rows. Returns true when the captured key changed.
 bool DrawHotkeyButton(const OverlayView& view, const SettingDescriptor& descriptor,
-                      uint32_t* key, bool* capturing, OverlayState* state) {
+                      uint32_t* key, OverlayState* state, uint32_t other_key, uint32_t third_key) {
+  const bool capturing = state->capturing_hotkey == descriptor.key;
   const char* label = descriptor.label.data();
   const ImVec2 top = gui::GetCursorScreenPos();
   widgets::RowLabel(label, descriptor.tooltip.data());
   std::string key_label;
-  if (!*capturing) {
+  if (!capturing) {
     const std::string name = KeyName(*key);
     key_label = name.empty() ? "Hotkey: none" : "Hotkey: " + name;
   }
-  const auto hit = widgets::KeyCaptureButton(label, key_label.c_str(), *capturing);
+  const auto hit = widgets::KeyCaptureButton(label, key_label.c_str(), capturing);
   FocusDetailRow(*state, descriptor.key, label, descriptor.tooltip, top, hit.clicked || hit.right_clicked);
   bool changed = false;
-  if (*capturing) {
+  if (capturing) {
     state->capture_seen = std::chrono::steady_clock::now();  // a capture the tab stops drawing ends on its own
     if (hit.right_clicked) {
       *key = 0u;
-      *capturing = false;
+      state->capturing_hotkey = {};
       changed = true;
     } else if (view.last_key_pressed != 0u) {
-      if (view.last_key_pressed != VK_ESCAPE) {
+      state->key_captured_this_frame = true;
+      if (view.last_key_pressed == VK_ESCAPE) {
+        state->capturing_hotkey = {};
+      } else if (HotkeyInUse(view.last_key_pressed, other_key, third_key)) {
+        state->hotkey_conflict = true;
+      } else {
         *key = view.last_key_pressed;
         changed = true;
-        state->key_captured_this_frame = true;  // this frame's press must not also trigger the key it just bound
+        state->capturing_hotkey = {};
       }
-      *capturing = false;
+    }
+    if (!state->capturing_hotkey.empty() && state->hotkey_conflict) {
+      style::StyleScope scope;
+      scope.Color(ImGuiCol_Text, style::tokens::kBad);
+      gui::TextWrapped("Hotkey already in use.");
     }
     return changed;
   }
   if (hit.clicked) {
-    *capturing = true;
+    state->capturing_hotkey = descriptor.key;
+    state->hotkey_conflict = false;
     state->capture_seen = std::chrono::steady_clock::now();
   } else if (hit.right_clicked && *key != 0u) {
     *key = 0u;
@@ -855,11 +812,10 @@ bool DrawHotkeyButton(const OverlayView& view, const SettingDescriptor& descript
 // The title row: the name, what it is doing, and the cross. Dragging it moves the window by the mouse delta,
 // which DrawPanelHeader reads back into the position the window is placed at next frame.
 bool DrawPanelHeader(const OverlayView& view, OverlayState* state) {
-  const float font = gui::GetFontSize();
-  const float height = style::SnapUp(font * 1.9f);
-  const float cross = style::SnapUp(font * 1.75f);
+  const float height = style::HeaderHeight();
   const ImVec2 at = gui::GetCursorScreenPos();
-  const float width = style::SnapDown(gui::GetContentRegionAvail().x);
+  const float width = (std::max)(1.f, gui::GetContentRegionAvail().x);
+  const float cross = (std::min)(width, style::CloseSize());
   // The grab area is the whole band above the close button, not just the content line: the window's padding strip
   // (the very top of the panel, before the header's cursor) is part of it too, or dragging there does nothing.
   const ImVec2 drag_min = gui::GetWindowPos();
@@ -874,21 +830,26 @@ bool DrawPanelHeader(const OverlayView& view, OverlayState* state) {
     state->panel_x += delta.x;
     state->panel_y += delta.y;
   }
-  // The name, then its state in the panel's quiet ink.
-  gui::SetCursorScreenPos(ImVec2(at.x, at.y + (height - font * style::tokens::kHeadingScale) * 0.5f));
-  widgets::Heading("GITC Uplift");
-  gui::SameLine(0.f, style::BlockGap());
-  const char* state_text = view.card.working ? "Live" : "Idle";
-  const ImVec4 state_color = view.card.working ? style::tokens::kAccent : style::tokens::kTextTertiary;
-  {
-    style::StyleScope scope;
-    scope.Color(ImGuiCol_Text, state_color);
-    gui::SetCursorScreenPos(ImVec2(gui::GetCursorScreenPos().x, at.y + (height - font) * 0.5f));
-    gui::TextUnformatted(state_text);
+  ImDrawList* draw = gui::GetWindowDrawList();
+  const float center_y = at.y + height * 0.5f;
+  const float close_x = at.x + width - cross;
+  const float title_limit = close_x - style::RowGap();
+  ImGui::PushFont(PanelBoldFont(), ImGui::GetStyle().FontSizeBase * style::tokens::kTitleScale);
+  const std::string title = widgets::Ellipsize(gui::Display("GITC Uplift").c_str(), title_limit - at.x);
+  widgets::DrawAlignedText(draw, {at.x, center_y}, style::ToU32(style::tokens::kTextPrimary), title.c_str(), false);
+  const float title_end = at.x + ImGui::CalcTextSize(title.c_str()).x;
+  ImGui::PopFont();
+  const float status_x = title_end + style::BlockGap();
+  ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * style::tokens::kCaptionScale);
+  const std::string status = gui::Display(view.card.working ? "Live" : "Idle");
+  if (!title.empty() && status_x + ImGui::CalcTextSize(status.c_str()).x <= title_limit) {
+    const ImVec4 ink = view.card.working ? style::tokens::kAccent : style::tokens::kTextTertiary;
+    widgets::DrawAlignedText(draw, {status_x, center_y}, style::ToU32(ink), status.c_str(), false);
   }
-  gui::SetCursorScreenPos(ImVec2(at.x + width - cross, at.y + (height - cross) * 0.5f));
+  ImGui::PopFont();
+  gui::SetCursorScreenPos(ImVec2(close_x, at.y + (height - cross) * 0.5f));
   const bool close = widgets::CloseButton("###panel_close", cross);
-  widgets::NextGap(style::BlockGap());
+  gui::SetCursorScreenPos({at.x, at.y + height + style::RowGap()});
   return close;
 }
 
@@ -932,7 +893,7 @@ bool DrawPanelTabs(const OverlayView& view, Settings* settings, OverlayState* st
   }
 
   bool reset = false;
-  if (widgets::CapsuleTabBar("##panel_tabs", panel::kNames.data(), panel::COUNT, &tab, label, enabled, &reset)) {
+  if (widgets::TabBar("##panel_tabs", panel::kNames.data(), panel::COUNT, &tab, label, enabled, &reset)) {
     state->panel_tab = tab;
     state->panel_focus.clear();
     if (tab == panel::LOOK) state->panel_focus = "Source";
@@ -943,6 +904,7 @@ bool DrawPanelTabs(const OverlayView& view, Settings* settings, OverlayState* st
     state->confirm_restore = true;
     return false;
   }
+  state->numeric_edit.Cancel();
   for (SettingSection section : sections) ResetSection(settings, section);
   if (tab == panel::LOOK) {
     const Settings& defaults = DefaultSettings();
@@ -1087,8 +1049,6 @@ void DrawStatusPanel(const OverlayView& view, OverlayState* state) {
         widgets::NextGap(style::BlockGap());
         if (widgets::PrimaryButton("Retry now")) state->retry_now = true;
         break;
-      case CardButton::CLEAR_LATCH:
-        break;
     }
   });
   gui::EndGroup();
@@ -1099,7 +1059,7 @@ void DrawStatusPanel(const OverlayView& view, OverlayState* state) {
   gui::SetCursorScreenPos(ImVec2(card_origin.x, cursor_after.y + card_inset));
   ImGui::GetCurrentWindow()->DC.IsSetPos = false;
   card_draw->ChannelsSetCurrent(0);
-  style::RaisedSurface(card_draw, card_min, card_max, 0.34f);
+  style::PanelSurface(card_draw, card_min, card_max);
   card_draw->ChannelsMerge();
 }
 
@@ -1134,14 +1094,24 @@ bool DrawGeneralTab(const OverlayView& view, Settings* settings, OverlayState* s
   gui::PushID("##general_body");
   changed |= DrawRow(*FindSetting(ENABLED_KEY), view, settings, state);
   widgets::NextGap(style::BlockGap());
-  changed |= DrawHotkeyButton(view, *FindSetting("EnableKey"), &settings->enable_key, &state->capturing_key, state);
+  const uint32_t reflex_key = sizeof(void*) == 8 ? settings->reflex_fps_cap_key : 0u;
+  changed |= DrawHotkeyButton(view, *FindSetting("EnableKey"), &settings->enable_key, state, settings->panel_key, reflex_key);
   widgets::NextGap(style::BlockGap());
-  changed |= DrawHotkeyButton(view, *FindSetting("PanelKey"), &settings->panel_key, &state->capturing_panel_key, state);
+  changed |= DrawHotkeyButton(view, *FindSetting("PanelKey"), &settings->panel_key, state, settings->enable_key, reflex_key);
   if (settings->panel_key == 0x24u) {
     // ReShade consumes its own overlay key before an add-on sees the press, so Home can never reach this panel.
     style::StyleScope scope;
     scope.Color(ImGuiCol_Text, style::tokens::kBad);
     gui::TextWrapped("Home is ReShade's own overlay key, so it cannot open this panel. Pick another key here.");
+  }
+  if constexpr (sizeof(void*) == 8) {
+    widgets::NextGap(style::BlockGap());
+    changed |= DrawHotkeyButton(view, *FindSetting("ReflexFpsCapKey"), &settings->reflex_fps_cap_key, state, settings->enable_key, settings->panel_key);
+    if (HotkeyInUse(settings->reflex_fps_cap_key, settings->enable_key, settings->panel_key)) {
+      style::StyleScope scope;
+      scope.Color(ImGuiCol_Text, style::tokens::kBad);
+      gui::TextWrapped("Reflex hotkey conflicts with another binding.");
+    }
   }
   widgets::NextGap(style::BlockGap());
   const auto& language = *FindSetting("Language");
@@ -1157,8 +1127,9 @@ bool DrawGeneralTab(const OverlayView& view, Settings* settings, OverlayState* s
   DrawStatusPanel(view, state);
   DrawSafetyPanel(view, settings, state, &changed);
   if (widgets::ConfirmDialog("Restore all defaults###restore_defaults",
-                             "Every setting returns to its default, the hotkey included; Enable stays as it is.",
+                             "Every setting returns to its default, including hotkeys; Enable stays as it is.",
                              "Keep my settings", "Restore all", state->confirm_restore, 88.f)) {
+    state->numeric_edit.Cancel();
     RestoreAllDefaults(settings);
     changed = true;
   }
@@ -1272,18 +1243,19 @@ bool DrawFixesTab(const OverlayView& view, Settings* settings, OverlayState* sta
 
 bool DrawAdvancedTab(const OverlayView& view, Settings* settings, OverlayState* state) {
   bool changed = false;
+  const auto next_group = [](const char* title) {
+    widgets::NextGap(style::CardInset());
+    widgets::GroupHeading(title);
+  };
   widgets::GroupHeading("Routing");
   changed |= DrawRows(view, settings, state, {"PresentWithFrameGen", "BeforeFGMotion", "HideHudless", "VulkanNr", "AllowCrossQueuePasses", "UseD3D9Ex"});
-  widgets::NextGap(style::BlockGap());
-  widgets::GroupHeading("Memory and recovery");
+  next_group("Memory and recovery");
   changed |= DrawRows(view, settings, state, {"VramCheck", "BudgetMarginMB", "GraceSeconds", "AutoResume", "AutoRetry"});
-  widgets::NextGap(style::BlockGap());
-  widgets::GroupHeading("Runtime and logging");
+  next_group("Runtime and logging");
   changed |= DrawRows(view, settings, state, {"SnippetPath", "NgxHooks", "ForeignNr", "OverrideNativeNrParameters",
                                              "UpliftAfterNativeNr", "ReplaceNativeNr", "LogLevel", "ShowNvIndicator"});
   if (settings->keep_faces) {
-    widgets::NextGap(style::BlockGap());
-    widgets::GroupHeading("Face mask tuning");
+    next_group("Face mask tuning");
     changed |= DrawRows(view, settings, state, {"ShowFaceMask", "FaceMaskThreshold", "FaceMaskFull", "FaceMaskStrength", "FaceMaskSoftness", "FaceEdgeFalloff",
                                                "FaceLightingDensity", "FaceSpeckSize", "FaceFillSkin", "FaceFillRadius", "FaceFillTolerance"});
   }
@@ -1295,12 +1267,12 @@ bool DrawDetailColumn(const OverlayView& view, const Settings& settings, const O
   const int tab = std::clamp(state.panel_tab, 0, static_cast<int>(panel::COUNT) - 1);
   const auto& focus = PendingDetail().focus;
   bool changed = false;
+  widgets::Heading(focus.title.empty() ? panel::kNames[tab] : focus.title.c_str());
+  widgets::NextGap(style::BlockGap());
   if (focus.title.empty()) {
     widgets::DetailText(panel::kBlurb[tab]);
   } else {
-    widgets::Heading(focus.title.c_str());
     if (!focus.options.empty()) {
-      widgets::NextGap(style::BlockGap());
       gui::PushID(focus.key.c_str());
       for (size_t index = 0; index < focus.options.size(); ++index) {
         const auto& option = focus.options[index];
@@ -1328,16 +1300,13 @@ bool DrawDetailColumn(const OverlayView& view, const Settings& settings, const O
 }
 
 bool DrawPanel(const OverlayView& view, Settings* settings, OverlayState* state) {
-  state->drag.pass_slider = false;  // the rows OR into it
   const gui::LanguageScope language_scope(settings->language);
   bool changed = false;
-  if (DrawPanelHeader(view, state)) ClosePanel(state);
-  // The focused modal handles its own Escape; do not close the panel behind it.
+  if (DrawPanelHeader(view, state)) return ClosePanel(settings, state);
+  // A focused modal or typed value handles Escape itself.
   constexpr auto panel_focus_flags = ImGuiFocusedFlags_RootAndChildWindows | ImGuiFocusedFlags_NoPopupHierarchy;
-  if (gui::IsWindowFocused(panel_focus_flags) && gui::IsKeyPressed(ImGuiKey_Escape) && !state->capturing_key
-      && !state->capturing_panel_key) {
-    ClosePanel(state);
-  }
+  const bool close_on_escape = gui::IsWindowFocused(panel_focus_flags) && gui::IsKeyPressed(ImGuiKey_Escape)
+                              && state->capturing_hotkey.empty() && !gui::GetIO().WantTextInput;
   auto& detail = PendingDetail();
   detail = {};
   changed |= DrawPanelTabs(view, settings, state);
@@ -1350,11 +1319,14 @@ bool DrawPanel(const OverlayView& view, Settings* settings, OverlayState* state)
     style::StyleScope transition;
     transition.Var(ImGuiStyleVar_Alpha, gui::GetStyle().Alpha * tab_eased);
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + style::Units(1.5f) * (1.f - tab_eased));
-    const float total = style::SnapDown(gui::GetContentRegionAvail().x);
-    const float gutter = style::SnapDown((std::min)(style::Units(5.f), total * 0.04f));
-    const float right_width = style::SnapDown((total - gutter) * 0.41f);
-    const float left_width = (std::max)(1.f, total - right_width - gutter);
+    const float total = (std::max)(1.f, style::SnapDown(gui::GetContentRegionAvail().x));
+    const float gutter = style::BlockGap();
     const float body_height = (std::max)(1.f, style::SnapDown(gui::GetContentRegionAvail().y));
+    const bool stacked = total < 42.f * gui::GetFontSize();
+    const float settings_height = stacked ? (std::max)(1.f, style::SnapDown((body_height - gutter) * 0.57f)) : body_height;
+    const float detail_height = stacked ? (std::max)(1.f, body_height - gutter - settings_height) : body_height;
+    const float right_width = stacked ? total : style::SnapDown((total - gutter) * 0.36f);
+    const float left_width = stacked ? total : total - right_width - gutter;
 
     // The wheel is handled by hand inside each column (ScrollColumnWithWheel); NoScrollWithMouse keeps ImGui from
     // scrolling them a second time under the pointer.
@@ -1364,7 +1336,7 @@ bool DrawPanel(const OverlayView& view, Settings* settings, OverlayState* state)
           .Color(ImGuiCol_ScrollbarBg, style::tokens::kTransparent);
       constexpr auto flags = ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_NavFlattened;
       gui::PushID(state->panel_tab);  // each tab keeps its own scroll offset and navigation history
-      if (gui::BeginChild("##panel_left", ImVec2(left_width, body_height), flags,
+      if (gui::BeginChild("##panel_left", ImVec2(left_width, settings_height), flags,
                           ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse)) {
         ScrollColumnWithWheel();
         switch (state->panel_tab) {
@@ -1384,31 +1356,39 @@ bool DrawPanel(const OverlayView& view, Settings* settings, OverlayState* state)
     state->panel_focus = detail.focus.key;
     state->panel_hovered_row = detail.hovered_row;
     state->panel_nav_choice = detail.nav_choice;
-    gui::SameLine(0.f, gutter);
+    if (stacked) widgets::NextGap(gutter);
+    else gui::SameLine(0.f, gutter);
     {
-      // The detail pane shares the panel background. Its child window only provides clipping and scrolling.
       style::StyleScope column;
       column.Var(ImGuiStyleVar_WindowPadding, {style::CardInset(), style::CardInset()});
       constexpr auto flags = ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_NavFlattened;
-      // The surface goes into the panel's own draw list before the child opens: the child clips its content,
-      // and the shadow reaches outside the rect the child fills.
       const ImVec2 pane_min = gui::GetCursorScreenPos();
-      const ImVec2 pane_max(pane_min.x + right_width, pane_min.y + body_height);
-      style::RaisedSurface(gui::GetWindowDrawList(), pane_min, pane_max, 0.42f);
-      if (gui::BeginChild("##panel_right", ImVec2(right_width, body_height), flags,
+      const float pane_bottom = pane_min.y + detail_height;
+      float background_bottom = pane_bottom;
+      if (gui::BeginChild("##panel_right", ImVec2(right_width, detail_height), flags,
                           ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse)) {
         ScrollColumnWithWheel();
         changed |= DrawDetailColumn(view, *settings, *state);
+        if (gui::GetScrollY() == 0.f) {
+          const float content_bottom = gui::GetCursorScreenPos().y - gui::GetStyle().ItemSpacing.y;
+          background_bottom = (std::min)(pane_bottom, content_bottom + style::CardInset());
+        }
       }
       gui::EndChild();
+      // The parent's draw list is rendered before its child. Size the surface to the content without
+      // changing the scroll viewport or moving a control as the focused setting changes.
+      style::PanelSurface(gui::GetWindowDrawList(), pane_min, {pane_min.x + right_width, background_bottom});
     }
     detail = {};
     changed |= DrawEnableWarning(settings, state, view.dlss_explicit);
   }
+  if (close_on_escape) changed |= ClosePanel(settings, state);
   return changed;
 }
 
 bool DrawOverlayWindow(const OverlayView& view, Settings* settings, OverlayState* state, void* window_handle) {
+  state->numeric_edit.BeginFrame();
+  state->text_input_this_frame = false;
   // Resolve at runtime so the panel can still load on Windows versions without GetDpiForWindow.
   using GetWindowDpi = UINT(WINAPI*)(HWND);
   static const auto get_window_dpi = reinterpret_cast<GetWindowDpi>(
@@ -1431,14 +1411,13 @@ bool DrawOverlayWindow(const OverlayView& view, Settings* settings, OverlayState
   const float width = std::clamp(room.x - style::Units(4.f), 1.f, style::Units(200.f));
   const float height = std::clamp(room.y - style::Units(4.f), 1.f, style::Units(120.f));
   if (!state->panel_position_set) {
-    state->panel_x = style::Units(6.f);
-    state->panel_y = style::Units(10.f);
+    state->panel_x = std::clamp((room.x - width) * 0.5f, 0.f, style::Units(6.f));
+    state->panel_y = std::clamp((room.y - height) * 0.5f, 0.f, style::Units(10.f));
     state->panel_position_set = true;
   }
   // Keep a useful piece of the draggable title band reachable, rather than requiring the whole panel to stay on-screen.
-  const float font = gui::GetFontSize();
-  const float header_height = style::SnapUp(font * 1.9f);
-  const float close_width = style::SnapUp(font * 1.75f);
+  const float header_height = style::HeaderHeight();
+  const float close_width = style::CloseSize();
   const float title_grab = (std::min)(style::Units(40.f), (std::max)(1.f, width - close_width - style::RowGap()));
   const float min_x = close_width + style::RowGap() + title_grab - width;
   const float max_x = room.x - title_grab;
@@ -1449,9 +1428,8 @@ bool DrawOverlayWindow(const OverlayView& view, Settings* settings, OverlayState
   bool changed = false;
   {
     style::StyleScope window;
-    window.Color(ImGuiCol_Border, style::tokens::Fade(style::tokens::kTextPrimary, 0.07f))
-        .Var(ImGuiStyleVar_WindowBorderSize, (std::max)(1.f, style::Px(1.f)))
-        .Var(ImGuiStyleVar_WindowPadding, ImVec2(style::Units(5.f), style::Units(4.f)))
+    window.Var(ImGuiStyleVar_WindowBorderSize, style::Hairline())
+        .Var(ImGuiStyleVar_WindowPadding, ImVec2(style::CardGap(), style::CardInset()))
         .Var(ImGuiStyleVar_Alpha, intro_eased);
     const bool visible = gui::Begin("GITC Uplift###UpliftPanel", nullptr,
                                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove
@@ -1459,26 +1437,35 @@ bool DrawOverlayWindow(const OverlayView& view, Settings* settings, OverlayState
                                         | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     if (visible) {
       state->panel_drew = true;  // the present handler blocks the game's input only while this window really draws
+      // Sample both sides of the draw: Enter or Escape can close an input that consumed this press.
+      state->text_input_this_frame = ImGui::GetInputTextState(ImGui::GetActiveID()) != nullptr;
       changed = DrawPanel(view, settings, state);
+      state->text_input_this_frame |= ImGui::GetInputTextState(ImGui::GetActiveID()) != nullptr;
     }
     gui::End();
   }
+  changed |= state->numeric_edit.EndFrame(*settings);
   return changed;
 }
 
-void ClosePanel(OverlayState* state) {
+static void ResetPanelChrome(OverlayState* state) {
   state->panel_open = false;
   state->panel_drew = false;  // nothing is on screen from this frame on: the present handler must not block the game's input
-  state->capturing_panel_key = false;
+  state->capturing_hotkey = {};
   // The next open starts over: the intro replays and its first tab arrives without a tab transition.
   state->panel_intro_started = -1.0;
   state->panel_tab_transition_started = -1.0;
   state->panel_animation_tab = -1;
 }
 
+bool ClosePanel(Settings* settings, OverlayState* state) {
+  ResetPanelChrome(state);
+  return state->numeric_edit.Commit(*settings);
+}
+
 void OpenPanel(OverlayState* state) {
   // The same clean slate a close leaves: an open never inherits a half-finished animation from the last one.
-  ClosePanel(state);
+  ResetPanelChrome(state);
   state->reshade_overlay_open = false;
   state->panel_open = true;
 }

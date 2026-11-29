@@ -59,7 +59,7 @@ class D3D10Bridge final : public PrivateDeviceBridge {
   // (RG16F); null without LaunchPad.
   bool Run(ID3D10Resource* back_buffer, ID3D10Resource* motion, const Recorder& record);
   // At the end of the effects: UPLIFT_MASK through a keyed mask into the D3D11 bridge's shared mask.
-  MaskCopy CopyMask(ID3D10Resource* mask);
+  void CopyMask(ID3D10Resource* mask);
   void ReleaseMask();
   // Stops the bridge for the session and releases every queued fence wait (D3D11Bridge::Stop).
   void Stop(std::string reason) override;
@@ -73,13 +73,8 @@ class D3D10Bridge final : public PrivateDeviceBridge {
   D3D10Bridge() = default;
 
   using Keyed = KeyedRelay::Keyed;
-  // Why a keyed texture could not be made or opened.
-  struct RelayShareCause {
-    HRESULT result = S_OK;
-    bool bridge = false;  // the mask only: the D3D11 bridge's share with the private device failed, not the relay's own
-  };
   // A keyed texture that could not be made or opened: retried only for another size or format, or after a re-enable.
-  using ShareFailure = ShareFailureOf<RelayShareCause>;
+  using ShareFailure = ShareFailureOf<HRESULT>;
 
   // The D3D11 bridge's own verdict on the keyed colour (its share with the private device failed). It sees a back buffer
   // only while NR runs, so the verdict is kept here, per size and format, and reported while NR is off too; it goes
@@ -103,7 +98,7 @@ class D3D10Bridge final : public PrivateDeviceBridge {
   Keyed motion_;
   MotionShareKeep motion_keep_;  // the run of recordings without UPLIFT_MV while motion_ is held
   std::optional<ShareFailure> color_failure_;
-  std::optional<ShareFailure> mask_failure_;
+  std::optional<MaskShareFailure> mask_failure_;
   std::optional<ShareFailure> motion_failure_;
   std::optional<BridgeProblem> bridge_problem_;  // the D3D11 bridge's last verdict on the keyed colour
   bool shared_ready_ = false;                    // this frame's BeginFrame returned the D3D11 bridge's shared copy

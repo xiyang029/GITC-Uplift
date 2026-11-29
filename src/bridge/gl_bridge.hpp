@@ -69,7 +69,7 @@ class GlBridge final : public PrivateDeviceBridge {
   // UPLIFT_MV (RG16F; handle 0: none).
   bool Run(gl::GameHost& host, const gl::ImageInfo& frame, const gl::ImageInfo& motion, const Recorder& record);
   // At the end of the effects: UPLIFT_MASK into the shared mask, for the next Run's targets.mask.
-  MaskCopy CopyMask(gl::GameHost& host, const gl::ImageInfo& mask);
+  void CopyMask(gl::GameHost& host, const gl::ImageInfo& mask);
   void ReleaseMask(gl::GameHost& host);  // deletes only while host.Valid(): otherwise the names wait for the next valid frame
   // Deletes the two imported GL semaphores now (GL calls: the runtime's context must be current). For a bridge dropped before it ever ran, a failed
   // DeviceContext::Create right after Create, which no ForgetGl or retire reaches; every other teardown is destroy_device's ForgetGl, with no GL call.

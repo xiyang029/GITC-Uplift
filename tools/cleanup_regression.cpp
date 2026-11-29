@@ -16,8 +16,11 @@
 #include "sources/auto_exposure.hpp"
 #include "sources/stage_sets.hpp"
 #include "sources/pipeline_rules.hpp"
+#include "ui/controls_coalescer.hpp"
 #include "ui/localization.hpp"
+#include "ui/overlay.hpp"
 #include "ui/settings_schema.hpp"
+#include "ui/status_text.hpp"
 
 using namespace uplift;
 void Check(bool condition, const char* why) { if (!condition) throw std::runtime_error(why); }
@@ -48,6 +51,184 @@ void Configuration() {
           "current nested Vulkan status stopped translating");
   }
   std::cout << "PASS settings, FPS steps and live Vulkan translations\n";
+}
+
+void PresetSelectionText() {
+  const auto* sr = ui::FindSetting("DLSSPresetDLAA");
+  const auto* rr = ui::FindSetting("RayReconstructionPreset");
+  const auto* fg = ui::FindSetting("DLSSFGPreset");
+  Check(sr && rr && fg && sr->choices.size() == 5u && sr->choices[4] == "M", "SR preset M is missing from the shared choice table");
+  const auto zh = ui::Language::SIMPLIFIED_CHINESE;
+  for (size_t choice = 1u; choice < sr->choices.size(); ++choice) {
+    const auto line = ui::FormatDlssLive("Quality", std::string(sr->choices[choice]), 1280u, 720u, 2560u, 1440u);
+    Check(line.find("selected preset " + std::string(sr->choices[choice])) != std::string::npos
+          && ui::Localize(zh, line).find("已选择预设") != std::string::npos
+          && line.find("1280x720 -> 2560x1440") != std::string::npos, "SR selection was lost, mistranslated or presented as a backend model");
+  }
+  for (size_t choice = 1u; choice < rr->choices.size(); ++choice) {
+    const auto line = ui::FormatRrLive(std::string(rr->choices[choice]));
+    Check(line.find("selected preset") != std::string::npos && ui::Localize(zh, line).find("已选择预设") != std::string::npos,
+          "RR selection was presented as a backend model or lost its translation");
+  }
+  for (size_t choice = 1u; choice < fg->choices.size(); ++choice) {
+    for (const bool switching : {false, true}) {
+      const auto line = ui::FormatFgPresetLive(std::string(fg->choices[choice]), switching);
+      const auto translated = ui::Localize(zh, line);
+      Check(line.find("selected") != std::string::npos && line.find("applied") == std::string::npos
+            && line.find("one frame") == std::string::npos && translated.find("已选择") != std::string::npos
+            && (translated.find("切换中") != std::string::npos) == switching,
+            "FG selection claimed application/timing without evidence or lost the drain state");
+    }
+  }
+  Check(ui::FormatRrLive("").empty() && ui::FormatFgPresetLive("", false).empty(), "Game selection fabricated a preset name");
+  std::cout << "PASS shared SR/RR/FG choice labels including M, selected-only state and translations\n";
+}
+
+void ReflexCapConfiguration() {
+  auto settings = ui::LoadSettings(ipc::TextConfigStore::Parse("ReflexFpsCap=117\n"), nullptr);
+  Check(settings.reflex_fps_cap_enabled && settings.reflex_fps_cap_key == 0 && settings.EffectiveReflexFpsCap() == 117,
+        "legacy Reflex cap must stay active with no default binding");
+  Check(ui::Settings{}.EffectiveReflexFpsCap() == 0, "default settings must not apply a cap");
+  Check(ui::HotkeyInUse(0x77u, 0x77u, 0x76u) && ui::HotkeyInUse(0x77u, 0x76u, 0x77u)
+        && !ui::HotkeyInUse(0u, 0u, 0u) && !ui::HotkeyInUse(0x77u, 0x75u, 0x76u), "hotkey conflict check rejected a free key or allowed a duplicate");
+  ui::OverlayState overlay;
+  overlay.panel_open = true;
+  auto input = ui::ConsumeHotkeyInput(&overlay);
+  Check(!input.capture_owns_press && !input.text_owns_press, "opening the panel blocked hotkeys without an input owner");
+  overlay.capturing_hotkey = "ReflexFpsCapKey";
+  Check(ui::ConsumeHotkeyInput(&overlay).capture_owns_press, "pending capture did not hold off hotkeys");
+  overlay.capturing_hotkey = {};
+  overlay.key_captured_this_frame = true;
+  overlay.text_input_this_frame = true;
+  input = ui::ConsumeHotkeyInput(&overlay);
+  Check(input.capture_owns_press && input.text_owns_press, "this frame's captured press or text focus was dropped");
+  input = ui::ConsumeHotkeyInput(&overlay);
+  Check(!input.capture_owns_press && !input.text_owns_press, "consumed input blocked a later press");
+
+  settings.reflex_fps_cap_key = 0x77u;  // F8
+  settings.reflex_fps_cap_enabled = false;
+  settings.reflex_mode = ui::ReflexOverride::BOOST;
+  ipc::TextConfigStore saved;
+  ui::SaveSettings(settings, &saved);
+  auto loaded = ui::LoadSettings(saved, nullptr);
+  Check(loaded == settings && loaded.EffectiveReflexFpsCap() == 0, "disabled cap, target, mode or binding did not round trip");
+  loaded.reflex_fps_cap_enabled = true;
+  Check(loaded.EffectiveReflexFpsCap() == 117 && loaded.reflex_mode == ui::ReflexOverride::BOOST,
+        "re-enabling did not restore the original target with the same Reflex mode");
+  ui::RestoreAllDefaults(&loaded);
+  Check(loaded.reflex_fps_cap_key == 0 && loaded.reflex_fps_cap_enabled && loaded.EffectiveReflexFpsCap() == 0,
+        "reset did not clear the binding and restore uncapped defaults");
+  const auto real_cap = ui::FormatReflexLive(false, 0u, 60u, true, true, false, true);
+  Check(ui::Localize(ui::Language::SIMPLIFIED_CHINESE, real_cap) == "软件限帧（实帧）：60 FPS"
+        && ui::FormatReflexLive(false, 0u, 60u, true, false, false, false) == "Software FPS cap: 60 FPS",
+        "software cap status hid the fallback or mislabeled its scope");
+  constexpr const char* native[] = {"Reflex: off", "Reflex: on", "Reflex: on + boost"};
+  constexpr const char* chinese[] = {"Reflex：关闭", "Reflex：开启", "Reflex：开启 + 加速"};
+  for (uint32_t mode = 0u; mode <= 2u; ++mode) for (bool real_frames : {false, true}) {
+    const auto text = ui::FormatReflexLive(true, mode, 60u, true, true, false, real_frames);
+    Check(text == std::string(native[mode]) + '\n' + (real_frames ? "Software cap (real frames): 60 FPS" : "Software FPS cap: 60 FPS"),
+          "known native mode was hidden by software cap or incorrectly marked refused");
+    const auto translated = ui::Localize(ui::Language::SIMPLIFIED_CHINESE, text);
+    Check(translated == std::string(chinese[mode]) + '\n' + (real_frames ? "软件限帧（实帧）：60 FPS" : "软件限帧：60 FPS"),
+          "combined Reflex mode and software cap did not translate");
+  }
+  std::cout << "PASS Reflex cap settings, hotkey conflicts and real-frame status\n";
+}
+
+void LookControlRanges() {
+  auto settings = ui::DefaultSettings();
+  settings.passes[0].follow_pass1 = false;
+  ipc::TextConfigStore legacy;
+  for (const std::string prefix : {"", "Pass2"}) {
+    const auto* intensity = ui::FindSetting(prefix + "Intensity");
+    Check(intensity && intensity->min == 0.0 && ui::SliderMax(*intensity) == 1.0 && ui::DescriptorMax(*intensity) == 1.0,
+          "intensity does not use the 0-1 range");
+    Check(ui::ApplySettingText(settings, *intensity, "1.01") == std::errc::result_out_of_range,
+          "intensity accepted a value above 1");
+    legacy.Set(intensity->key, "3");
+    for (const auto* suffix : {"LocalStructure", "LocalTone", "SkinStructure"}) {
+      const auto* row = ui::FindSetting(prefix + suffix);
+      Check(row && row->min == 0.0 && ui::SliderMax(*row) == 2.0 && ui::DescriptorMax(*row) == 2.0,
+            "detail control does not use the 0-2 range");
+      Check(row->get(settings) == 1.0, "detail control default changed");
+      Check(ui::ApplySettingText(settings, *row, "2.01") == std::errc::result_out_of_range, "detail control accepted a value above 2");
+      Check(ui::ApplySettingText(settings, *row, "2") == std::errc{} && row->get(settings) == 2.0, "detail control rejected 2");
+      legacy.Set(row->key, "10");
+    }
+  }
+  const auto* skin = ui::FindSetting("SkinStructure");
+  const auto migrated = ui::LoadSettings(legacy, nullptr);
+  for (const std::string prefix : {"", "Pass2"}) {
+    Check(ui::FindSetting(prefix + "Intensity")->get(migrated) == 1.0, "legacy intensity did not migrate to the new maximum");
+    for (const auto* suffix : {"LocalStructure", "LocalTone", "SkinStructure"}) {
+      Check(ui::FindSetting(prefix + suffix)->get(migrated) == 2.0, "legacy detail did not migrate to the new maximum");
+    }
+  }
+  legacy.Set("LocalTone", "10.01");
+  legacy.Set("SkinStructure", "-1");
+  legacy.Set("Intensity", "10.01");
+  const auto mixed = ui::LoadSettings(legacy, nullptr);
+  Check(mixed.local_tone == 1.f && mixed.skin_structure == -1.f &&
+        ui::FindSetting("Intensity")->get(mixed) == ui::FindSetting("Intensity")->get(ui::DefaultSettings()),
+        "migration accepted a formerly invalid value or changed the skin sentinel");
+  Check(ui::ApplySettingText(settings, *skin, "-1") == std::errc{}, "skin no longer follows structure");
+  ipc::TextConfigStore saved;
+  ui::SaveSettings(ui::Sanitized(settings), &saved);
+  Check(ui::LoadSettings(saved, nullptr) == settings, "look values or the skin follow sentinel did not round trip");
+  std::cout << "PASS look slider ranges, legacy migration and settings round trip\n";
+}
+
+void NumericControlEdits() {
+  ui::Settings settings;
+  ui::NumericEdit edit;
+  const auto& resolution = *ui::FindSetting("ResolutionScale");
+  const auto& structure = *ui::FindSetting("LocalStructure");
+  const auto& pass_count = *ui::FindSetting("PassCount");
+  for (const auto key : {"Intensity", "LocalStructure", "LocalTone", "SkinStructure", "ColorStrength", "Midtones", "Pass2Intensity"}) {
+    const auto& row = *ui::FindSetting(key);
+    for (const double value : {0.25, 0.5, 0.75}) {
+      edit.BeginFrame();
+      Check(edit.Update(settings, row, value, true, true) && row.get(settings) == value && !edit.EndFrame(settings),
+            "live control did not apply while held");
+    }
+    Check(!edit.Update(settings, row, 0.75, false, false) && !edit.Commit(settings), "live control applied again on release");
+  }
+  Check(edit.Update(settings, structure, 4, true, true) && structure.get(settings) == 2, "live edit did not clamp");
+  const auto& intensity = *ui::FindSetting("Intensity");
+  Check(edit.Update(settings, intensity, 4, true, true) && intensity.get(settings) == 1, "live intensity exceeded 1");
+  Check(!edit.Update(settings, structure, std::numeric_limits<double>::quiet_NaN(), true, true), "live edit accepted NaN");
+  const auto& skin = *ui::FindSetting("SkinStructure");
+  Check(edit.Update(settings, skin, skin.special.value(), true, true) && skin.get(settings) == skin.special.value(), "follow-structure sentinel was clamped");
+
+  for (const auto key : {"ResolutionScale", "ResolutionScaleY", "ResolutionScaleAfterDlss", "ResolutionScalePresent"}) {
+    const auto& row = *ui::FindSetting(key);
+    const double original = row.get(settings);
+    for (const double preview : {45.0, 50.0, 55.0}) {
+      edit.BeginFrame();
+      Check(!edit.Update(settings, row, preview, true, true) && !edit.EndFrame(settings), "resolution committed during drag");
+      Check(row.get(settings) == original && edit.Preview(row, original) == preview, "resolution draft leaked or did not display");
+    }
+    edit.BeginFrame();
+    Check(edit.Update(settings, row, 55, false, false) && row.get(settings) == 55 && !edit.EndFrame(settings),
+          "resolution release did not commit exactly once");
+  }
+
+  edit.BeginFrame();
+  Check(!edit.Update(settings, pass_count, 4, true, true) && !edit.EndFrame(settings) && pass_count.get(settings) == 1,
+        "integer editing committed before focus loss");
+  edit.BeginFrame();
+  Check(edit.EndFrame(settings) && pass_count.get(settings) == 4 && !edit.Commit(settings), "hidden row did not commit its draft once");
+
+  Check(!edit.Update(settings, resolution, 10, true, true) && edit.Commit(settings) && resolution.get(settings) == 25,
+        "closing the panel did not commit the final value or clamp it");
+  Check(!edit.Update(settings, resolution, 60, true, true), "resolution committed while held");
+  edit.Cancel(resolution);
+  Check(!edit.Commit(settings) && resolution.get(settings) == 25, "cancelled draft survived a reset");
+
+  Check(!edit.Update(settings, pass_count, 6, true, true)
+        && edit.Update(settings, structure, 1.5, true, true) && structure.get(settings) == 1.5 && pass_count.get(settings) == 6,
+        "starting a live edit did not finish the previous release-only edit");
+  std::cout << "PASS live numeric edits, release-only preview, focus loss and cancel\n";
 }
 
 void ExposureConfiguration() {
@@ -218,13 +399,19 @@ void LayoutAndTimeouts() {
   Check(full.width == 1921 && full.height == 1081, "Full lost odd output dimensions");
   settings.resolution = ui::ResolutionMode::CUSTOM;
   settings.resolution_scale = 50;
-  settings.resolution_slider_held = true;
-  const auto held = addon::SettleStagePlan(settings, {1280, 720}, addon::Stage::PRESENT, true, {}, false, settle, now);
-  Check(held.width <= 1280 && held.height <= 720, "held stale layout escaped current source bounds");
+  const auto stale = addon::SettleStagePlan(settings, {1280, 720}, addon::Stage::PRESENT, true, {}, false, settle, now);
+  Check(stale.width <= 1280 && stale.height <= 720, "stale layout escaped current source bounds");
+  settings.resolution_scale = 75;
+  const auto custom = addon::SettleStagePlan(settings, {1280, 720}, addon::Stage::PRESENT, true, {}, false, settle, now);
+  Check(custom.width == 960 && custom.height == 540, "committed custom scale waited for automatic size stabilization");
+  const auto changing = addon::SettleStagePlan(settings, {1600, 900}, addon::Stage::PRESENT, true, {}, false, settle, now);
+  Check(changing.width == 960 && changing.height == 540, "output resize bypassed automatic size stabilization");
+  const auto resized = addon::SettleStagePlan(settings, {1600, 900}, addon::Stage::PRESENT, true, {}, false, settle,
+                                              now + std::chrono::milliseconds(500));
+  Check(resized.width == 1200 && resized.height == 676, "automatic size stabilization did not settle");
   ngx_hooks::CreateSnapshot snapshot;
   snapshot.render = {1280, 720};
   settings.resolution = ui::ResolutionMode::MATCH_GAME;
-  settings.resolution_slider_held = false;
   settle.Reset();
   const auto render = addon::SettleStagePlan(settings, {1920, 1080}, addon::Stage::AFTER_DLSS, true, snapshot, false, settle, now);
   Check(render.width == 1280 && render.height == 720, "Match game lost the create-time render size");
@@ -264,6 +451,9 @@ void Dispatch() {
 }
 
 int main() {
-  try { Configuration(); ExposureConfiguration(); ExposureDecisions(); ExposureValidity(); HistoryDecisions(); LayoutAndTimeouts(); Dispatch(); return 0; }
+  try {
+    Configuration(); PresetSelectionText(); ReflexCapConfiguration(); LookControlRanges(); NumericControlEdits(); ExposureConfiguration(); ExposureDecisions(); ExposureValidity(); HistoryDecisions();
+    LayoutAndTimeouts(); Dispatch(); return 0;
+  }
   catch (const std::exception& e) { std::cerr << "FAIL " << e.what() << '\n'; return 1; }
 }

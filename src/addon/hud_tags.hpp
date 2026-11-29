@@ -7,6 +7,12 @@
 #include <optional>
 #include <vector>
 
+namespace sl {
+struct FrameToken;
+struct ResourceTag;
+struct ViewportHandle;
+}
+
 namespace uplift::addon {
 
 // HUD-less (design §2): Streamline's HUD-less and opacity tags, read only. The tag hooks forward every call unchanged
@@ -71,9 +77,9 @@ class HudTags {
   // Off clears and releases. UICorrection On stores tags even when frame generation is off.
   void SetStoring(bool storing) noexcept;
   // slSetTag: no frame token. `viewport` is an sl::ViewportHandle*, `tags` an sl::ResourceTag array.
-  void Record(const void* viewport, const void* tags, uint32_t count) noexcept;
+  void Record(const sl::ViewportHandle* viewport, const sl::ResourceTag* tags, uint32_t count) noexcept;
   // slSetTagForFrame: the frame is identified by its token's address, never dereferenced; a null token records nothing.
-  void RecordForFrame(const void* frame, const void* viewport, const void* tags, uint32_t count) noexcept;
+  void RecordForFrame(const sl::FrameToken* frame, const sl::ViewportHandle* viewport, const sl::ResourceTag* tags, uint32_t count) noexcept;
   // A frame only when exactly one frame with a real HUD-less image is waiting. Clears everything either way.
   TakeResult Take() noexcept;
   // Streamline shutdown, a resize, a new swapchain, device loss.
@@ -93,7 +99,7 @@ class HudTags {
     uint64_t sequence = 0;
     std::array<TaggedImage, SLOTS> images = {};
   };
-  void RecordLocked(uintptr_t key, const void* viewport, const void* tags, uint32_t count);
+  void RecordLocked(uintptr_t key, const sl::ViewportHandle* viewport, const sl::ResourceTag* tags, uint32_t count);
   void ReleaseLocked(TaggedImage& image) noexcept;
   void ClearLocked(bool invalidate_freshness = true) noexcept;
 

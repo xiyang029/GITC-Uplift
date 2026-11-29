@@ -57,8 +57,7 @@ void NativeModes() {
         .auto_mask = false, .skin_structure = .1f, .style = 2u}, "native parameter controls changed");
     Check(ui::ToSessionOptions(settings).enabled == (enabled && !parameter_only),
           "parameter-only mode stacked an Uplift session");
-    ui::ControlsCoalescer coalescer;
-    const auto frame = addon::BuildFrameSettings({.settings = &settings}, &coalescer, std::chrono::steady_clock::now());
+    const auto frame = addon::BuildFrameSettings({.settings = &settings});
     Check(frame.native_nr_mode == settings.native_nr_mode, "frame settings lost the selected native NR mode");
     Check(frame.session.enabled == (enabled && !parameter_only),
           "frame/helper settings re-enabled extra Uplift NR");

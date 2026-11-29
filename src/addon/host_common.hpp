@@ -19,6 +19,7 @@
 #include "addon/reshade_vk_host.hpp"
 #include "addon/uplift_catch.hpp"
 #include "nr/log.hpp"
+#include "ui/overlay.hpp"
 #include "ui/settings.hpp"
 #include "vk/device_hook.hpp"
 
@@ -286,6 +287,11 @@ template <auto& STATE>
 void OnDestroyEffectRuntime(api::effect_runtime* runtime) {
   try {
     const std::unique_lock lock(STATE->mutex);
+    STATE->reshade_open_runtimes.erase(runtime);
+    if (STATE->input_runtime.Primary() == runtime) {
+      STATE->input_runtime.Forget(runtime);
+      ui::ClearPanelInput(&STATE->overlay);
+    }
     STATE->panel_renderer.Release(runtime);
     std::erase(STATE->runtimes, runtime);
     for ([[maybe_unused]] auto& [device, entry] : STATE->devices) {
@@ -319,22 +325,40 @@ void OnSetCurrentPresetPath(api::effect_runtime* runtime, const char* path) {
   UPLIFT_CATCH("set_current_preset_path", )
 }
 
-template <auto& STATE>
-bool OnOpenOverlay(api::effect_runtime* /*runtime*/, bool open, api::input_source /*source*/) {
+template<class State>
+bool OwnsPanelInput(State& state, api::effect_runtime* runtime) {
+  const auto found = state.devices.find(runtime->get_device());
+  if (found == state.devices.end() || found->second.runtime != runtime) return false;
+  const auto previous = state.input_runtime.Primary();
+  if (!state.input_runtime.OnPresent(runtime, std::chrono::steady_clock::now())) return false;
+  if (previous != runtime) {
+    ui::ClearPanelInput(&state.overlay);
+    state.overlay.reshade_overlay_open = state.reshade_open_runtimes.contains(runtime);
+    // The previous owner's draft was cancelled, so closing here cannot change settings.
+    if (state.overlay.reshade_overlay_open) ui::ClosePanel(&state.settings, &state.overlay);
+  }
+  return true;
+}
+
+template <auto& STATE, auto SaveChanges>
+bool OnOpenOverlay(api::effect_runtime* runtime, bool open, api::input_source /*source*/) {
   try {
     const std::unique_lock lock(STATE->mutex);
+    // Record other runtimes too, without letting an overlay event take panel ownership.
+    if (open) STATE->reshade_open_runtimes.insert(runtime);
+    else STATE->reshade_open_runtimes.erase(runtime);
+    if (STATE->input_runtime.Primary() != runtime) return false;
     const bool reshade_overlay_was_open = STATE->overlay.reshade_overlay_open;
     if (open) {
       // ReShade's own window is opening (its key, Home by default): this panel yields, so exactly one of the two is ever
       // on screen. The reverse direction is in the add-on's hotkey, which closes ReShade's overlay before opening this one.
-      STATE->overlay.panel_open = false;
+      if (ui::ClosePanel(&STATE->settings, &STATE->overlay)) SaveChanges(STATE);
       STATE->overlay.reshade_overlay_open = true;
       if (!reshade_overlay_was_open) {
         nr::Logf(nr::LogLevel::INFO, "ReShade overlay opened: the Uplift panel yields");
       }
     } else {
-      // A slider held as the overlay closes must not stay coalesced, so the panel resets --
-      // except where the panel sits and which tab it is on, which are the user's, not the session's.
+      // Keep the position and tab across a reset. Opening ReShade's panel already committed any edit.
       // This also runs when the add-on closes ReShade's overlay to make room for its own panel; the caller opens the
       // panel after the reset, so nothing of value is lost.
       const int panel_tab = STATE->overlay.panel_tab;

@@ -7,6 +7,14 @@
 
 namespace uplift::bridge {
 
+struct MaskShareFailure {
+  nr::Size size;
+  DXGI_FORMAT format;
+  [[nodiscard]] bool Matches(nr::Size other_size, DXGI_FORMAT other_format) const {
+    return size == other_size && format == other_format;
+  }
+};
+
 // A share a bridge could not make, cached by what it was made for: size, format and creation flags. The bridge tries again only when that key
 // changes or NR is re-enabled. `Cause` is why, in the form the bridge reports it.
 template <typename Cause>

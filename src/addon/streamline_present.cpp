@@ -3,6 +3,8 @@
 #include "addon/sl_nr_hooks.hpp"
 
 #include <MinHook.h>
+#include <sl_core_api.h>
+#include <sl_dlss_g.h>
 #include <array>
 #include <atomic>
 #include <algorithm>
@@ -29,7 +31,7 @@ namespace {
 
 
 using Microsoft::WRL::ComPtr;
-using Upgrade = int(WINAPI*)(void**);
+using Upgrade = PFun_slUpgradeInterface*;
 using Factory = HRESULT(WINAPI*)(REFIID, void**);
 using Factory2 = HRESULT(WINAPI*)(UINT, REFIID, void**);
 using Create = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
@@ -147,10 +149,9 @@ constexpr uint8_t MODRM_JMP_R10_DISP32 = 0xA2u;
 constexpr size_t DISP8_MAX = 0x7Fu;
 
 // DiagnosticBeforeFG trace of the game's slDLSSGSetOptions calls, the one source of Mode().
-// sl::ViewportHandle is a Streamline BaseStructure (next, type GUID, version) followed by its uint32_t id.
-constexpr size_t VIEWPORT_ID_OFFSET = 32u;
 // Raw sl::DLSSGMode values the trace counts one by one (eOff, eOn, eAuto, eDynamic); any other value shares the last bucket.
-constexpr uint32_t COUNTED_RAW_MODES = DLSSG_MODE_DYNAMIC + 1u;
+constexpr auto RawMode(sl::DLSSGMode mode) { return static_cast<uint32_t>(mode); }
+constexpr uint32_t COUNTED_RAW_MODES = RawMode(sl::DLSSGMode::eDynamic) + 1u;
 constexpr size_t MODE_BUCKETS = COUNTED_RAW_MODES + 1u;
 // Calls whose viewport, mode or result differ from the call before are logged one by one, up to this many per session.
 constexpr uint32_t MAX_OPTIONS_CHANGE_LINES = 64u;
@@ -184,7 +185,6 @@ constexpr char OPTIONS_RELEASE_FAILED_LINE[] =
 constexpr char OPTIONS_PLUGIN_GONE_LINE[] =
     "Before FG: the DLSS-G plug-in holding the slDLSSGSetOptions hook at {} was unloaded before slShutdown; the hook is left untouched";
 // Streamline's DLSS-G feature (sl::kFeatureDLSS_G) and the function Uplift reads its mode from.
-constexpr uint32_t DLSSG_FEATURE = 1000u;
 constexpr char SET_OPTIONS_NAME[] = "slDLSSGSetOptions";
 // A game keeps slDLSSGSetOptions from one slGetFeatureFunction call (Streamline's SL_FEATURE_FUN_IMPORT_STATIC helper), so
 // after slShutdown Uplift asks for it again itself (see RequeryOptions): what it was after, Streamline's result, the
@@ -315,15 +315,11 @@ struct ProviderMethod {
   bool Attached() const { return entries.front().target.load(std::memory_order_acquire) != nullptr; }
 };
 
-// Stable prefix of sl::DLSSGOptions from the public Streamline v2 ABI.
-struct OptionsPrefix { void* next; GUID type; size_t version; uint32_t mode; };
-constexpr GUID OPTIONS_TYPE = {0xfac5f1cb, 0x2dfd, 0x4f36, {0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5}};
-static_assert(offsetof(OptionsPrefix, mode) == 32);
-using SetOptions = int (*)(const void*, const OptionsPrefix&);
-using GetFeature = int (*)(uint32_t, const char*, void*&);
+using SetOptions = PFun_slDLSSGSetOptions*;
+using GetFeature = PFun_slGetFeatureFunction*;
 using Evaluate = PFun_slEvaluateFeature*;
 using FreeResources = PFun_slFreeResources*;
-using Shutdown = int (*)();
+using Shutdown = PFun_slShutdown*;
 Hook<SetOptions> set_options;
 // The plug-in the slDLSSGSetOptions hook is in, recorded when it is attached. Written under install_mutex.
 HMODULE options_module = nullptr;
@@ -342,9 +338,8 @@ Hook<GetFeature> get_feature;
 Hook<Evaluate> evaluate_feature;
 Hook<FreeResources> free_resources;
 Hook<Shutdown> sl_shutdown;
-// The SDK takes the viewport and the frame token by reference: at the ABI they are pointers.
-using SetTag = int (*)(const void* viewport, const void* tags, uint32_t count, void* command_buffer);
-using SetTagForFrame = int (*)(const void* frame, const void* viewport, const void* tags, uint32_t count, void* command_buffer);
+using SetTag = decltype(&slSetTag);
+using SetTagForFrame = PFun_slSetTagForFrame*;
 Hook<SetTag> set_tag;
 Hook<SetTagForFrame> set_tag_for_frame;
 std::atomic<FgMode> mode = FgMode::UNKNOWN;
@@ -361,7 +356,7 @@ struct OptionsTrace {
   const void* last_viewport = nullptr;
   std::optional<uint32_t> last_id;
   std::optional<uint32_t> last_raw_mode;
-  int last_result{};
+  sl::Result last_result{};
   uint32_t change_lines{};
 };
 OptionsTrace options_trace;
@@ -663,12 +658,13 @@ void BindFactory(void* object, const char* source) {
   }
 }
 
-int WINAPI OnUpgrade(void** object) {
+sl::Result OnUpgrade(void** object) {
   TraceDxgi("Before FG DX12: enter slUpgradeInterface object={}", object ? *object : nullptr);
-  const int result = upgrade.original.load(std::memory_order_acquire)(object);
-  TraceDxgi("Before FG DX12: return slUpgradeInterface result={} object={}", result, result == 0 && object ? *object : nullptr);
-  if (result == 0 && object) BindFactory(*object, UPGRADE_EXPORT);
-  if (result == 0) RequeryOptions(UPGRADE_EXPORT);
+  const auto result = upgrade.original.load(std::memory_order_acquire)(object);
+  const bool succeeded = result == sl::Result::eOk;
+  TraceDxgi("Before FG DX12: return slUpgradeInterface result={} object={}", static_cast<int>(result), succeeded && object ? *object : nullptr);
+  if (succeeded && object) BindFactory(*object, UPGRADE_EXPORT);
+  if (succeeded) RequeryOptions(UPGRADE_EXPORT);
   return result;
 }
 
@@ -798,12 +794,12 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL OnInstanceProc(VkInstance instance, con
   return result;
 }
 
-// The viewport's id, if its handle can be read; SEH-guarded because the caller's handle layout is only assumed.
-std::optional<uint32_t> ViewportId(const void* viewport) noexcept {
+// Diagnostics must not fault if a caller supplies an unreadable viewport.
+std::optional<uint32_t> ViewportId(const sl::ViewportHandle* viewport) noexcept {
   if (!viewport) return std::nullopt;
   uint32_t id{};
   __try {
-    std::memcpy(&id, static_cast<const std::byte*>(viewport) + VIEWPORT_ID_OFFSET, sizeof(id));
+    id = static_cast<uint32_t>(*viewport);
   } __except (EXCEPTION_EXECUTE_HANDLER) {
     return std::nullopt;
   }
@@ -816,18 +812,19 @@ std::string ReadText(const std::optional<Value>& value) {
 }
 
 // `readable`: the hook recognised the options' type and version; only then are their mode and version read.
-void TraceSetOptions(const void* viewport, const OptionsPrefix& options, bool readable, int result, FgMode before, FgMode after) noexcept {
+void TraceSetOptions(const sl::ViewportHandle* viewport, const sl::DLSSGOptions& options,
+                     bool readable, sl::Result result, FgMode before, FgMode after) noexcept {
   try {
     const std::optional<uint32_t> id = ViewportId(viewport);
-    const std::optional<uint32_t> raw_mode = readable ? std::optional<uint32_t>(options.mode) : std::nullopt;
-    const std::optional<size_t> version = readable ? std::optional<size_t>(options.version) : std::nullopt;
+    const std::optional<uint32_t> raw_mode = readable ? std::optional<uint32_t>(RawMode(options.mode)) : std::nullopt;
+    const std::optional<size_t> version = readable ? std::optional<size_t>(options.structVersion) : std::nullopt;
     const auto now = std::chrono::steady_clock::now();
     const std::lock_guard guard(options_trace.mutex);
     auto& trace = options_trace;
     if (raw_mode) ++trace.calls[std::min<size_t>(*raw_mode, COUNTED_RAW_MODES)];
     else ++trace.unreadable;
-    if (result == SL_RESULT_WARN_OUT_OF_VRAM) ++trace.warned;
-    else if (result != SL_RESULT_OK) ++trace.refused;
+    if (result == sl::Result::eWarnOutOfVRAM) ++trace.warned;
+    else if (result != sl::Result::eOk) ++trace.refused;
     const bool changed = !trace.has_last || trace.last_viewport != viewport || trace.last_id != id || trace.last_raw_mode != raw_mode
         || trace.last_result != result || before != after;
     trace.has_last = true;
@@ -837,12 +834,14 @@ void TraceSetOptions(const void* viewport, const OptionsPrefix& options, bool re
     trace.last_result = result;
     if (changed && trace.change_lines < MAX_OPTIONS_CHANGE_LINES) {
       ++trace.change_lines;
-      TraceDxgi(OPTIONS_CALL_LINE, viewport, ReadText(id), ReadText(raw_mode), ReadText(version), result, ModeName(before), ModeName(after));
+      TraceDxgi(OPTIONS_CALL_LINE, static_cast<const void*>(viewport), ReadText(id), ReadText(raw_mode), ReadText(version),
+                static_cast<int>(result), ModeName(before), ModeName(after));
       if (trace.change_lines == MAX_OPTIONS_CHANGE_LINES) TraceDxgi(OPTIONS_CHANGE_CAP_LINE);
     }
     if (!trace.summary_at) trace.summary_at = now;
     if (now - *trace.summary_at >= OPTIONS_SUMMARY_PERIOD) {
-      TraceDxgi(OPTIONS_SUMMARY_LINE, trace.calls[DLSSG_MODE_OFF], trace.calls[DLSSG_MODE_ON], trace.calls[DLSSG_MODE_AUTO], trace.calls[DLSSG_MODE_DYNAMIC],
+      TraceDxgi(OPTIONS_SUMMARY_LINE, trace.calls[RawMode(sl::DLSSGMode::eOff)], trace.calls[RawMode(sl::DLSSGMode::eOn)],
+                trace.calls[RawMode(sl::DLSSGMode::eAuto)], trace.calls[RawMode(sl::DLSSGMode::eDynamic)],
                 trace.calls[COUNTED_RAW_MODES], trace.unreadable, trace.warned, trace.refused, ModeName(after));
       trace.calls = {};
       trace.unreadable = 0u;
@@ -853,13 +852,25 @@ void TraceSetOptions(const void* viewport, const OptionsPrefix& options, bool re
   } catch (...) {}
 }
 
-int OnSetOptions(const void* viewport, const OptionsPrefix& options) {
-  const int result = set_options.original.load(std::memory_order_acquire)(viewport, options);
+FgMode ModeFromOptions(sl::DLSSGMode requested) {
+  switch (requested) {
+    case sl::DLSSGMode::eOff: return FgMode::OFF;
+    case sl::DLSSGMode::eOn: return FgMode::ON;
+    case sl::DLSSGMode::eAuto:
+    case sl::DLSSGMode::eDynamic: return FgMode::AUTO;
+    default: return FgMode::UNKNOWN;
+  }
+}
+
+sl::Result OnSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options) {
+  const auto result = set_options.original.load(std::memory_order_acquire)(viewport, options);
   const FgMode before = mode.load(std::memory_order_acquire);
-  // Options this prefix cannot read say nothing of the request, so they store UNKNOWN as a refused call does: no call leaves a stale mode.
-  const bool readable = options.type == OPTIONS_TYPE && options.version >= 1;
-  mode.store(StoredMode(readable ? ModeFromRaw(options.mode) : FgMode::UNKNOWN, result), std::memory_order_release);
-  if (observer.diagnostic_dxgi) TraceSetOptions(viewport, options, readable, result, before, mode.load(std::memory_order_acquire));
+  // The mode field has existed since v1. Refused or unreadable options must not leave a stale mode.
+  const bool readable = options.structType == sl::DLSSGOptions::s_structType && options.structVersion >= sl::kStructVersion1;
+  const bool applied = result == sl::Result::eOk || result == sl::Result::eWarnOutOfVRAM;
+  const auto after = readable && applied ? ModeFromOptions(options.mode) : FgMode::UNKNOWN;
+  mode.store(after, std::memory_order_release);
+  if (observer.diagnostic_dxgi) TraceSetOptions(&viewport, options, readable, result, before, after);
   return result;
 }
 
@@ -900,12 +911,15 @@ void ReleaseSetOptions() {
 // so far belonged to the instance that ends here, and the DLSS-G plug-in must be left unpatched so that it unloads: a plug-in
 // that outlives slShutdown keeps the state slOnPluginLoad built for this instance, pointing into the sl.common Streamline
 // unloads, and the next slInit reuses it (Phantom Blade Zero, 17 Nov 2026, from another add-on's permanent lease).
-int OnShutdown() {
+sl::Result OnShutdown() {
+  slfg::BeforeShutdown();
   slnr::BeforeShutdown();
   if (observer.sl_shutdown) observer.sl_shutdown();
   mode.store(FgMode::UNKNOWN, std::memory_order_release);
   ReleaseSetOptions();
-  return sl_shutdown.original.load(std::memory_order_acquire)();
+  const auto result = sl_shutdown.original.load(std::memory_order_acquire)();
+  slfg::AfterShutdown();
+  return result;
 }
 
 // slDLSSGSetOptions lives in the DLSS-G plug-in, so unlike an interposer export it is never pinned, and it is hooked only
@@ -927,21 +941,21 @@ bool AttachSetOptions(void* address) {
   return true;
 }
 
-int OnGetFeature(uint32_t feature, const char* name, void*& output) {
-  const int hr = get_feature.original.load(std::memory_order_acquire)(feature, name, output);
-  if (hr == 0) slnr::ObserveFunction(name, output);
-  if (hr == 0 && name && !std::strcmp(name, SET_OPTIONS_NAME)) {
+sl::Result OnGetFeature(sl::Feature feature, const char* name, void*& output) {
+  const auto result = get_feature.original.load(std::memory_order_acquire)(feature, name, output);
+  if (result == sl::Result::eOk) slnr::ObserveFunction(name, output);
+  if (result == sl::Result::eOk && name && !std::strcmp(name, SET_OPTIONS_NAME)) {
     const bool attached = AttachSetOptions(output);
     if (observer.diagnostic_dxgi) {
       char path[MAX_PATH + 1]{};
       if (const HMODULE module = output ? Owner(output) : nullptr) GetModuleFileNameA(module, path, MAX_PATH);
       const char* file = std::strrchr(path, '\\');
-      TraceDxgi(OPTIONS_HOOK_LINE, hr, output, file ? file + 1 : path, attached);
+      TraceDxgi(OPTIONS_HOOK_LINE, static_cast<int>(result), output, file ? file + 1 : path, attached);
     }
   } else if (name && !std::strcmp(name, SET_OPTIONS_NAME) && observer.diagnostic_dxgi) {
-    TraceDxgi(OPTIONS_HOOK_LINE, hr, output, NO_OWNER, false);
+    TraceDxgi(OPTIONS_HOOK_LINE, static_cast<int>(result), output, NO_OWNER, false);
   }
-  return hr;
+  return result;
 }
 
 // After a slShutdown released the slDLSSGSetOptions hook, Uplift asks for the function again at points every restarted host
@@ -965,32 +979,33 @@ void RequeryOptions(const char* after) {
   const auto query = module && resolve ? reinterpret_cast<GetFeature>(resolve(module, GET_FEATURE_EXPORT)) : nullptr;
   if (!query) return;
   void* function = nullptr;
-  const int result = query(DLSSG_FEATURE, SET_OPTIONS_NAME, function);
+  const auto result = query(sl::kFeatureDLSS_G, SET_OPTIONS_NAME, function);
   // Through Uplift's own slGetFeatureFunction hook the function is attached already; AttachSetOptions then only confirms it.
-  const bool hooked = result == SL_RESULT_OK && AttachSetOptions(function);
-  if (result == SL_RESULT_OK && !hooked) {
+  const bool hooked = result == sl::Result::eOk && AttachSetOptions(function);
+  if (result == sl::Result::eOk && !hooked) {
     const std::lock_guard guard(install_mutex);
     if (options_releases == releases) requery_options.store(false, std::memory_order_release);
   }
-  TraceDxgi(OPTIONS_REQUERY_LINE, after, result, function, hooked);
+  TraceDxgi(OPTIONS_REQUERY_LINE, after, static_cast<int>(result), function, hooked);
 }
 
 // HUD-less (design §2): the tag hooks forward the call unchanged, then report it. Nothing here calls Streamline but the original,
 // takes a lock of this unit's, or lets an exception out. A null frame token is forwarded and not reported (a game may pass one).
-int OnSetTag(const void* viewport, const void* tags, uint32_t count, void* command_buffer) {
-  const int result = set_tag.original.load(std::memory_order_acquire)(viewport, tags, count, command_buffer);
+sl::Result OnSetTag(const sl::ViewportHandle& viewport, const sl::ResourceTag* tags, uint32_t count, sl::CommandBuffer* command_buffer) {
+  const auto result = set_tag.original.load(std::memory_order_acquire)(viewport, tags, count, command_buffer);
   try {
-    if (observer.hud_tags) observer.hud_tags(viewport, tags, count);
+    if (observer.hud_tags) observer.hud_tags(&viewport, tags, count);
   } catch (...) {
   }
   return result;
 }
 
-int OnSetTagForFrame(const void* frame, const void* viewport, const void* tags, uint32_t count, void* command_buffer) {
-  const int result = set_tag_for_frame.original.load(std::memory_order_acquire)(frame, viewport, tags, count, command_buffer);
-  const void* volatile address = frame;  // a reference in the SDK: tested so the null test is not folded away
+sl::Result OnSetTagForFrame(const sl::FrameToken& frame, const sl::ViewportHandle& viewport,
+                            const sl::ResourceTag* tags, uint32_t count, sl::CommandBuffer* command_buffer) {
+  const auto result = set_tag_for_frame.original.load(std::memory_order_acquire)(frame, viewport, tags, count, command_buffer);
+  const sl::FrameToken* volatile address = &frame;  // Some games pass null despite the SDK reference.
   try {
-    if (address && observer.hud_tags_for_frame) observer.hud_tags_for_frame(address, viewport, tags, count);
+    if (address && observer.hud_tags_for_frame) observer.hud_tags_for_frame(address, &viewport, tags, count);
   } catch (...) {
   }
   return result;
@@ -1024,7 +1039,7 @@ void BindExports(HMODULE module) {
   Attach(get_feature, resolve(GET_FEATURE_EXPORT), &OnGetFeature);
   if (get_feature.InstalledOriginal()) {
     void* function = nullptr;
-    OnGetFeature(DLSSG_FEATURE, SET_OPTIONS_NAME, function);
+    OnGetFeature(sl::kFeatureDLSS_G, SET_OPTIONS_NAME, function);
   }
   Attach(factory, resolve("CreateDXGIFactory"), &OnFactory);
   Attach(factory1, resolve("CreateDXGIFactory1"), &OnFactory1);
@@ -1045,23 +1060,25 @@ auto FirstCall(Hook<Fn>& hook, const char* name, Args... args) {
   return original(args...);
 }
 
-int FirstFeature(uint32_t feature, const char* name, void*& output) {
+sl::Result FirstFeature(sl::Feature feature, const char* name, void*& output) {
   HMODULE module = interposer.load(std::memory_order_acquire);
   const auto original = reinterpret_cast<GetFeature>(get_proc.original.load(std::memory_order_acquire)(module, "slGetFeatureFunction"));
   Attach(get_feature, reinterpret_cast<void*>(original), &OnGetFeature);
   return original(feature, name, output);
 }
 
-int WINAPI FirstUpgrade(void** v) { return FirstCall<&OnUpgrade>(upgrade, "slUpgradeInterface", v); }
-int FirstSetTag(const void* v, const void* t, uint32_t c, void* b) { return FirstCall<&OnSetTag>(set_tag, SET_TAG_EXPORT, v, t, c, b); }
+sl::Result FirstUpgrade(void** v) { return FirstCall<&OnUpgrade>(upgrade, "slUpgradeInterface", v); }
+sl::Result FirstSetTag(const sl::ViewportHandle& v, const sl::ResourceTag* t, uint32_t c, sl::CommandBuffer* b) {
+  return FirstCall<&OnSetTag>(set_tag, SET_TAG_EXPORT, std::cref(v), t, c, b);
+}
 sl::Result FirstEvaluateFeature(sl::Feature f, const sl::FrameToken& t, const sl::BaseStructure** i, uint32_t n, sl::CommandBuffer* b) {
   return FirstCall<&OnEvaluateFeature>(evaluate_feature, "slEvaluateFeature", f, std::cref(t), i, n, b);
 }
 sl::Result FirstFreeResources(sl::Feature f, const sl::ViewportHandle& v) {
   return FirstCall<&OnFreeResources>(free_resources, "slFreeResources", f, std::cref(v));
 }
-int FirstSetTagForFrame(const void* f, const void* v, const void* t, uint32_t c, void* b) {
-  return FirstCall<&OnSetTagForFrame>(set_tag_for_frame, SET_TAG_FOR_FRAME_EXPORT, f, v, t, c, b);
+sl::Result FirstSetTagForFrame(const sl::FrameToken& f, const sl::ViewportHandle& v, const sl::ResourceTag* t, uint32_t c, sl::CommandBuffer* b) {
+  return FirstCall<&OnSetTagForFrame>(set_tag_for_frame, SET_TAG_FOR_FRAME_EXPORT, std::cref(f), std::cref(v), t, c, b);
 }
 HRESULT WINAPI FirstFactory(REFIID iid, void** v) { return FirstCall<&OnFactory>(factory, "CreateDXGIFactory", iid, v); }
 HRESULT WINAPI FirstFactory1(REFIID iid, void** v) { return FirstCall<&OnFactory1>(factory1, "CreateDXGIFactory1", iid, v); }
@@ -1259,9 +1276,9 @@ void BindSystemProbes(HMODULE system) {
     return;
   }
   void* object = raw.Get();
-  const int result = upgrade_original(&object);
-  TraceDxgi(PROBE_UPGRADE_LINE, result, static_cast<void*>(raw.Get()), object);
-  if (result != SL_RESULT_OK || object == raw.Get()) return;
+  const auto result = upgrade_original(&object);
+  TraceDxgi(PROBE_UPGRADE_LINE, static_cast<int>(result), static_cast<void*>(raw.Get()), object);
+  if (result != sl::Result::eOk || object == raw.Get()) return;
   BindFactory(object, UPGRADED_PROBE_SOURCE);
   static_cast<IUnknown*>(object)->Release();
 }

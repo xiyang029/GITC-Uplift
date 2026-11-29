@@ -6,9 +6,9 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
-#include "text/before_fg_messages.hpp"
 #include "ui/controls_coalescer.hpp"
 #include "ui/settings.hpp"
 #include "ui/status_text.hpp"
@@ -37,18 +37,12 @@ struct OverlayView {
   std::string dlss_mode_name;
   int dlss_preset_mode = -1;
   std::array<nr::RecordedModel, MAX_PASSES> pass_models{};
-  std::string details_backend, details_note;
+  std::string details_backend;
   bool hudless_on_card = false;  // the working card shows hudless_line too: NR changed what frame generation reads
   std::string hudless_line;  // HUD-less (design §9): what DLSS-G's evaluate does with the game's HUD-less image; empty: nothing to say
-  void AddBeforeFgNote(const text::BeforeFgMessage& note) {
-    if (details_note.empty() && note.Severity() == text::BeforeFgSeverity::UNAVAILABLE) details_note = note.Text();
-  }
-  color::ColorSpace output_space = color::ColorSpace::UNKNOWN;
   nr::Size output_size;
   nr::Size first_stage_input, first_stage_canvas;
-  bool lumenite_motion = false;
-  struct Activity { uint64_t real = 0, reshade = 0, passes = 0; };
-  std::optional<Activity> activity;
+  struct Activity { uint64_t reshade = 0, passes = 0; };
   bool legacy_runtime = false;
   uint64_t intermediate_bytes = 0u;
   std::optional<uint64_t> runtime_bytes;  // the NR runtime's own allocation, when its stats report it
@@ -97,7 +91,6 @@ struct OverlayView {
   std::string ui_correction_note;  // why UI correction does nothing on this placement
   std::string keep_faces_unavailable;  // Keep faces: non-empty greys its rows, and says why (ui::KeepFacesUnavailable)
   StatusCard card;  // replaces the message line at the top
-  std::string mask_note;       // "NR mask: UPLIFT_MASK (1920x1080)", or why not
   std::string frame_generation_warning;  // shown under Pass count when it applies; empty otherwise
   // Why no DLSS placement can run this session (bridged, hooks, ReShade version, the
   // latch); empty when they can. Greys Game state after NR (the NR stage and Motion vectors toggles read it through Setup).
@@ -131,24 +124,18 @@ struct OverlayView {
 
 // Panel state kept across frames.
 struct OverlayState {
-  DragState drag;
-  OverlayView::Activity activity_start{}, activity_delta{};
-  std::chrono::steady_clock::time_point activity_since{};
-  double activity_seconds = 0.0;
-  Settings::FgPresent activity_mode = Settings::FgPresent::OFF;
-  bool capturing_key = false;
-  // Set on the frame a new hotkey is captured. That key press is still "pressed" in the same
-  // frame's input snapshot, so the hotkey handler must skip it once instead of toggling Enable.
+  NumericEdit numeric_edit;
+  std::string_view capturing_hotkey;  // the schema key of the only row listening for a press
+  bool hotkey_conflict = false;
+  // The captured press is still in this frame's input snapshot, so the hotkey handler skips it once.
   bool key_captured_this_frame = false;
+  bool text_input_this_frame = false;
   // 1.1.0: when the panel last showed the capture; a capture not shown for a moment (the panel closed, another tab) ends (ExpireKeyCapture).
   std::chrono::steady_clock::time_point capture_seen;
   std::string_view enable_warning_key;  // requested checkbox confirmation; ImGui owns the open modal
   bool confirm_present_stage = false;  // The diagram changes both Source and FG placement when the warning is accepted.
   bool confirm_restore = false;  // requested Restore all defaults modal, cleared on dismissal
   bool retry_now = false;        // the add-on calls DeviceContext::RetryNow after drawing the panel and clears it
-  // An APPLY_ON_RELEASE slider being held: the value it shows. The setting keeps the applied one until release.
-  std::optional<int> pending_release;
-  std::string_view pending_key;  // the held row's key (schema keys are static)
   // The Setup highlights' settle, for the device they belong to (a change of device starts it afresh).
   SetupSettle setup_settle;
   const void* setup_device = nullptr;
@@ -168,7 +155,6 @@ struct OverlayState {
   double panel_intro_started = -1.0;          // when the panel appeared, for the opening slide and fade
   double panel_tab_transition_started = -1.0;  // when the shown tab changed; negative means no transition in flight
   int panel_animation_tab = -1;                // the tab the last draw showed, to notice a change made by any input
-  bool capturing_panel_key = false;
   // Last row inspected in this tab. Retained through row gaps and while using the right pane.
   std::string panel_focus = "Source";
   std::string panel_hovered_row;
@@ -186,7 +172,7 @@ bool DrawOverlayWindow(const OverlayView& view, Settings* settings, OverlayState
 
 // Closes the standalone panel. Every path (the header's cross, Escape, the panel hotkey) goes through this, so a closed
 // panel keeps nothing of its session: the cursor, the intro and the tab transition start over with the next open.
-void ClosePanel(OverlayState* state);
+bool ClosePanel(Settings* settings, OverlayState* state);  // true if a pending numeric edit was applied
 
 // Opens the standalone panel from the state ClosePanel leaves, so the opening slide and fade replay and the tab it opens
 // on arrives without a tab transition, whichever path closed it last. The add-on's hotkey uses this; ReShade's own
@@ -197,8 +183,27 @@ void OpenPanel(OverlayState* state);
 // the hotkey (which a capture holds off) works again. Called at each present.
 inline void ExpireKeyCapture(OverlayState* state, std::chrono::steady_clock::time_point now) {
   if (now - state->capture_seen <= std::chrono::milliseconds(250)) return;
-  state->capturing_key = false;
-  state->capturing_panel_key = false;
+  state->capturing_hotkey = {};
+}
+
+struct HotkeyInput {
+  bool capture_owns_press;
+  bool text_owns_press;
+};
+
+inline HotkeyInput ConsumeHotkeyInput(OverlayState* state) {
+  return {std::exchange(state->key_captured_this_frame, false) || !state->capturing_hotkey.empty(),
+          std::exchange(state->text_input_this_frame, false)};
+}
+
+inline void ClearPanelInput(OverlayState* state) {
+  state->numeric_edit.Cancel();
+  state->capturing_hotkey = {};
+  state->hotkey_conflict = false;
+  state->key_captured_this_frame = false;
+  state->text_input_this_frame = false;
+  state->panel_drew = false;
+  state->reshade_overlay_open = false;
 }
 
 }  // namespace uplift::ui

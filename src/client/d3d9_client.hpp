@@ -70,8 +70,8 @@ class D3D9Client {
   // shader-resource view IS the IDirect3DTexture9 (bit 0 masked), not a surface; its level 0 is the source. KMT:
   // StretchRect into a shared twin (an X8R8G8B8 mask becomes A8R8G8B8); BLOCK: GetRenderTargetData into a SYSTEMMEM surface, collected by
   // the next Run once its own event query has passed. While a request has no reply nothing is touched (`busy`): the helper may still
-  // read the shared twin or the mask block. A format outside the supported-format table is `unsupported`, named in `d3d9_format`.
-  MaskCopy CopyMask(IDirect3DTexture9* mask, NrLink& link);
+  // read the shared twin or the mask block. A format outside the supported-format table is `unsupported`.
+  void CopyMask(IDirect3DTexture9* mask, NrLink& link);
   void ReleaseMask();  // no enabled effect writes UPLIFT_MASK: the twin, the SYSTEMMEM surface and the mapping go
   // Every object this client made, on both sides of the device: the DEFAULT-pool twins, plain surface, shared texture and query
   // (a live one makes IDirect3DDevice9::Reset fail with D3DERR_INVALIDCALL), the SYSTEMMEM surface and the block's view. Called at

@@ -6,10 +6,14 @@
 #include <sl_dlss_g.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <cwchar>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
+#include <unordered_map>
 
 #include "addon/environment.hpp"  // Utf8FromPath, for the hooked module's path in the log
 #include "addon/fg_preset.hpp"
@@ -45,8 +49,6 @@ std::atomic<bool> g_dynamic_enabled{false};
 // XMX owns the multiplier through its own model: every NVIDIA-only DLSS-G option below stands down.
 std::atomic<bool> g_xmx_blocked{false};
 std::atomic<uint32_t> g_dynamic_target_fps{0u};  // 0 = the display's refresh rate
-std::atomic<uint32_t> g_advertised_max{0u};      // GetState ceiling; 0 = do not touch
-std::atomic<uint32_t> g_provider_max_generated{0u};  // the runtime's own numFramesToGenerateMax; 0 = not seen
 std::atomic<bool> g_dynamic_d3d12{false};
 // ---- Retry latches ----
 
@@ -114,11 +116,23 @@ bool IsTransientDynamicFailure(sl::Result result) {
 
 // ---- The addon-owned options copy (hdr_compat.hpp's BuildAdvancedOptions) ----
 
+bool KnownMode(sl::DLSSGMode mode) {
+  switch (mode) {
+    case sl::DLSSGMode::eOff:
+    case sl::DLSSGMode::eOn:
+    case sl::DLSSGMode::eAuto:
+    case sl::DLSSGMode::eDynamic:
+      return true;
+    default:
+      return false;
+  }
+}
+
 bool BuildForwardedOptions(const sl::DLSSGOptions& source, sl::DLSSGOptions& destination,
                            uint32_t generated_frames, bool override_generated, bool enable_dynamic,
                            float dynamicTargetFrameRate) {
   const size_t version = source.structVersion;
-  if (version < sl::kStructVersion1 || version > sl::kStructVersion5) return false;
+  if (version < sl::kStructVersion1 || version > sl::kStructVersion5 || !KnownMode(source.mode)) return false;
   if (dynamicTargetFrameRate < 0.0f || dynamicTargetFrameRate > 1000.0f) return false;
 
   destination = sl::DLSSGOptions{};
@@ -158,6 +172,14 @@ bool BuildForwardedOptions(const sl::DLSSGOptions& source, sl::DLSSGOptions& des
   return true;
 }
 
+bool BuildOffOptions(const sl::DLSSGOptions& source, sl::DLSSGOptions& destination) {
+  if (!BuildForwardedOptions(source, destination, 0u, false, false, 0.f)) return false;
+  destination.mode = sl::DLSSGMode::eOff;
+  destination.flags = static_cast<sl::DLSSGFlags>(static_cast<uint32_t>(destination.flags)
+      & ~static_cast<uint32_t>(sl::DLSSGFlags::eRetainResourcesWhenOff));
+  return true;
+}
+
 // ---- Diagnostics ----
 // Every wrapper decision logs once per distinct shape: these lines are how a live test says WHY
 // an override did or did not land (called at all? which ABI? which branch? what result?).
@@ -190,6 +212,31 @@ std::atomic<SetOptionsFn> g_real_set_options{nullptr};
 std::atomic<GetStateFn> g_real_get_state{nullptr};
 std::atomic<void*> g_real_get_feature_function{nullptr};
 std::atomic<bool> g_override_applied_logged{false};
+// Serialize addon replays and provider calls with shutdown invalidation. The interposer export
+// stays pinned, but the feature functions it returns belong to unloadable plugins.
+std::recursive_mutex g_lifecycle_mutex;
+bool g_shutting_down = false;
+std::atomic<uint32_t> g_active_probes{0u};
+
+using FixedRetryClock = std::chrono::steady_clock;
+struct FixedRefusal {
+  sl::DLSSGOptions options;
+  uint32_t desired;
+  FixedRetryClock::time_point until;
+};
+// Owned scalar snapshots only; never retain caller-owned extension chains. Guarded by lifecycle_mutex.
+std::unordered_map<uint32_t, FixedRefusal> g_fixed_refusals;
+
+bool SameFixedOptions(const sl::DLSSGOptions& a, const sl::DLSSGOptions& b) {
+  const auto fields = [](const sl::DLSSGOptions& o) {
+    return std::tie(o.structType, o.structVersion, o.mode, o.numFramesToGenerate, o.flags,
+                    o.dynamicResWidth, o.dynamicResHeight, o.numBackBuffers, o.mvecDepthWidth, o.mvecDepthHeight,
+                    o.colorWidth, o.colorHeight, o.colorBufferFormat, o.mvecBufferFormat, o.depthBufferFormat,
+                    o.hudLessBufferFormat, o.uiBufferFormat, o.onErrorCallback, o.bReserved15,
+                    o.queueParallelismMode, o.enableUserInterfaceRecomposition, o.dynamicTargetFrameRate);
+  };
+  return fields(a) == fields(b);
+}
 
 sl::Result SubmitSetOptions(SetOptionsFn real, const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options,
                             bool hud_inputs_only = false) {
@@ -219,7 +266,7 @@ void RecordAccepted(uint32_t generated_frames, bool panel_chosen) {
 // games only make from their settings menu. The latest replayable game request is cached and
 // re-submitted from the add-on's Present poll (the game's present thread), once per change; a
 // refused replay fails safe back to waiting for the game's own next call.
-SRWLOCK g_replay_lock = SRWLOCK_INIT;
+// Replay data is protected by g_lifecycle_mutex, including shutdown invalidation.
 sl::ViewportHandle g_replay_viewport{};
 sl::DLSSGOptions g_replay_options{};
 bool g_replay_valid = false;
@@ -246,13 +293,11 @@ bool Draining() {
 // A latest request that still asks for FG, for the preset switch: a later game-side Off
 // means nothing may drain or resume an older enabled request.
 bool LastEnabledRequest(sl::ViewportHandle& viewport, sl::DLSSGOptions& options) {
-  AcquireSRWLockShared(&g_replay_lock);
   const bool valid = g_replay_valid && g_replay_options.mode != sl::DLSSGMode::eOff;
   if (valid) {
     viewport = g_replay_viewport;
     options = g_replay_options;
   }
-  ReleaseSRWLockShared(&g_replay_lock);
   return valid;
 }
 
@@ -262,11 +307,10 @@ bool SubmitDrainOff() {
   const auto real = g_real_set_options.load(std::memory_order_acquire);
   sl::ViewportHandle viewport{};
   sl::DLSSGOptions options{};
-  if (real == nullptr || !LastEnabledRequest(viewport, options) || options.mode == sl::DLSSGMode::eOff) return false;
-  options.mode = sl::DLSSGMode::eOff;
-  constexpr auto kRetain = static_cast<uint32_t>(sl::DLSSGFlags::eRetainResourcesWhenOff);
-  options.flags = static_cast<sl::DLSSGFlags>(static_cast<uint32_t>(options.flags) & ~kRetain);
-  const sl::Result result = SubmitSetOptions(real, viewport, options);
+  if (real == nullptr || !LastEnabledRequest(viewport, options)) return false;
+  sl::DLSSGOptions off{};
+  if (!BuildOffOptions(options, off)) return false;
+  const sl::Result result = SubmitSetOptions(real, viewport, off);
   LogSlResult("submitted Off for the FG preset switch (resources not retained)", result);
   return result == sl::Result::eOk;
 }
@@ -286,17 +330,17 @@ void ResumeGameRequest() {
 
 void CacheReplaySubmission(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options) {
   sl::DLSSGOptions copy{};
-  const bool valid = BuildForwardedOptions(options, copy, 0u, false, false, 0.f) && options.next == nullptr;
-  AcquireSRWLockExclusive(&g_replay_lock);
+  const bool valid = options.next == nullptr && viewport.next == nullptr
+                     && BuildForwardedOptions(options, copy, 0u, false, false, 0.f);
   g_replay_valid = valid;  // Never replay an older request or retain a caller-owned extension chain.
   if (!valid) {
-    ReleaseSRWLockExclusive(&g_replay_lock);
+    g_replay_viewport = sl::ViewportHandle{};
+    g_replay_options = sl::DLSSGOptions{};
     return;
   }
   g_replay_viewport = viewport;
   // Cache Off too: disabling the experiment must never revive an older enabled game request.
   g_replay_options = copy;
-  ReleaseSRWLockExclusive(&g_replay_lock);
 }
 
 bool DynamicReady(bool game_enabled) {
@@ -371,12 +415,21 @@ sl::Result CallSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGOpt
   }
 
   if (dynamic) {
+    // Count the Dynamic rejection even if fixed mode succeeds below. Otherwise a successful
+    // fallback would leave Dynamic active in the UI and retry a rejected mode on every call.
+    constexpr uint32_t kMaxTransientDynamicFailures = 4u;
+    const uint32_t failures = g_dynamic_set_failures.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    const bool retry_later = IsTransientDynamicFailure(result) && failures < kMaxTransientDynamicFailures;
+    g_dynamic_declined.store(!retry_later, std::memory_order_release);
+    g_dynamic_applied.store(false, std::memory_order_release);
     // One bounded retry without the dynamic mode: if plain options also fail, the failure is the
     // game's own request, not eDynamic.
     sl::DLSSGOptions plain{};
     if (BuildForwardedOptions(options, plain, generated_frames, override_generated, false, 0.0f)) {
       const sl::Result retry = SubmitSetOptions(real, viewport, plain);
       if (retry == sl::Result::eOk) {
+        g_live_dynamic.store(false, std::memory_order_relaxed);
+        RecordAccepted(plain.numFramesToGenerate, override_generated);
         if (!g_dynamic_fell_back.exchange(true, std::memory_order_relaxed)) {
           nr::Logf(nr::LogLevel::WARN, "NVIDIA Dynamic MFG was rejected with sl result {}; fixed mode was restored and accepted",
                    static_cast<uint32_t>(result));
@@ -384,11 +437,6 @@ sl::Result CallSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGOpt
         return retry;
       }
     }
-    constexpr uint32_t kMaxTransientDynamicFailures = 4u;
-    const uint32_t failures = g_dynamic_set_failures.fetch_add(1u, std::memory_order_relaxed) + 1u;
-    const bool retry_later = IsTransientDynamicFailure(result) && failures < kMaxTransientDynamicFailures;
-    g_dynamic_declined.store(!retry_later, std::memory_order_release);
-    g_dynamic_applied.store(false, std::memory_order_release);
     if (!g_dynamic_fell_back.exchange(true, std::memory_order_relaxed)) {
       nr::Logf(nr::LogLevel::WARN, "NVIDIA Dynamic MFG was rejected with sl result {}; restoring the game's fixed mode. {}",
                static_cast<uint32_t>(result),
@@ -402,23 +450,31 @@ sl::Result CallSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGOpt
   return result;
 }
 
-sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options) {
+sl::Result SetOptionsAt(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options, FixedRetryClock::time_point now) {
+  const std::lock_guard guard(g_lifecycle_mutex);
   const auto real = g_real_set_options.load(std::memory_order_acquire);
   if (real == nullptr) return sl::Result::eErrorNotInitialized;
   CacheReplaySubmission(viewport, options);
+  if (!KnownMode(options.mode)) {
+    g_fixed_refusals.clear();
+    // CacheReplaySubmission invalidated the previous request. An unknown mode must not enter
+    // multiplier, Dynamic, HUD-only or preset-drain policy, nor resume an older cached request.
+    g_drain.store(0u, std::memory_order_release);
+    const sl::Result result = SubmitSetOptions(real, viewport, options);
+    LogSlResult("unknown DLSSGMode; forwarded unchanged", result);
+    return result;
+  }
   // This wins over Dynamic MFG, forced multipliers and a preset drain. Never fall back to an
   // enabled request on rejection: that would silently start generating frames against this choice.
   if (g_hud_inputs_only.load(std::memory_order_acquire)) {
+    g_fixed_refusals.erase(static_cast<uint32_t>(viewport));
     g_drain.store(0u, std::memory_order_release);
     sl::DLSSGOptions off{};
-    if (!BuildForwardedOptions(options, off, 0u, false, false, 0.f)) {
+    if (!BuildOffOptions(options, off)) {
       g_hud_inputs_result.store(HudInputsResult::UNSUPPORTED, std::memory_order_release);
       LogSlResult("HUD inputs only: unsupported options ABI; no request submitted", sl::Result::eErrorUnsupportedInterface);
       return sl::Result::eErrorUnsupportedInterface;
     }
-    off.mode = sl::DLSSGMode::eOff;
-    off.flags = static_cast<sl::DLSSGFlags>(static_cast<uint32_t>(off.flags)
-        & ~static_cast<uint32_t>(sl::DLSSGFlags::eRetainResourcesWhenOff));
     const sl::Result result = SubmitSetOptions(real, viewport, off, true);
     g_hud_inputs_result.store(result == sl::Result::eOk ? HudInputsResult::ACCEPTED : HudInputsResult::REFUSED, std::memory_order_release);
     if (result == sl::Result::eOk) {
@@ -434,13 +490,19 @@ sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGO
   // doing so: Phantom Blade Zero re-submits its enabled options each frame, and stepping back on each
   // one ended the drain after 9 ms -- far too short for the provider to release its cached model, so
   // the panel's preset never applied there while every game that submits once (Naraka, and the rest)
-  // switched normally. Withhold the game's enabled submissions while draining instead, and hand its
-  // own request back the moment the drain ends (ResumeGameRequest already does exactly that).
+  // switched normally. Submit real Off for each enabled request during the drain, returning the
+  // backend's result, then restore the latest replayable request when the drain ends.
   if (game_enabled && Draining()) {
-    // Cached first: the resume after the drain re-submits the game's newest shape, not the one that
-    // happened to be current when the drain began.
-    nr::Logf(nr::LogLevel::TRACE, "sl-fg: the game's enabled submission is held for the running FG preset drain");
-    return sl::Result::eOk;
+    g_fixed_refusals.erase(static_cast<uint32_t>(viewport));
+    sl::DLSSGOptions off{};
+    if (!BuildOffOptions(options, off)) return sl::Result::eErrorUnsupportedInterface;
+    const sl::Result result = SubmitSetOptions(real, viewport, off);
+    if (result == sl::Result::eOk) {
+      RecordAccepted(0u, false);
+      g_live_dynamic.store(false, std::memory_order_relaxed);
+    }
+    LogSlResult("submitted backend Off for a game request during the FG preset drain", result);
+    return result;
   }
   if (!game_enabled) {
     // A game-side off/on cycle is a safe retry boundary after a rejection.
@@ -496,12 +558,14 @@ sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGO
   // Fixed-multiplier force policy (force_policy.hpp): Off is never rewritten; Dynamic owns the
   // selection while it is eligible; otherwise 2..6 replaces the game's count with multiplier-1.
   if (!game_enabled || dynamic_ready) {
+    g_fixed_refusals.erase(static_cast<uint32_t>(viewport));
     const sl::Result result = !game_enabled ? ForwardGameRequest(viewport, options, real) : CallSetOptions(viewport, options);
     LogSlResult(!game_enabled ? "forwarded the game's Off request unchanged" : "dynamic-priority passthrough", result);
     return result;
   }
 
   if (multiplier < 2u || multiplier > kMaxMultiplier) {
+    g_fixed_refusals.erase(static_cast<uint32_t>(viewport));
     const sl::Result result = ForwardGameRequest(viewport, options, real);
     LogSlResult("no panel multiplier selected; forwarded unchanged", result);
     return result;
@@ -509,12 +573,14 @@ sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGO
 
   const uint32_t desired = multiplier - 1u;
   if (desired == requested) {
+    g_fixed_refusals.erase(static_cast<uint32_t>(viewport));
     const sl::Result result = ForwardGameRequest(viewport, options, real);
     LogSlResult("the game's request already equals the panel's multiplier; forwarded", result);
     return result;
   }
 
   if (options.structVersion < sl::kStructVersion1 || options.structVersion > sl::kStructVersion5) {
+    g_fixed_refusals.erase(static_cast<uint32_t>(viewport));
     static std::atomic<bool> warned{false};
     if (!warned.exchange(true, std::memory_order_relaxed)) {
       nr::Logf(nr::LogLevel::WARN, "the FG multiplier override refuses an unknown DLSSGOptions ABI; forwarding the game's request unchanged");
@@ -524,9 +590,24 @@ sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGO
     return result;
   }
 
+  sl::DLSSGOptions snapshot{};
+  const bool cacheable = options.next == nullptr && viewport.next == nullptr
+      && viewport.structVersion == sl::kStructVersion1 && viewport.structType == sl::ViewportHandle::s_structType
+      && BuildForwardedOptions(options, snapshot, 0u, false, false, 0.f);
+  const uint32_t viewport_id = static_cast<uint32_t>(viewport);
+  if (cacheable) {
+    const auto refused = g_fixed_refusals.find(viewport_id);
+    if (refused != g_fixed_refusals.end() && now < refused->second.until
+        && desired == refused->second.desired && SameFixedOptions(snapshot, refused->second.options)) {
+      // Still submit the game packet and return its real result on every call during backoff.
+      return ForwardGameRequest(viewport, options, real);
+    }
+  }
+  g_fixed_refusals.erase(viewport_id);
+
   sl::Result result = CallSetOptions(viewport, options, desired, true);
   LogSlResult("override submission (attempt 1)", result);
-  if (result != sl::Result::eOk) {
+  if (result != sl::Result::eOk && IsTransientDynamicFailure(result)) {
     // eErrorFeatureManagerInvalidState can simply mean DLSS-G was not ready yet. Retry once
     // with the SAME overridden count before giving the count up as refused (MFGAdaUnlock's
     // lesson: dropping straight back would silently discard a working 4x).
@@ -535,17 +616,18 @@ sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGO
     if (retry == sl::Result::eOk) {
       nr::Logf(nr::LogLevel::INFO, "slDLSSGSetOptions returned {} on the first attempt but accepted the override on retry; that first failure was feature-manager state",
                static_cast<uint32_t>(result));
-      result = retry;
-    } else {
-      if (g_force_failed_for.exchange(desired, std::memory_order_relaxed) != desired) {
-        nr::Logf(nr::LogLevel::WARN, "slDLSSGSetOptions refused numFramesToGenerate={} twice (results {} then {}); falling back to the game's own request of {}. The count itself is being refused",
-                 desired, static_cast<uint32_t>(result), static_cast<uint32_t>(retry), requested);
-      }
-      // Never leave the player without FG: put the game's own request through.
-      const sl::Result fallback = SubmitSetOptions(real, viewport, options);
-      LogSlResult("fallback to the game's own request after a refused override", fallback);
-      return fallback;
     }
+    result = retry;
+  }
+  if (result != sl::Result::eOk) {
+    if (cacheable) g_fixed_refusals.insert_or_assign(viewport_id, FixedRefusal{snapshot, desired, now + std::chrono::seconds(1)});
+    if (g_force_failed_for.exchange(desired, std::memory_order_relaxed) != desired) {
+      nr::Logf(nr::LogLevel::WARN, "slDLSSGSetOptions refused numFramesToGenerate={} (result {}); falling back to the game's request of {}",
+               desired, static_cast<uint32_t>(result), requested);
+    }
+    const sl::Result fallback = ForwardGameRequest(viewport, options, real);
+    LogSlResult("fallback to the game's own request after a refused override", fallback);
+    return fallback;
   }
 
   if (!g_override_applied_logged.exchange(true, std::memory_order_relaxed)) {
@@ -555,7 +637,12 @@ sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGO
   return result;
 }
 
+sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options) {
+  return SetOptionsAt(viewport, options, FixedRetryClock::now());
+}
+
 sl::Result HookedGetState(const sl::ViewportHandle& viewport, sl::DLSSGState& state, const sl::DLSSGOptions* options) {
+  const std::lock_guard guard(g_lifecycle_mutex);
   // Another addon or a reloaded wrapper can hand out a pointer that calls back into this
   // wrapper; re-entering would overflow the stack.
   thread_local bool call_active = false;
@@ -568,10 +655,12 @@ sl::Result HookedGetState(const sl::ViewportHandle& viewport, sl::DLSSGState& st
   sl::Result result;
   sl::DLSSGState extended{};
   constexpr uint32_t kMaxDynamicProbeFailures = 8u;
-  // Games older than the v4 state ABI cannot see bIsDynamicMFGSupported; query v4 into
-  // addon-owned storage and copy back only what the caller's ABI guarantees.
+  // Probe only when Dynamic MFG needs an unknown capability. Older games cannot see the v4
+  // flag: query into addon-owned storage and copy back only what the caller's ABI guarantees.
   const bool probe_dynamic_state =
-      caller_version >= sl::kStructVersion1 && caller_version < sl::kStructVersion4
+      g_dynamic_enabled.load(std::memory_order_relaxed)
+      && !g_dynamic_support_seen.load(std::memory_order_acquire)
+      && caller_version >= sl::kStructVersion1 && caller_version < sl::kStructVersion4
       && g_dynamic_probe_failures.load(std::memory_order_relaxed) < kMaxDynamicProbeFailures;
   // Some games poll GetState every frame: log the first few calls only.
   const uint32_t logged = g_state_logs.fetch_add(1u, std::memory_order_relaxed);
@@ -643,28 +732,16 @@ sl::Result HookedGetState(const sl::ViewportHandle& viewport, sl::DLSSGState& st
     }
   }
 
-  // The runtime's own ceiling, before this add-on advertises more (max-so-far: a runtime may report
-  // less until DLSS-G is enabled). The FG row's 5x/6x and the advertisement below stop above it.
-  if (result == sl::Result::eOk && (observed != &state || caller_version >= sl::kStructVersion2)) {
-    const uint32_t provider_max = observed->numFramesToGenerateMax;
-    uint32_t known = g_provider_max_generated.load(std::memory_order_relaxed);
-    while (known < provider_max
-           && !g_provider_max_generated.compare_exchange_weak(known, provider_max, std::memory_order_relaxed)) {
-    }
-  }
-
-  // Raise the ceiling for games that build their native 2x/3x/4x selector from
-  // numFramesToGenerateMax (STALKER 2), never above what the runtime itself reports.
-  if (result != sl::Result::eOk || caller_version < sl::kStructVersion2) return result;
-  const uint32_t wanted = g_advertised_max.load(std::memory_order_relaxed);
-  const uint32_t provider_max = g_provider_max_generated.load(std::memory_order_relaxed);
-  const uint32_t advertised = (provider_max != 0u && wanted > provider_max) ? provider_max : wanted;
-  if (advertised < 2u || state.numFramesToGenerateMax >= advertised) return result;
-  state.numFramesToGenerateMax = advertised;
+  // Report this query's backend ceiling unchanged, even when panel overrides are active.
   return result;
 }
 
 sl::Result HookedGetFeatureFunction(sl::Feature feature, const char* function_name, void*& function) {
+  const std::lock_guard guard(g_lifecycle_mutex);
+  if (g_shutting_down) {
+    function = nullptr;
+    return sl::Result::eErrorNotInitialized;
+  }
   const auto real = reinterpret_cast<GetFeatureFunctionFn>(g_real_get_feature_function.load(std::memory_order_acquire));
   if (real == nullptr) return sl::Result::eErrorInvalidParameter;
   const sl::Result result = real(feature, function_name, function);
@@ -688,7 +765,7 @@ sl::Result HookedGetFeatureFunction(sl::Feature feature, const char* function_na
     ObserveStreamlineFunctionOwner(function);
     g_real_get_state.store(reinterpret_cast<GetStateFn>(function), std::memory_order_release);
     function = reinterpret_cast<void*>(&HookedGetState);
-    nr::Logf(nr::LogLevel::INFO, "wrapped slDLSSGGetState; the multiplier-menu ceiling and Dynamic MFG probing are live");
+    nr::Logf(nr::LogLevel::INFO, "wrapped slDLSSGGetState; Dynamic MFG probing is live");
   }
   return result;
 }
@@ -747,8 +824,7 @@ void InstallSlFgHooks() {
 // enabling FG, so the wrapper's in-transit probe alone never sees the flag. Bounded to a handful
 // of attempts; called from the Present poll while Dynamic is wanted but unsupported-unseen.
 void ProbeDynamicSupport(const sl::ViewportHandle& viewport) {
-  static std::atomic<uint32_t> active_probes{0u};
-  if (active_probes.load(std::memory_order_relaxed) >= 8u) return;
+  if (g_active_probes.load(std::memory_order_relaxed) >= 8u) return;
   const auto real = g_real_get_state.load(std::memory_order_acquire);
   if (real == nullptr) return;
   sl::DLSSGState probe{};
@@ -759,7 +835,7 @@ void ProbeDynamicSupport(const sl::ViewportHandle& viewport) {
   call_active = true;
   const sl::Result result = real(viewport, probe, nullptr);
   call_active = false;
-  active_probes.fetch_add(1u, std::memory_order_relaxed);
+  g_active_probes.fetch_add(1u, std::memory_order_relaxed);
   const bool flag_valid = probe.structVersion >= sl::kStructVersion4
                           && (probe.bIsDynamicMFGSupported == sl::Boolean::eTrue
                               || probe.bIsDynamicMFGSupported == sl::Boolean::eFalse);
@@ -777,10 +853,55 @@ void ProbeDynamicSupport(const sl::ViewportHandle& viewport) {
 
 }  // namespace
 
+void BeforeShutdown() {
+  const std::lock_guard guard(g_lifecycle_mutex);
+  g_shutting_down = true;
+  g_real_set_options.store(nullptr, std::memory_order_release);
+  g_real_get_state.store(nullptr, std::memory_order_release);
+  // Keep the pinned interposer's slGetFeatureFunction trampoline and its detour installed:
+  // the next successful game query after reinitialization supplies fresh plugin addresses.
+  g_replay_valid = false;
+  g_replay_viewport = sl::ViewportHandle{};
+  g_replay_options = sl::DLSSGOptions{};
+  g_replay_pending.store(false, std::memory_order_release);
+  g_drain.store(0u, std::memory_order_release);
+  g_drain_started_ms.store(0u, std::memory_order_relaxed);
+  g_drain_resets.store(0u, std::memory_order_relaxed);
+  g_streamline_owner_seen.store(false, std::memory_order_release);
+  g_dynamic_d3d12.store(false, std::memory_order_relaxed);
+  g_dynamic_support_seen.store(false, std::memory_order_release);
+  g_dynamic_supported.store(false, std::memory_order_relaxed);
+  g_dynamic_applied.store(false, std::memory_order_relaxed);
+  g_dynamic_declined.store(false, std::memory_order_relaxed);
+  g_dynamic_fell_back.store(false, std::memory_order_relaxed);
+  g_dynamic_set_failures.store(0u, std::memory_order_relaxed);
+  g_dynamic_probe_failures.store(0u, std::memory_order_relaxed);
+  g_active_probes.store(0u, std::memory_order_relaxed);
+  g_state_logs.store(0u, std::memory_order_relaxed);
+  g_force_failed_for.store(UINT32_MAX, std::memory_order_relaxed);
+  g_fixed_refusals.clear();
+  g_override_applied_logged.store(false, std::memory_order_relaxed);
+  g_live_multiplier.store(1u, std::memory_order_relaxed);
+  g_live_panel_multiplier.store(false, std::memory_order_relaxed);
+  g_live_dynamic.store(false, std::memory_order_relaxed);
+  g_hud_inputs_active.store(false, std::memory_order_release);
+  g_hud_inputs_result.store(HudInputsResult::WAITING, std::memory_order_release);
+  g_hud_fg_evaluates.store(0u, std::memory_order_relaxed);
+  g_hud_presented_batch.store(0u, std::memory_order_relaxed);
+  g_hud_trace_at.store(0u, std::memory_order_relaxed);
+}
+
+void AfterShutdown() {
+  const std::lock_guard guard(g_lifecycle_mutex);
+  g_shutting_down = false;
+}
+
 void SetForceMultiplier(uint32_t multiplier) {
+  const std::lock_guard guard(g_lifecycle_mutex);
   const uint32_t clamped = multiplier >= 2u && multiplier <= kMaxMultiplier ? multiplier : 0u;
   const uint32_t previous = g_force_multiplier.exchange(clamped, std::memory_order_relaxed);
   if (previous == clamped) return;  // the choice is already in force: re-selecting it is not a change
+  g_fixed_refusals.clear();
   g_force_failed_for.store(UINT32_MAX, std::memory_order_relaxed);
   g_replay_pending.store(true, std::memory_order_release);  // the Present poll re-submits it live
 }
@@ -837,10 +958,6 @@ void SetDynamicMfg(bool enabled, uint32_t target_fps) {
   }
 }
 
-void SetAdvertisedMaxGenerated(uint32_t generated_frames) {
-  g_advertised_max.store(generated_frames, std::memory_order_relaxed);
-}
-
 void SetXmxMode(bool xmx) {
   const bool was = g_xmx_blocked.exchange(xmx, std::memory_order_relaxed);
   if (was == xmx) return;
@@ -857,6 +974,7 @@ void NotifyDynamicD3D12(bool d3d12) {
 // panel's FG preset differs from what the provider last served, and ends it once the provider's cache
 // was reset (the next create rebuilds the model) or the deadline passes.
 void FgPresetTick() {
+  const std::lock_guard guard(g_lifecycle_mutex);
   if (HudInputsOnlyWanted()) {
     g_drain.store(0u, std::memory_order_release);
     return;
@@ -932,17 +1050,16 @@ void EnsureSlFgHooks() {
 // without the game's own next call. Called from the add-on's Present poll (the game's present
 // thread). A refusal inside the wrapper fails safe exactly as a game-side call would.
 void RefreshFromPanel() {
+  const std::lock_guard guard(g_lifecycle_mutex);
   if (!g_replay_pending.exchange(false, std::memory_order_acq_rel)) return;
   sl::ViewportHandle viewport{};
   sl::DLSSGOptions options{};
   bool valid = false;
-  AcquireSRWLockShared(&g_replay_lock);
   if (g_replay_valid) {
     viewport = g_replay_viewport;
     options = g_replay_options;
     valid = true;
   }
-  ReleaseSRWLockShared(&g_replay_lock);
   if (!valid) return;  // no replayable request: the change applies at the game's next call
   const bool dynamic = g_dynamic_enabled.load(std::memory_order_relaxed);
   // Replaying also on the way back to Game: the wrapper forwards the game's own cached request

@@ -39,11 +39,10 @@ enum class SettingSection : uint8_t {
 };
 
 namespace setting_flags {
-inline constexpr uint32_t RESTARTS_HISTORY = 1u << 0u;  // a change restarts NR's temporal history
 inline constexpr uint32_t NEXT_START = 1u << 1u;        // applies from the next game start
 inline constexpr uint32_t PASS_SWITCH = 1u << 4u;       // a pass's look-sharing, stage or network selection: always written, shown while it follows pass 1
 inline constexpr uint32_t BOOKKEEPING = 1u << 5u;       // hidden state Uplift writes itself: Restore all keeps it
-inline constexpr uint32_t APPLY_ON_RELEASE = 1u << 6u;  // a UINT row: shows its value while held/typed, applies it once on release or focus loss
+inline constexpr uint32_t APPLY_ON_RELEASE = 1u << 6u;  // numeric preview only until release or focus loss
 // Split chain (2026-10-10): a pass's "Runs at": moving a pass to another stage rebuilds NR's features.
 inline constexpr uint32_t PASS_STAGE = 1u << 7u;
 // A FLOAT whose slider's range is its meaning (a share of the output, a blend): Ctrl+click cannot type past the slider's end.
@@ -61,6 +60,8 @@ inline constexpr uint32_t KEEP_FACES_ROW = 1u << 13u;
 inline constexpr uint32_t KEEP_FACES_OWN = 1u << 14u;
 // A UINT row that is a knob rather than a size: it draws a slider whatever its range, instead of a typed field.
 inline constexpr uint32_t SLIDER = 1u << 15u;
+// Saved look values above the current range were accepted up to 10 in older builds.
+inline constexpr uint32_t CLAMP_LEGACY_LOOK = 1u << 16u;
 }  // namespace setting_flags
 
 // How far past its slider's end a FLOAT accepts a typed value (Ctrl+click), as a multiple of that end.
@@ -100,7 +101,6 @@ struct SettingDescriptor {
   void (*set_text)(Settings&, std::string_view) = nullptr;
   uint8_t pass = 0u;  // 2-10: a per-pass row (Settings::passes[pass - 2]); 0: none
   bool (*hidden)(const Settings&) = nullptr;  // a row the overlay hides while this holds (a choice above it not made yet); nullptr: always shown
-  const char* slider_format = nullptr;        // FLOAT: the slider's printf format; nullptr: the overlay's default
   double display_scale = 1.0;                 // FLOAT: the shown value is the stored value times this (AutoExposureBlend: 100)
 };
 

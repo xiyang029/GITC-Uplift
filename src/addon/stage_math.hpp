@@ -129,7 +129,7 @@ inline constexpr std::string_view FRAME_GENERATION_REASON = nr::SkipReasonText(n
 struct LayoutTarget {
   double width = 0.0;   // the Resolution mode's share of the output, or Match game's render size
   double height = 0.0;
-  bool slider_held = false;  // its Custom slider is being dragged: the work size waits
+  std::optional<sources::CustomWorkScale> custom_scale;
 };
 // For an output region of `output` at `stage`; `pass1`: Pass1Group's. Match game takes DLSS's create-time render size from `snapshot`, stable under
 // dynamic resolution, except before upscaling (NR already works at the render size), until DLSS is seen, and while the game's DLSS is off
@@ -138,12 +138,10 @@ struct LayoutTarget {
                                                     const std::optional<ngx_hooks::CreateSnapshot>& snapshot, bool dlss_off) {
   ui::ResolutionMode mode = settings.resolution;
   float custom_scale = settings.resolution_scale;
-  bool slider_held = settings.resolution_slider_held;
   if (!pass1) {
     const FrameSettings::StageResolution& own = settings.stage_resolution[(stage == Stage::AFTER_DLSS ? LATER_AFTER_DLSS_SLOT : LATER_PRESENT_SLOT)];
     mode = own.mode;
     custom_scale = own.scale;
-    slider_held = own.slider_held;
   }
   const bool before_upscaling = (stage == Stage::BEFORE_UPSCALING);
   double target_width = output.width;
@@ -168,7 +166,8 @@ struct LayoutTarget {
   }
   const double scale_y = (mode == ui::ResolutionMode::CUSTOM && settings.resolution_asymmetric
                               ? settings.resolution_scale_y / CUSTOM_SCALE_PERCENT : scale);
-  return {.width = target_width * scale, .height = target_height * scale_y, .slider_held = slider_held};
+  return {.width = target_width * scale, .height = target_height * scale_y,
+          .custom_scale = mode == ui::ResolutionMode::CUSTOM ? std::optional(sources::CustomWorkScale{scale, scale_y}) : std::nullopt};
 }
 
 // The time since a group's last recording (none for its first), which the stabiliser and the governor take as their frame time; `last` becomes `now`.
@@ -311,8 +310,8 @@ void ApplySessionOptions(SessionSink& session, const FrameSettings& settings, co
                                                        const std::optional<ngx_hooks::CreateSnapshot>& snapshot, bool dlss_off,
                                                        sources::WorkSizeSettle& settle, std::chrono::steady_clock::time_point now) {
   const LayoutTarget target = StageLayoutTarget(settings, output, stage, pass1, snapshot, dlss_off);
-  const nr::Size settled = settle.Update(sources::WorkSize(target.width, target.height, output), now, target.slider_held);
-  // A held/stale size cannot bypass the floor or the source bounds.
+  const nr::Size settled = settle.Update(sources::WorkSize(target.width, target.height, output), now, target.custom_scale);
+  // A stale size cannot bypass the floor or the source bounds.
   const nr::Size uniform = sources::WorkSize(settled.width, settled.height, output);
   // Every stage warps, including Before upscaling: output shares apply to the uniform grid the warp lands on.
   return sources::FoveatedWorkPlan(settings.foveation,

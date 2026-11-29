@@ -78,7 +78,7 @@ class D3D12Client {
   bool Run(D3D12Host& host, ID3D12Resource* back_buffer, D3D12Usage entry_state, ID3D12Resource* motion, addon::TriggerPoint point, NrLink& link);
   [[nodiscard]] bool LastRunSent() const { return run_sent_; }  // the last Run put a RUN on the wire
   // At the end of the effects: UPLIFT_MASK (in shader_resource) into the shared mask, for the next Run.
-  MaskCopy CopyMask(D3D12Host& host, ID3D12Resource* mask, NrLink& link);
+  void CopyMask(D3D12Host& host, ID3D12Resource* mask, NrLink& link);
   void ReleaseMask(D3D12Host& host);
   // The helper is gone (or the transport is): every shared surface and opened fence goes behind the retire fence. True when it held any.
   bool ReleaseAll(D3D12Host& host);

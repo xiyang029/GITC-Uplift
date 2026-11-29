@@ -1,7 +1,7 @@
 #pragma once
 
 // The small pieces around ipc::ControlBlock that both processes use -- bounded text fields, the
-// helper's log ring, the header check, and the drag state's wire form.
+// helper's log ring and the header check.
 
 #include <cstddef>
 #include <cstdint>
@@ -11,7 +11,6 @@
 #include <string_view>
 
 #include "ipc/protocol.hpp"
-#include "ui/controls_coalescer.hpp"
 
 namespace uplift::ipc {
 
@@ -43,28 +42,5 @@ void LogDrain(LogRing* ring, const std::function<void(std::string_view line)>& s
 // it (build Y): copy both files from one Uplift build" (X is `build_id`, this side's; Y is the header's).
 // Only the header's first fields are read, so a block from another protocol version is safe to check.
 [[nodiscard]] bool HeaderMatches(const ControlBlock& block, std::string_view build_id, std::string* why);
-
-// ui::DragState, bit i = its i-th field in declaration order.
-inline constexpr uint32_t DRAG_FIELDS = 9u;
-static_assert(sizeof(ui::DragState) == DRAG_FIELDS, "ui::DragState changed: update DragBits and DragFrom");
-[[nodiscard]] inline uint32_t DragBits(const ui::DragState& drag) {
-  return (drag.local_structure ? 1u : 0u) | (drag.local_tone ? 2u : 0u) | (drag.skin_structure ? 4u : 0u)
-         | (drag.resolution_scale ? 8u : 0u) | (drag.pass_slider ? 16u : 0u) | (drag.face_protection ? 32u : 0u)
-         | (drag.resolution_scale_after_dlss ? 64u : 0u) | (drag.resolution_scale_present ? 128u : 0u)
-         | (drag.resolution_scale_y ? 256u : 0u);
-}
-[[nodiscard]] inline ui::DragState DragFrom(uint32_t bits) {
-  return {
-      .local_structure = (bits & 1u) != 0u,
-      .local_tone = (bits & 2u) != 0u,
-      .skin_structure = (bits & 4u) != 0u,
-      .resolution_scale = (bits & 8u) != 0u,
-      .pass_slider = (bits & 16u) != 0u,
-      .face_protection = (bits & 32u) != 0u,
-      .resolution_scale_after_dlss = (bits & 64u) != 0u,
-      .resolution_scale_present = (bits & 128u) != 0u,
-      .resolution_scale_y = (bits & 256u) != 0u,
-  };
-}
 
 }  // namespace uplift::ipc

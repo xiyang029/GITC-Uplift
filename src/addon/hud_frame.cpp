@@ -5,7 +5,7 @@
 #include <atomic>
 #include <span>
 
-#include "addon/sl_tag_layout.hpp"
+#include <sl_core_types.h>
 #include "nr/log.hpp"
 #include "text/hudless_messages.hpp"
 
@@ -80,7 +80,7 @@ HudReason DecideHudFrame(bool use_wanted, const TakeResult& taken, const HudFram
   const TaggedImage& hudless = taken.frame->hudless;
   const TaggedImage& opacity = taken.frame->opacity;
   if (opacity.native == 0u) return HudReason::NO_OPACITY;
-  if (hudless.lifecycle != sl_layout::VALID_UNTIL_PRESENT || opacity.lifecycle != sl_layout::VALID_UNTIL_PRESENT) return HudReason::LIFECYCLE;
+  if (hudless.lifecycle != sl::eValidUntilPresent || opacity.lifecycle != sl::eValidUntilPresent) return HudReason::LIFECYCLE;
   if (!WholeExtent(hudless, back_buffer) || !WholeExtent(opacity, back_buffer)) return HudReason::EXTENT;
   if (!BackBufferSize(hudless, back_buffer) || !BackBufferSize(opacity, back_buffer)) return HudReason::SIZE;
   if (!SingleSampledLayer(hudless) || !SingleSampledLayer(opacity)) return HudReason::SAMPLES;
@@ -88,7 +88,7 @@ HudReason DecideHudFrame(bool use_wanted, const TakeResult& taken, const HudFram
   if (family == Family::NONE || FamilyOf(back_buffer.api, hudless.format) != family || !OpacityReadable(back_buffer.api, opacity.format)) {
     return HudReason::FORMAT;
   }
-  if (hudless.state == sl_layout::UNKNOWN_STATE || opacity.state == sl_layout::UNKNOWN_STATE) return HudReason::STATE;
+  if (hudless.state == UINT32_MAX || opacity.state == UINT32_MAX) return HudReason::STATE;
   if (back_buffer.api == TagApi::VULKAN) {
     const bool sampled = ((hudless.usage & VK_USAGE_SAMPLED) != 0u && (opacity.usage & VK_USAGE_SAMPLED) != 0u);
     if (!sampled || (hudless.usage & VK_USAGE_TRANSFER_SRC) == 0u) return HudReason::USAGE;

@@ -129,23 +129,16 @@ bool RunPreview(HWND window) {
       ImGui::NewFrame();
       const auto now = std::chrono::steady_clock::now();
       ExpireKeyCapture(&state, now);
-      view.last_key_pressed = pressed_key;
-      if (pressed_key && pressed_key == settings.panel_key && !state.capturing_key && !state.capturing_panel_key) {
-        // Same two paths as the add-on: closing resets the intro, opening replays it from the top.
-        if (state.panel_open) {
-          ClosePanel(&state);
-        } else {
-          OpenPanel(&state);
-        }
-      }
-      pressed_key = 0;
+      const auto key = std::exchange(pressed_key, 0u);
+      view.last_key_pressed = key;
       facts.preferred_stage = SourcePickOf(settings);
       facts.preferred_motion = MotionPickOf(settings);
       facts.preferred_resolution = settings.resolution_mode;
       facts.pass_count = settings.pass_count;
       for (size_t i = 0; i < facts.stored_stages.size(); ++i) facts.stored_stages[i] = settings.passes[i].stage;
       FinishSetup(&view, &state, nullptr, facts, now);
-      if (state.panel_open) {
+      const bool was_open = state.panel_open;
+      if (was_open) {
         DrawOverlayWindow(view, &settings, &state, window);
       } else {
         ImGui::SetNextWindowPos({24.f, 24.f}, ImGuiCond_Once);
@@ -153,6 +146,17 @@ bool RunPreview(HWND window) {
           if (ImGui::Button("Open panel")) OpenPanel(&state);
         }
         ImGui::End();
+      }
+      // As in ReShade, dispatch only after the overlay has had a chance to consume the press.
+      const auto hotkey_input = ConsumeHotkeyInput(&state);
+      if (key != 0u && !hotkey_input.capture_owns_press) {
+        if (key == settings.panel_key && was_open == state.panel_open) {
+          if (was_open) ClosePanel(&settings, &state);
+          else OpenPanel(&state);
+        } else if (key != settings.panel_key && !hotkey_input.text_owns_press &&
+                   key == settings.reflex_fps_cap_key && key != settings.enable_key) {
+          settings.reflex_fps_cap_enabled = !settings.reflex_fps_cap_enabled;
+        }
       }
       ImGui::Render();
       constexpr float background[] = {0.11f, 0.16f, 0.22f, 1.f};

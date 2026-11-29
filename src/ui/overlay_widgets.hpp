@@ -43,6 +43,13 @@ inline void SecondaryWrapped(const char* text) {
   scope.Color(ImGuiCol_Text, tokens::kTextSecondary);
   gui::TextWrapped("%s", text);
 }
+
+inline void HoverFill(ImDrawList* draw, ImVec2 lo, ImVec2 hi, float opacity) {
+  if (opacity > 0.f) {
+    draw->AddRectFilled(lo, hi, ToU32(tokens::Fade(tokens::kTextPrimary, opacity)), ControlRadius());
+  }
+}
+
 // A tooltip opens only once the pointer has rested kTooltipDelay on the same target: sweeping the panel used
 // to open a bubble on every row and diagram node it crossed, and close it again in the gaps between them.
 inline constexpr float kTooltipDelay = 0.4f;
@@ -67,9 +74,10 @@ inline bool TooltipReady(ImGuiID target) {
 // The bubble itself, at the pointer and wrapped after kTooltipEm. An empty string draws nothing: ImGui would
 // otherwise show an empty bubble.
 inline void Tooltip(ImGuiID target, const std::string& text) {
-  if (text.empty() || !TooltipReady(target) || !ImGui::BeginTooltip()) {
-    return;
-  }
+  if (text.empty() || !TooltipReady(target)) return;
+  StyleScope popup;
+  popup.Var(ImGuiStyleVar_WindowPadding, {BlockGap(), BlockGap()});
+  if (!ImGui::BeginTooltip()) return;
   ImGui::PushTextWrapPos(ImGui::GetFontSize() * tokens::kTooltipEm);
   ImGui::TextUnformatted(text.c_str());
   ImGui::PopTextWrapPos();
@@ -132,47 +140,43 @@ struct RowBounds {
 
 inline RowBounds MeasureRow() {
   const float left = gui::GetCursorScreenPos().x;
-  const float right = left + SnapDown((std::min)(gui::GetContentRegionAvail().x, SettingsRight() - left));
+  const float right = left + (std::max)(1.f, SnapDown((std::min)(gui::GetContentRegionAvail().x, SettingsRight() - left)));
   const float reset_left = right - SnapUp(gui::GetFrameHeight());
   return {right, (std::max)(left + 1.f, reset_left - RowGap()), reset_left};
+}
+
+inline float LabelColumnWidth(float row_width) {
+  return SnapDown((std::min)(gui::GetFontSize() * tokens::kLabelEm, row_width * tokens::kLabelShare));
 }
 
 // Screen coordinates shared by the row label, its control and the reset button.
 inline float row_slot_x = 0.f;
 inline float row_label_left = 0.f;
-// A settings row: a single-line, ellipsised label in the fixed-width left column, then the control, then
-// the reset slot one frame high at the end. The slot is reserved whether or not the row shows its reset
-// button. The full label remains available in the detail column.
-// Call right before a control whose own label is hidden ("##id"): the next item's width is the control
-// column.
-inline void RowLabel(const char* label, const char* tooltip = nullptr) {
+// Draw the label before submitting the control. The reset slot stays reserved in both row layouts.
+inline void RowLabelAt(const char* label, const char* tooltip, const ImVec2& at, const RowBounds& bounds,
+                       float control_x) {
   const std::string text = gui::Display(label);
-  const std::string tip = (tooltip != nullptr ? gui::Display(tooltip) : std::string());
-  const ImGuiStyle& style = ImGui::GetStyle();
-  const float font = ImGui::GetFontSize();
-  const ImVec2 at = ImGui::GetCursorScreenPos();
-  const RowBounds bounds = MeasureRow();
-  const float avail = bounds.right - at.x;
-  const float column = SnapDown((std::min)(font * tokens::kLabelEm, avail * tokens::kLabelShare));
-  // The reference panel's rows are labelled in white at a size above the body's; the fetch below measures in
-  // the same font it draws in, or a label that fits would still be clipped.
-  ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * tokens::kRowLabelScale);
-  const std::string shown = Ellipsize(text.c_str(), (std::max)(1.f, column - style.ItemSpacing.x));
+  const std::string shown = Ellipsize(text.c_str(), control_x - at.x - RowGap());
   row_label_left = at.x;
   row_slot_x = bounds.reset_left;
-  const float control_x = at.x + column;
   {
     ImGui::AlignTextToFramePadding();
     StyleScope label_color;
     label_color.Color(ImGuiCol_Text, tokens::kTextSecondary);
     ImGui::TextUnformatted(shown.c_str());
-    if (!tip.empty()) {
-      ItemTooltip("%s", tip.c_str());
+    if (tooltip != nullptr && *tooltip != '\0') {
+      ItemTooltip("%s", tooltip);
     }
   }
-  ImGui::PopFont();
   gui::SameLine();
   gui::SetCursorScreenPos(ImVec2(control_x, gui::GetCursorScreenPos().y));
+}
+
+inline void RowLabel(const char* label, const char* tooltip = nullptr) {
+  const ImVec2 at = gui::GetCursorScreenPos();
+  const RowBounds bounds = MeasureRow();
+  const float control_x = at.x + LabelColumnWidth(bounds.right - at.x);
+  RowLabelAt(label, tooltip, at, bounds, control_x);
   gui::SetNextItemWidth((std::max)(1.f, bounds.control_right - control_x));
 }
 
@@ -270,7 +274,7 @@ inline bool ResetButton(const char* id, const char* default_text) {
 // through this, so an integer row and a float row cannot drift apart.
 inline void SliderRail(const ImVec2& lo, const ImVec2& hi, float t, bool hot, bool active) {
   const float height = hi.y - lo.y;
-  const float knob = height * 0.30f;
+  const float knob = height * 0.24f;
   // ImGui's own grab geometry: 2 px of padding, then half the grab.
   const float inset = (std::min)(2.f + knob, (hi.x - lo.x) * 0.5f);
   const float x0 = lo.x + inset;
@@ -279,10 +283,10 @@ inline void SliderRail(const ImVec2& lo, const ImVec2& hi, float t, bool hot, bo
   const float y = (lo.y + hi.y) * 0.5f;
   const float rail = (std::max)(Px(2.f), height * 0.12f);
   ImDrawList* draw = ImGui::GetWindowDrawList();
-  draw->AddRectFilled(ImVec2(x0, y - rail * 0.5f), ImVec2(x1, y + rail * 0.5f), ToU32(tokens::kBgPopup), rail * 0.5f);
+  draw->AddRectFilled(ImVec2(x0, y - rail * 0.5f), ImVec2(x1, y + rail * 0.5f), ToU32(tokens::kBorder), rail * 0.5f);
   if (x > x0) {
     draw->AddRectFilled(ImVec2(x0, y - rail * 0.5f), ImVec2(x, y + rail * 0.5f),
-                        ToU32(hot ? tokens::kAccent : tokens::kTextSecondary), rail * 0.5f);
+                        ToU32(hot ? tokens::kAccent : tokens::kTextFaint), rail * 0.5f);
   }
   const float thumb = knob * (active ? 1.18f : hot ? 1.10f : 1.f);
   if (hot) {
@@ -317,7 +321,7 @@ bool DrawSlider(const char* id, Number* value, Number min, Number max, const cha
   bool changed = false;
   {
     StyleScope hidden;
-    hidden.Var(ImGuiStyleVar_GrabMinSize, height * 0.30f * 2.f);
+    hidden.Var(ImGuiStyleVar_GrabMinSize, height * 0.24f * 2.f);
     if (!native) {
       hidden.Color(ImGuiCol_FrameBg, tokens::kTransparent)
           .Color(ImGuiCol_FrameBgHovered, tokens::kTransparent)
@@ -377,8 +381,7 @@ inline bool SliderInt(const char* id, int* value, int min, int max, bool* draggi
 
 // A typed whole number: the row's control, for a setting whose range is past a slider's (Pass count). ImGui
 // draws and edits the field; this says what the caller needs to know about its last frame -- whether the value
-// changed, and whether the field is held, which an APPLY_ON_RELEASE row waits for (a typed value applies once on
-// release, exactly as a dragged one does). Call after RowLabel.
+// changed, and whether the field is still active. Call after RowLabel.
 inline bool NumberField(const char* id, int* value, int step = 1, int fast = 100, bool* active = nullptr) {
   const bool edited = gui::InputInt(id, value, step, fast);
   if (active != nullptr) {
@@ -456,15 +459,17 @@ void Section(const char* id, Contents contents) {
   gui::PopID();
 }
 
-// Place switches flush with the shared control edge, before the reset slot.
-inline bool Switch(const char* id, bool* value) {
+// Keep the switch flush with the control edge and give its label the rest of the row.
+inline bool SwitchRow(const char* label, const char* id, bool* value) {
   const float height = ImGui::GetFrameHeight();
-  const float width = SnapUp(height * 1.8f);
-  const float center = height * 0.5f;
-  const float x = row_slot_x - RowGap() - width;
-  gui::SetCursorScreenPos(ImVec2((std::max)(x, row_label_left), ImGui::GetCursorScreenPos().y));
+  const float track_height = std::round(height * 0.87f);
+  const float track_width = std::round(track_height * 1.82f);
+  const float hit_width = (std::max)(track_width, std::round(height * 1.55f));
+  const ImVec2 start = gui::GetCursorScreenPos();
+  const RowBounds bounds = MeasureRow();
+  RowLabelAt(label, nullptr, start, bounds, (std::max)(start.x, bounds.control_right - hit_width));
   const ImVec2 at = ImGui::GetCursorScreenPos();
-  const bool pressed = ImGui::InvisibleButton(id, ImVec2(width, height), ImGuiButtonFlags_EnableNav);
+  const bool pressed = ImGui::InvisibleButton(id, ImVec2(hit_width, height), ImGuiButtonFlags_EnableNav);
   if (pressed) {
     *value = !*value;
   }
@@ -472,22 +477,19 @@ inline bool Switch(const char* id, bool* value) {
   const bool held = ImGui::IsItemActive();
   const float target = *value ? 1.f : 0.f;
   const float progress = Animate(AnimationID(id), target, motion::kToggle);
-  // A small overshoot gives the thumb a soft, spring-like arrival without changing the stored value.
-  const float thumb_progress = progress + 0.12f * std::sin(progress * 3.14159265f);
-  const ImVec4 active_track = held ? tokens::kSelectedActive : hovered ? tokens::kSelectedHover : tokens::kSelected;
-  const ImVec4 track = tokens::Mix(tokens::kBgControl, active_track, progress);
+  const ImVec4 off = held ? tokens::kBgControlActive : hovered ? tokens::kBgControlHover : tokens::kBgControl;
+  const ImVec4 on = held ? tokens::kPrimaryActive : hovered ? tokens::kPrimaryHover : tokens::kPrimary;
   ImDrawList* draw = ImGui::GetWindowDrawList();
-  draw->AddRectFilled(at, ImVec2(at.x + width, at.y + height), ToU32(track), CardRadius());
-  draw->AddRect(ImVec2(at.x, at.y + 1.f), ImVec2(at.x + width, at.y + height), ToU32(tokens::Fade(tokens::kPlateInk, 0.18f)), CardRadius(), 0, Px(1.f));
-  const float thumb_width = held ? center * 0.82f : center * 0.68f;
-  const float thumb_x = at.x + center + thumb_progress * (width - 2.f * center);
-  draw->AddRectFilled(ImVec2(thumb_x - thumb_width - 1.f, at.y + center - center * 0.68f - 1.f),
-                      ImVec2(thumb_x + thumb_width + 1.f, at.y + center + center * 0.68f + 1.f),
-                      ToU32(tokens::Fade(tokens::kAccent, 0.14f)), center * 0.8f);
-  draw->AddCircleFilled(ImVec2(thumb_x, at.y + center + 1.f), thumb_width * 0.72f, ToU32(tokens::Fade(tokens::kPlateInk, 0.18f)));
-  draw->AddRectFilled(ImVec2(thumb_x - thumb_width, at.y + center - center * 0.68f),
-                      ImVec2(thumb_x + thumb_width, at.y + center + center * 0.68f),
-                      ToU32(tokens::kTextPrimary), center * 0.68f);
+  const float y = at.y + height * 0.5f;
+  const float right = at.x + hit_width;
+  const float left = right - track_width;
+  const float radius = track_height * 0.5f;
+  draw->AddRectFilled({left, y - radius}, {right, y + radius},
+                      ToU32(tokens::Mix(off, on, progress)), CapsuleRadius());
+  const float thumb_x = left + radius + progress * (track_width - track_height);
+  draw->AddCircleFilled({thumb_x, y + Hairline()}, track_height * 0.39f, ToU32(tokens::Hex(0x000000, 0.20f)));
+  draw->AddCircleFilled({thumb_x, y}, track_height * 0.39f,
+                        ToU32(tokens::Mix(tokens::kTextSecondary, tokens::kOnPrimary, progress)));
   return pressed;
 }
 
@@ -510,20 +512,20 @@ inline KeyCaptureHit KeyCaptureButton(const char* id, const char* label, bool ca
   if (desired > right - at.x) ImGui::NewLine();
   const float width = (std::min)(desired, (std::max)(1.f, right - row_label_left));
   ImGui::SetCursorScreenPos({right - width, ImGui::GetCursorScreenPos().y});
-  const std::string shown = Ellipsize(gui::Display(text).c_str(), (std::max)(1.f, width - padding)) + "###capture_key";
+  const std::string shown = Ellipsize(gui::Display(text).c_str(), (std::max)(1.f, width - padding));
   ImGui::PushID(id);
-  const float height = RowHeight() * 0.62f;
+  const float height = ImGui::GetFrameHeight();
   const ImVec2 size(width, height);
   const ImVec2 pos = gui::GetCursorScreenPos();
-  const bool pressed = ImGui::InvisibleButton(shown.c_str(), size, ImGuiButtonFlags_EnableNav);
+  const bool pressed = ImGui::InvisibleButton("###capture_key", size, ImGuiButtonFlags_EnableNav);
   const bool hovered = ImGui::IsItemHovered();
   const bool right_clicked = ImGui::IsItemClicked(ImGuiMouseButton_Right);
   ImDrawList* draw = gui::GetWindowDrawList();
-  draw->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), ToU32(tokens::kBgControl), CapsuleRadius());
-  if (hovered) draw->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), ToU32(tokens::kSurfaceHover), CapsuleRadius());
-  const ImVec2 text_size = gui::CalcTextSize(gui::Display(text).c_str());
-  draw->AddText(ImVec2(pos.x + (width - text_size.x) * 0.5f, pos.y + (height - text_size.y) * 0.5f),
-                ToU32(tokens::kTextPrimary), gui::Display(text).c_str());
+  const ImVec4 fill = capturing ? tokens::kSelected : ImGui::IsItemActive() ? tokens::kBgControlActive
+                                 : hovered ? tokens::kBgControlHover : tokens::kBgControl;
+  draw->AddRectFilled(pos, {pos.x + size.x, pos.y + size.y}, ToU32(fill), ControlRadius());
+  DrawAlignedText(draw, {pos.x + width * 0.5f, pos.y + height * 0.5f},
+                  ToU32(capturing ? tokens::kAccent : tokens::kTextPrimary), shown.c_str());
   ImGui::PopID();
   return {pressed, right_clicked};
 }
@@ -568,7 +570,7 @@ inline ChoiceHit ChoiceRow(std::string_view id, const char* caption, const char*
                            const std::string_view* why, bool blocked) {
   ChoiceHit hit;
   if (count <= 0 || choices == nullptr) return hit;
-  const float height = RowHeight();
+  const float height = ImGui::GetFrameHeight();
   const float font = ImGui::GetFontSize();
   const float gap = RowGap();
   const ImVec2 at = ImGui::GetCursorScreenPos();
@@ -587,8 +589,7 @@ inline ChoiceHit ChoiceRow(std::string_view id, const char* caption, const char*
   const ImVec2 plate_hi(bounds.right, lo.y + height);
   const auto hover_flags = held ? ImGuiHoveredFlags_AllowWhenBlockedByActiveItem : ImGuiHoveredFlags_None;
   hit.hovered = ImGui::IsWindowHovered(hover_flags) && ImGui::IsMouseHoveringRect(plate_lo, plate_hi);
-  const float avail = (std::max)(0.f, bounds.control_right - lo.x);
-  const float column = SnapDown((std::min)(font * tokens::kLabelEm, avail * tokens::kLabelShare));
+  const float column = LabelColumnWidth(bounds.right - lo.x);
   const float zone_lo = lo.x + column;
   const float zone_hi = bounds.control_right;
   const float arrow_width = SnapUp(font * 1.25f);
@@ -615,10 +616,9 @@ inline ChoiceHit ChoiceRow(std::string_view id, const char* caption, const char*
   ImDrawList* draw = ImGui::GetWindowDrawList();
   const float wash = Animate(ImGui::GetID("##choice_hover"), hit.hovered ? (held ? tokens::kSurfaceActive.w : tokens::kSurfaceHover.w) : 0.f,
                              motion::kChoiceFeedback);
-  draw->AddRectFilled(plate_lo, plate_hi, ToU32(tokens::Fade(tokens::kTextPrimary, wash)), ControlRadius());
+  HoverFill(draw, plate_lo, plate_hi, wash);
   const ChoiceSlide slide = ChoiceTransition(current, count);
   const float center_y = lo.y + height * 0.5f;
-  ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * tokens::kRowLabelScale);
   const ImVec4 value_ink = inert ? tokens::kTextFaint : tokens::kTextPrimary;
   const std::string caption_text = Ellipsize(gui::Display(caption).c_str(), column - gap);
   DrawAlignedText(draw, {lo.x, center_y}, ToU32(inert ? tokens::kTextFaint : tokens::kTextSecondary), caption_text.c_str(), false);
@@ -626,7 +626,7 @@ inline ChoiceHit ChoiceRow(std::string_view id, const char* caption, const char*
     const float value_width = value_right - value_left;
     const float center_x = (value_left + value_right) * 0.5f;
     const auto draw_value = [&](int option, float offset, float opacity) {
-      const std::string text = Ellipsize(gui::Display(choices[option]).c_str(), value_width);
+      const std::string text = Ellipsize(gui::Display(choices[option]).c_str(), value_width - gap);
       DrawAlignedText(draw, {center_x, center_y + offset}, ToU32(tokens::Fade(value_ink, opacity)), text.c_str());
     };
     if (slide.progress < 1.f) {
@@ -639,7 +639,6 @@ inline ChoiceHit ChoiceRow(std::string_view id, const char* caption, const char*
       draw_value(current, 0.f, 1.f);
     }
   }
-  ImGui::PopFont();
 
   if (show_arrows) {
     const auto draw_arrow = [&](const char* key, float x, icons::Action icon, bool enabled, bool hot) {
@@ -770,8 +769,7 @@ inline bool ConfirmDialog(const char* id, std::string_view body, const char* can
   gui::SetNextWindowPos({display.x * 0.5f, display.y * 0.5f}, ImGuiCond_Always, {0.5f, 0.5f});
   const float inset = CardInset();
   StyleScope popup;
-  popup.Color(ImGuiCol_Border, tokens::Fade(tokens::kTextPrimary, 0.10f))
-      .Var(ImGuiStyleVar_WindowBorderSize, 1.f).Var(ImGuiStyleVar_WindowPadding, {inset, inset});
+  popup.Var(ImGuiStyleVar_WindowBorderSize, Hairline()).Var(ImGuiStyleVar_WindowPadding, {inset, inset});
   constexpr auto flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize
                        | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings;
   if (!ImGui::BeginPopupModal(name.c_str(), nullptr, flags)) {
@@ -785,7 +783,7 @@ inline bool ConfirmDialog(const char* id, std::string_view body, const char* can
   gui::BeginGroup();
   gui::SetCursorScreenPos({top.x + content_width - close_size, top.y});
   const bool close = CloseButton("###dialog_close", close_size);
-  ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * tokens::kHeadingScale);
+  ImGui::PushFont(PanelBoldFont(), ImGui::GetStyle().FontSizeBase * tokens::kHeadingScale);
   gui::SetCursorScreenPos({top.x, top.y + (std::max)(0.f, (close_size - gui::GetTextLineHeight()) * 0.5f)});
   WrappedText(name.substr(0, name.find("###")), (std::max)(1.f, content_width - close_size - RowGap()));
   ImGui::PopFont();
@@ -838,7 +836,7 @@ inline bool DetailOption(const char* label, std::string_view why, int index, boo
   const bool disabled = !why.empty();
   const float font = gui::GetFontSize();
   const float padding_x = RowGap() * 1.5f;
-  const float padding_y = RowGap() * 1.25f;
+  const float padding_y = RowGap();
   const float width = (std::max)(1.f, gui::GetContentRegionAvail().x);
   // Keep one icon slot for every state, so neither the label nor its reason shifts on selection.
   const float icon_width = std::ceil(font * 1.2f);
@@ -848,7 +846,7 @@ inline bool DetailOption(const char* label, std::string_view why, int index, boo
   const auto reason = detail_text::Wrap(disabled ? gui::Display(why) : std::string(), label_wrap);
   const float label_height = ImGui::CalcTextSize(text.text.c_str(), nullptr, false, text.native_width).y;
   const float reason_height = reason.text.empty() ? 0.f : ImGui::CalcTextSize(reason.text.c_str(), nullptr, false, reason.native_width).y;
-  const float label_band = (std::max)(SnapUp(font * 1.85f), label_height + 2.f * padding_y);
+  const float label_band = (std::max)(gui::GetFrameHeight(), label_height + 2.f * padding_y);
   const float height = label_band + (reason.text.empty() ? 0.f : reason_height + padding_y);
 
   gui::PushID(index);
@@ -862,15 +860,12 @@ inline bool DetailOption(const char* label, std::string_view why, int index, boo
   const float selection = Animate(ImGui::GetID("##radio_selection"), selected ? 1.f : 0.f, motion::kChoiceFeedback);
   const ImVec2 lo = gui::GetItemRectMin(), hi = gui::GetItemRectMax();
   ImDrawList* draw = gui::GetWindowDrawList();
-  if (hover > 0.f) draw->AddRectFilled(lo, hi, ToU32(tokens::Fade(tokens::kSurfaceHover, tokens::kSurfaceHover.w * hover)), ControlRadius());
-  if (selection > 0.f) {
-    draw->AddRectFilled(lo, hi, ToU32(tokens::Fade(tokens::kAccent, 0.075f * selection)), ControlRadius());
-  }
+  if (selected) draw->AddRectFilled(lo, hi, ToU32(tokens::kSelected), ControlRadius());
+  HoverFill(draw, lo, hi, hover * tokens::kSurfaceHover.w);
 
   const float label_y = lo.y + (label_band - label_height) * 0.5f;
   const float text_x = lo.x + text_inset;
-  const ImVec4 label_ink = disabled ? tokens::kTextTertiary
-                                   : tokens::Mix(tokens::kTextPrimary, tokens::kAccent, selection);
+  const ImVec4 label_ink = disabled ? tokens::kTextTertiary : tokens::kTextPrimary;
   draw->AddText(gui::GetFont(), font, {text_x, label_y}, ToU32(label_ink),
                 text.text.c_str(), nullptr, text.native_width);
   const ImVec2 center{lo.x + padding_x + icon_width * 0.5f, label_y + gui::GetTextLineHeight() * 0.5f};
@@ -886,14 +881,14 @@ inline bool DetailOption(const char* label, std::string_view why, int index, boo
   return clicked && !selected;
 }
 
-// A tab strip with a white pill for the active tab. It wraps on narrow windows.
-inline bool CapsuleTabBar(const char* id, const char* const* english, int count, int* current,
-                          const char* action, bool action_enabled, bool* action_pressed) {
+// Keep the reset action separate from navigation, wrapping it below the tabs when needed.
+inline bool TabBar(const char* id, const char* const* english, int count, int* current,
+                   const char* action, bool action_enabled, bool* action_pressed) {
   constexpr int kMaxTabs = 12;
   if (current == nullptr || count <= 0 || count > kMaxTabs) return false;
-  const float height = SnapUp(RowHeight() * 0.78f);
+  const float height = ImGui::GetFrameHeight();
   const float right_edge = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
-  const float pad = SnapUp(2.2f * RowGap());
+  const float pad = BlockGap();
   const float gap = RowGap();
   gui::PushID(id);
   std::string shown[kMaxTabs];
@@ -902,21 +897,22 @@ inline bool CapsuleTabBar(const char* id, const char* const* english, int count,
   bool hot[kMaxTabs] = {};
   bool held[kMaxTabs] = {};
   float widths[kMaxTabs] = {};
-  float largest = 0.f;
   for (int i = 0; i < count; ++i) {
     shown[i] = gui::Display(english[i]);
-    widths[i] = SnapUp(ImGui::CalcTextSize(shown[i].c_str()).x + 2.f * pad);
-    largest = (std::max)(largest, widths[i]);
+    const float regular = ImGui::CalcTextSize(shown[i].c_str()).x;
+    ImGui::PushFont(PanelBoldFont(), ImGui::GetStyle().FontSizeBase);
+    const float bold = ImGui::CalcTextSize(shown[i].c_str()).x;
+    ImGui::PopFont();
+    widths[i] = SnapUp((std::max)(regular, bold) + 2.f * pad);
   }
   const float left_edge = ImGui::GetCursorScreenPos().x;
-  const float action_width = SnapUp(gui::CalcTextSize(action).x + 2.f * pad);
-  const bool fits_side = largest + action_width + BlockGap() <= right_edge - left_edge;
-  const float tab_edge = fits_side ? right_edge - action_width - BlockGap() : right_edge;
+  const std::string action_text = gui::Display(action);
+  const float action_width = SnapUp(ImGui::CalcTextSize(action_text.c_str()).x + 2.f * pad);
+  const float available = (std::max)(1.f, right_edge - left_edge);
   int clicked = -1;
   for (int i = 0; i < count; ++i) {
-    const float width = (std::min)(widths[i], tab_edge - left_edge);
-    shown[i] = Ellipsize(shown[i].c_str(), width - 2.f * pad);
-    if (i != 0 && hi[i - 1].x + gap + width <= tab_edge) gui::SameLine(0.f, gap);
+    const float width = (std::min)(widths[i], available);
+    if (i != 0 && hi[i - 1].x + gap + width <= right_edge) gui::SameLine(0.f, gap);
     gui::PushID(i);
     if (ImGui::InvisibleButton("##tab", ImVec2(width, height), ImGuiButtonFlags_EnableNav)) clicked = i;
     hot[i] = ImGui::IsItemHovered(ImGuiHoveredFlags_NoNavOverride);
@@ -925,41 +921,31 @@ inline bool CapsuleTabBar(const char* id, const char* const* english, int count,
     lo[i] = ImGui::GetItemRectMin();
     hi[i] = ImGui::GetItemRectMax();
   }
-  const float action_slot = (std::min)(action_width, right_edge - left_edge);
-  if (fits_side) ImGui::SameLine(0.f, 0.f);
-  ImGui::SetCursorScreenPos({right_edge - action_slot, ImGui::GetCursorScreenPos().y});
+  const float action_slot = (std::min)(action_width, available);
+  const float action_left = left_edge + available - action_slot;
+  if (hi[count - 1].x + BlockGap() <= action_left) ImGui::SameLine(0.f, 0.f);
+  ImGui::SetCursorScreenPos({action_left, ImGui::GetCursorScreenPos().y});
   {
     StyleScope quiet;
     quiet.FlatButton();
-    const std::string shown_action = Ellipsize(gui::Display(action).c_str(), action_slot - 2.f * gap) + "###panel_reset";
+    const std::string shown_action = Ellipsize(action_text.c_str(), action_slot - 2.f * pad) + "###panel_reset";
     ImGui::BeginDisabled(!action_enabled);
     *action_pressed = ImGui::Button(shown_action.c_str(), {action_slot, height});
     ImGui::EndDisabled();
   }
   ImDrawList* draw = gui::GetWindowDrawList();
-  const float baseline = ImGui::GetItemRectMax().y + RowGap();
-  const ImVec2 left(lo[0].x, baseline);
-  const ImVec2 right(right_edge, baseline);
-  draw->AddLine(left, right, ToU32(tokens::Fade(tokens::kTextPrimary, 0.06f)), std::max(1.f, Px(1.f)));
   for (int i = 0; i < count; ++i) {
-    const bool live = i == (clicked >= 0 ? clicked : *current);
+    const bool selected = i == (clicked >= 0 ? clicked : *current);
     gui::PushID(i);
-    const float selection = Animate(ImGui::GetID("##tab_active"), live ? 1.f : 0.f, motion::kTabSlide);
     const float hover = Animate(ImGui::GetID("##tab_hover"), hot[i] || held[i] ? 1.f : 0.f, motion::kHover);
     gui::PopID();
-    const bool selected_tab = i == (clicked >= 0 ? clicked : *current);
-    // A restrained tonal pill keeps navigation legible without the stark white chip of a default theme.
-    if (selected_tab) {
-      draw->AddRectFilled(lo[i], hi[i], ToU32(tokens::kBgControlHover), CapsuleRadius());
-    } else if (hover > 0.f) {
-      draw->AddRectFilled(lo[i], hi[i], ToU32(tokens::Fade(tokens::kTextPrimary, (held[i] ? 0.08f : 0.05f) * hover)), CapsuleRadius());
-    }
-    if (selected_tab) ImGui::PushFont(PanelBoldFont(), ImGui::GetStyle().FontSizeBase);
-    const ImVec2 size = gui::CalcTextSize(shown[i].c_str());
-    const ImVec4 inactive_text = tokens::Mix(tokens::kTextSecondary, tokens::kTextPrimary, hover);
-    const ImVec4 color = tokens::Mix(inactive_text, tokens::kTextPrimary, selection);
-    draw->AddText(gui::GetFont(), gui::GetFontSize(), ImVec2((lo[i].x + hi[i].x - size.x) * 0.5f, (lo[i].y + hi[i].y - size.y) * 0.5f), ToU32(color), shown[i].c_str());
-    if (selected_tab) ImGui::PopFont();
+    if (selected) draw->AddRectFilled(lo[i], hi[i], ToU32(tokens::kBgControl), ControlRadius());
+    HoverFill(draw, lo[i], hi[i], hover * (held[i] ? tokens::kSurfaceActive.w : tokens::kSurfaceHover.w));
+    if (selected) ImGui::PushFont(PanelBoldFont(), ImGui::GetStyle().FontSizeBase);
+    const std::string label = Ellipsize(shown[i].c_str(), hi[i].x - lo[i].x - 2.f * pad);
+    const ImVec4 color = selected ? tokens::kTextPrimary : tokens::Mix(tokens::kTextSecondary, tokens::kTextPrimary, hover);
+    DrawAlignedText(draw, {(lo[i].x + hi[i].x) * 0.5f, (lo[i].y + hi[i].y) * 0.5f}, ToU32(color), label.c_str());
+    if (selected) ImGui::PopFont();
   }
   gui::PopID();
   if (clicked < 0 || clicked == *current) return false;

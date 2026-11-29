@@ -268,13 +268,14 @@ struct StatusView {
 // Empty while the measurement is stale or missing.
 [[nodiscard]] std::string FormatFrameRateLine(uint32_t real_milli, uint32_t output_milli, bool output_estimated, uint64_t age_ms);
 
-// The DLSS / Reflex card's live block, drawn once at the bottom of the card: what the runtime actually
-// holds, as opposed to the choice that asks for it. Each returns an empty string when it has nothing to
-// say, and each is ONE format string (Localize matches whole lines, never a concatenation).
+// The DLSS / Reflex card's status block: observed runtime state and explicitly named preset selections.
+// Each returns an empty string when it has nothing to say, and each is ONE format string
+// (Localize matches whole lines, never a concatenation).
+// Preset names describe the panel's selection, not proof of a backend model change.
 [[nodiscard]] std::string FormatDlssLive(const std::string& mode_name, const std::string& preset_name, uint32_t render_width,
                                         uint32_t render_height, uint32_t output_width, uint32_t output_height);
 [[nodiscard]] std::string FormatRrLive(const std::string& preset_name);
-[[nodiscard]] std::string FormatFgPresetLive(const std::string& preset_name, bool live_switch, bool pending_drain);
+[[nodiscard]] std::string FormatFgPresetLive(const std::string& preset_name, bool pending_drain);
 [[nodiscard]] std::string FormatMultiplierLive(bool dynamic, uint32_t multiplier, bool panel_multiplier, uint32_t panel_choice);
 struct HudInputsFacts {
   bool wanted = false, streamline = false, off_applied = false, refused = false, unsupported = false;
@@ -284,7 +285,8 @@ struct HudInputsFacts {
 };
 [[nodiscard]] std::string FormatHudInputsLive(const HudInputsFacts& facts);
 [[nodiscard]] std::string FormatHudInputsTags(const HudInputsFacts& facts);
-[[nodiscard]] std::string FormatReflexLive(bool known, uint32_t mode, uint32_t fps_cap);
+[[nodiscard]] std::string FormatReflexLive(bool known, uint32_t mode, uint32_t fps_cap, bool software_cap, bool rejected, bool unavailable,
+                                           bool software_before_frame_generation);
 // The XMX mode's own line (src/xmx/): whether Intel's generator is the one producing frames, and
 // why it is not when the mode is on. Empty when the mode is off (the caller does not draw it).
 struct XmxFacts {
@@ -359,7 +361,6 @@ enum class CardStage : uint8_t {
 enum class CardButton : uint8_t {
   NONE,
   RETRY_NOW,  // with the device-removal latch set, the overlay says "Retry now and clear the latch"
-  CLEAR_LATCH,
 };
 struct StatusCard {
   CardStage stage = CardStage::SWITCH;

@@ -10,7 +10,6 @@
 #include "nr/types.hpp"
 #include "sources/look_plan.hpp"
 #include "state/compute_shadow.hpp"
-#include "ui/controls_coalescer.hpp"
 #include "ui/settings.hpp"
 
 namespace uplift::addon {
@@ -76,7 +75,6 @@ struct FrameSettings {
   // At 100 the height follows the width, which is every build before this one.
   bool resolution_asymmetric = false;
   float resolution_scale_y = 100.f;                          // Resolution = Custom: % of the output's height
-  bool resolution_slider_held = false;                       // the Custom slider is being dragged: the work size waits
   color::Upsampling upsampling = color::Upsampling::EDGE_AWARE;
   // Foveated edge scaling (2026-10-21): NR works a grid that keeps the output's centre at full density and thins toward the edges, so the edges cost fewer
   // NR pixels. The shares below are per cent of the output; MakePlanFromShares carries them onto every NR stage's working grid where the warp lands.
@@ -99,7 +97,6 @@ struct FrameSettings {
   struct StageResolution {
     ui::ResolutionMode mode = ui::ResolutionMode::FULL;
     float scale = 100.f;  // Custom: % of the output
-    bool slider_held = false;  // its Custom slider is being dragged: the work size waits for the release
     friend bool operator==(const StageResolution&, const StageResolution&) = default;
   };
   std::array<StageResolution, 2> stage_resolution = {};
@@ -144,21 +141,12 @@ inline std::string_view NoUpliftMvReason(const FrameFacts& facts) {
   return (facts.uplift_mv_lumenite ? "no UPLIFT_MV this frame (Uplift.fx below Lumenite's Kernel)" : "no UPLIFT_MV this frame (Uplift.fx below Launchpad)");
 }
 
-// FrameSettings::look from `settings`, with passes 2..10's `later_controls` (ControlsCoalescer::LaterPasses);
-// the frame time is set per recording.
-[[nodiscard]] sources::LookConfig LookConfigFrom(const ui::Settings& settings,
-                                                 const std::array<std::optional<nr::Controls>, sources::LATER_PASSES>& later_controls);
-
-
-// The FrameSettings one present runs with, for the 64-bit add-on and the helper alike: a function of the settings, the drag, the
-// settings generation and the coalescer's state at `now` (it advances the coalescer, as each present does).
+// The committed settings for a Present, shared by the add-on and helper.
 struct FrameSettingsInputs {
   const ui::Settings* settings = nullptr;
-  ui::DragState drag;
   uint64_t settings_generation = 0u;
 };
-[[nodiscard]] FrameSettings BuildFrameSettings(const FrameSettingsInputs& inputs, ui::ControlsCoalescer* coalescer,
-                                               std::chrono::steady_clock::time_point now);
+[[nodiscard]] FrameSettings BuildFrameSettings(const FrameSettingsInputs& inputs);
 // The FrameFacts a present starts from: the facts the caller observed, and the Present path the FgPresent setting asks for. The add-on and the helper set
 // the rest as they observe or decide it.
 struct FrameFactsInputs {

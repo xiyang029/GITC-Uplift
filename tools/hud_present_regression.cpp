@@ -1,5 +1,6 @@
 #include <Windows.h>
 #include <d3d12.h>
+#include <sl_core_types.h>
 #include <wrl/client.h>
 
 #include <array>
@@ -12,7 +13,6 @@
 
 #include "addon/hud_present_d3d12.hpp"
 #include "addon/device_context.hpp"
-#include "addon/sl_tag_layout.hpp"
 #include "testing/identity_host.hpp"
 
 using Microsoft::WRL::ComPtr;
@@ -26,7 +26,7 @@ void Policy() {
   addon::TakeResult taken;
   taken.frame = addon::HudFrame{};
   auto& h = taken.frame->hudless;
-  h = {.native = 1u, .state = 0u, .lifecycle = addon::sl_layout::VALID_UNTIL_PRESENT, .described = true,
+  h = {.native = 1u, .state = 0u, .lifecycle = sl::eValidUntilPresent, .described = true,
        .width = 1920u, .height = 1080u, .format = 28u, .mips = 1u, .layers = 1u, .samples = 1u};
   taken.frame->opacity = h;
   taken.frame->opacity.native = 2u;
@@ -47,11 +47,11 @@ void Policy() {
   taken.frame->opacity.native = 0u;
   Check(addon::DecideHudFrame(true, taken, facts) == addon::HudReason::NO_OPACITY, "missing opacity was accepted");
   taken.frame->opacity = h;
-  taken.frame->hudless.lifecycle = addon::sl_layout::ONLY_VALID_NOW;
+  taken.frame->hudless.lifecycle = sl::eOnlyValidNow;
   Check(addon::DecideHudFrame(true, taken, facts) == addon::HudReason::LIFECYCLE, "invalid HUD-less lifecycle admitted");
-  taken.frame->hudless.lifecycle = addon::sl_layout::VALID_UNTIL_PRESENT;
+  taken.frame->hudless.lifecycle = sl::eValidUntilPresent;
   taken.frame->opacity = h;
-  taken.frame->opacity.lifecycle = addon::sl_layout::ONLY_VALID_NOW;
+  taken.frame->opacity.lifecycle = sl::eOnlyValidNow;
   Check(addon::DecideHudFrame(true, taken, facts) == addon::HudReason::LIFECYCLE, "expired opacity admitted");
   taken.frame.reset();
   Check(addon::DecideHudFrame(true, taken, facts) == addon::HudReason::NOT_TAGGED, "absent tags admitted");
@@ -178,15 +178,26 @@ void Composer() {
   addon::HudSettle settle;
   const addon::HudPresentD3D12 present = {.composer = &composer, .tags = &tags, .input = &input, .settle = &settle, .use_wanted = true, .early = true,
       .effects_on = true, .technique_expected = true, .frame_generation_active = false};
-  std::array<addon::sl_layout::Resource, 2> tagged;
-  std::array<addon::sl_layout::ResourceTag, 2> resource_tags;
-  for (size_t i = 0; i < tagged.size(); ++i) {
-    tagged[i].native = images[i + 1u].Get();
-    tagged[i].state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    resource_tags[i] = {.base = {.type = addon::sl_layout::RESOURCE_TAG_TYPE}, .resource = &tagged[i],
-        .type = i == 0u ? addon::sl_layout::HUDLESS_COLOR : addon::sl_layout::UI_ALPHA, .lifecycle = addon::sl_layout::VALID_UNTIL_PRESENT};
-  }
+  std::array tagged = {
+      sl::Resource{sl::ResourceType::eTex2d, images[1].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE},
+      sl::Resource{sl::ResourceType::eTex2d, images[2].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE},
+  };
+  const std::array resource_tags = {
+      sl::ResourceTag{&tagged[0], sl::kBufferTypeHUDLessColor, sl::eValidUntilPresent},
+      sl::ResourceTag{&tagged[1], sl::kBufferTypeUIAlpha, sl::eValidUntilPresent},
+  };
   addon::HudBegun begun;
+  const sl::ViewportHandle viewport{42u};
+  struct TestFrameToken final : sl::FrameToken { operator uint32_t() const override { return 1u; } };
+  const TestFrameToken frame_token;
+  tags.RecordForFrame(nullptr, &viewport, resource_tags.data(), static_cast<uint32_t>(resource_tags.size()));
+  Check(!tags.Take().frame, "a null frame token recorded HUD tags");
+  tags.RecordForFrame(&frame_token, &viewport, resource_tags.data(), static_cast<uint32_t>(resource_tags.size()));
+  {
+    const auto typed = tags.Take();
+    Check(typed.frame && typed.frame->viewport == 42u && typed.frame->opacity.native != 0u,
+          "SDK viewport, frame token, or resource tag was not read correctly");
+  }
   tags.Record(nullptr, resource_tags.data(), static_cast<uint32_t>(resource_tags.size()));
   const auto counted = tags.Totals();
   Check(counted.last_hudless_ms != 0u && counted.last_opacity_ms != 0u, "non-empty tags were not marked recent");
@@ -233,9 +244,7 @@ void Composer() {
   Hr(allocators[0]->Reset());
   Hr(lists[0]->Reset(allocators[0].Get(), nullptr));
   tags.Clear();
-  addon::sl_layout::ResourceTag hudless_tag = {.base = {.type = addon::sl_layout::RESOURCE_TAG_TYPE}, .resource = &tagged[0],
-      .type = addon::sl_layout::HUDLESS_COLOR, .lifecycle = addon::sl_layout::VALID_UNTIL_PRESENT};
-  tags.Record(nullptr, &hudless_tag, 1u);
+  tags.Record(nullptr, resource_tags.data(), 1u);
   Check(tags.Totals().last_hudless_ms != 0u && tags.Totals().last_opacity_ms == 0u, "HUD-less-only tag accounting retained opacity freshness");
   begun = addon::BeginHudD3D12(present, lists[0].Get(), images[0].Get(), addon::HUD_SETTLE_PRESENTS + 1u);
   Check(begun.n == nullptr && begun.reason == addon::HudReason::NO_OPACITY, "D3D12 composer accepted missing opacity");
