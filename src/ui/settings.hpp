@@ -160,8 +160,8 @@ enum class NativeNrMode : uint8_t {
   REPLACE,     // run Uplift at the native NR call site and skip it on success
 };
 
-[[nodiscard]] constexpr bool UsesNativeNrGameList(NativeNrMode mode) {
-  return mode == NativeNrMode::AFTER || mode == NativeNrMode::REPLACE;
+[[nodiscard]] constexpr bool UsesNativeNrRouting(NativeNrMode mode) {
+  return mode != NativeNrMode::OFF;
 }
 
 enum class ForeignNrMode : uint32_t {

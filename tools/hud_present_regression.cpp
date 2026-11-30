@@ -31,31 +31,57 @@ void Policy() {
   taken.frame->opacity = h;
   taken.frame->opacity.native = 2u;
   const addon::HudFrameFacts facts = {.width = 1920u, .height = 1080u, .format = 28u, .api = addon::TagApi::D3D12, .early = true};
-  Check(addon::DecideHudFrame(true, taken, facts) == addon::HudReason::USABLE, "valid Present tags need FG evidence");
-  Check(addon::DecideHudFrame(false, taken, facts) == addon::HudReason::CORRECTION_OFF, "Off used the HUD-less image");
+  Check(addon::DecideHudFrame(true, true, taken, facts) == addon::HudReason::USABLE, "valid Before FG tags rejected");
+  Check(addon::DecideHudFrame(true, false, taken, facts) == addon::HudReason::NOT_READ, "HUD-less corrected without an FG read");
+  Check(addon::DecideHudFrame(false, true, taken, facts) == addon::HudReason::CORRECTION_OFF, "Off used the HUD-less image");
   auto unsafe = facts;
   unsafe.effects_on = true;
-  Check(addon::DecideHudFrame(true, taken, unsafe) == addon::HudReason::EFFECTS_ON, "effects after NR admitted");
+  Check(addon::DecideHudFrame(true, true, taken, unsafe) == addon::HudReason::EFFECTS_ON, "effects after NR admitted");
   unsafe = facts;
   unsafe.technique_expected = true;
-  Check(addon::DecideHudFrame(true, taken, unsafe) == addon::HudReason::EFFECTS_ON, "technique after NR admitted");
-  unsafe.effects_on = true;
-  unsafe.frame_generation_active = false;
-  Check(addon::DecideHudFrame(true, taken, unsafe) == addon::HudReason::USABLE, "FG-off effects and technique rejected HUD-less inputs");
-  unsafe.technique_expected = false;
-  Check(addon::DecideHudFrame(true, taken, unsafe) == addon::HudReason::USABLE, "FG-off effects rejected HUD-less inputs");
+  Check(addon::DecideHudFrame(true, true, taken, unsafe) == addon::HudReason::EFFECTS_ON, "technique after NR admitted");
   taken.frame->opacity.native = 0u;
-  Check(addon::DecideHudFrame(true, taken, facts) == addon::HudReason::NO_OPACITY, "missing opacity was accepted");
+  Check(addon::DecideHudFrame(true, true, taken, facts) == addon::HudReason::NO_OPACITY, "missing opacity was accepted");
   taken.frame->opacity = h;
   taken.frame->hudless.lifecycle = sl::eOnlyValidNow;
-  Check(addon::DecideHudFrame(true, taken, facts) == addon::HudReason::LIFECYCLE, "invalid HUD-less lifecycle admitted");
+  Check(addon::DecideHudFrame(true, true, taken, facts) == addon::HudReason::LIFECYCLE, "invalid HUD-less lifecycle admitted");
   taken.frame->hudless.lifecycle = sl::eValidUntilPresent;
   taken.frame->opacity = h;
   taken.frame->opacity.lifecycle = sl::eOnlyValidNow;
-  Check(addon::DecideHudFrame(true, taken, facts) == addon::HudReason::LIFECYCLE, "expired opacity admitted");
+  Check(addon::DecideHudFrame(true, true, taken, facts) == addon::HudReason::LIFECYCLE, "expired opacity admitted");
   taken.frame.reset();
-  Check(addon::DecideHudFrame(true, taken, facts) == addon::HudReason::NOT_TAGGED, "absent tags admitted");
-  std::cout << "PASS Present policy without FG, missing/expired inputs and effect timing\n";
+  Check(addon::DecideHudFrame(true, true, taken, facts) == addon::HudReason::NOT_TAGGED, "absent tags admitted");
+  std::cout << "PASS Before FG policy, missing/expired inputs and effect timing\n";
+}
+
+void DropoutPolicy() {
+  using addon::HudReason;
+  const auto t = std::chrono::steady_clock::time_point{};
+  addon::HudSettle settle;
+  const auto settle_again = [&] {
+    for (uint32_t i = 1u; i < addon::HUD_SETTLE_PRESENTS; ++i) {
+      Check(settle.Check(HudReason::USABLE) == HudReason::SETTLING, "correction resumed before tags settled");
+    }
+    Check(settle.Check(HudReason::USABLE) == HudReason::USABLE, "correction failed to settle");
+  };
+  settle_again();
+  Check(settle.Check(HudReason::NO_FREE_IMAGE) == HudReason::NO_FREE_IMAGE, "first drop reason lost");
+  Check(!settle.OnDropout(HudReason::NO_FREE_IMAGE, t), "an isolated drop prevented the first retry");
+  settle_again();
+  // NOT_READ is a design-time no-use, not a lost correction: it must not touch the retry budget or the drop history.
+  Check(!addon::IsHudDropoutReason(HudReason::NOT_READ), "not-reading FG was misclassified");
+  Check(addon::IsHudDropoutReason(HudReason::NO_FREE_IMAGE), "a real dropout was misclassified");
+  Check(!settle.OnDropout(HudReason::NOT_READ, t + std::chrono::seconds(1)), "not-reading FG consumed the dropout retry");
+  Check(!settle.OnDropout(HudReason::NO_FREE_IMAGE, t + std::chrono::seconds(3)), "a stable interval did not allow another isolated retry");
+  settle_again();
+  Check(settle.OnDropout(HudReason::NO_FREE_IMAGE, t + std::chrono::milliseconds(3050)), "repeated drop did not pause correction");
+  for (uint32_t i = 0u; i < 3u * addon::HUD_SETTLE_PRESENTS; ++i) {
+    Check(settle.Check(HudReason::USABLE) == HudReason::UNSTABLE, "valid tags restarted paused correction");
+  }
+  settle.Reset();
+  settle_again();
+  Check(!settle.OnDropout(HudReason::NO_FREE_IMAGE, t + std::chrono::seconds(4)), "reset left old drop history");
+  std::cout << "PASS HUD-less isolated retry, repeated-dropout fallback and explicit reset\n";
 }
 
 void Barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* image, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
@@ -83,19 +109,11 @@ void PresentTrigger(ID3D12Device* device, ID3D12CommandQueue* queue) {
   Check(begin(false) == addon::TriggerPoint::NONE, "normal effects no longer defer NR");
   Check(context->OnBeginEffects(true) == addon::TriggerPoint::PRESENT, "normal begin-effects trigger lost");
   context->EndFrame();
-  facts.hudless_present = true;
-  for (const bool marker : {false, true}) {
-    Check(begin(marker) == addon::TriggerPoint::PRESENT, "HUD-less NR deferred beyond the composer's Present lifetime");
-    Check(context->OnBeginEffects(true) == addon::TriggerPoint::NONE, "HUD-less NR ran twice at begin-effects");
-    Check(context->OnTechnique(true) == addon::TriggerPoint::NONE, "HUD-less NR ran twice at the technique");
-    context->EndFrame();
-  }
-  facts.hudless_present = false;
-  Check(begin(true) == addon::TriggerPoint::NONE, "leaving HUD-less mode lost the technique placement");
-  Check(context->OnTechnique(true) == addon::TriggerPoint::MARKER, "normal technique did not resume");
+  Check(begin(true) == addon::TriggerPoint::NONE, "Present did not wait for the technique");
+  Check(context->OnTechnique(true) == addon::TriggerPoint::MARKER, "normal technique trigger lost");
   context->EndFrame();
   context->Teardown();
-  std::cout << "PASS HUD-less Present timing with active effects, marker and return to ordinary placement\n";
+  std::cout << "PASS ordinary Present timing with active effects and marker\n";
 }
 
 void Composer() {
@@ -174,10 +192,10 @@ void Composer() {
   tags.SetApi(addon::TagApi::D3D12);
   tags.SetStoring(true);
   addon::FgInput input;
-  Check(!input.FrameGenerationReads(std::chrono::steady_clock::now()), "test unexpectedly has FG reads");
+  const auto now = std::chrono::steady_clock::now();
+  Check(!input.FrameGenerationReads(now), "test unexpectedly has FG reads");
   addon::HudSettle settle;
-  const addon::HudPresentD3D12 present = {.composer = &composer, .tags = &tags, .input = &input, .settle = &settle, .use_wanted = true, .early = true,
-      .effects_on = true, .technique_expected = true, .frame_generation_active = false};
+  const addon::HudPresentD3D12 present = {.composer = &composer, .tags = &tags, .input = &input, .settle = &settle, .use_wanted = true, .early = true};
   std::array tagged = {
       sl::Resource{sl::ResourceType::eTex2d, images[1].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE},
       sl::Resource{sl::ResourceType::eTex2d, images[2].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE},
@@ -201,13 +219,22 @@ void Composer() {
   tags.Record(nullptr, resource_tags.data(), static_cast<uint32_t>(resource_tags.size()));
   const auto counted = tags.Totals();
   Check(counted.last_hudless_ms != 0u && counted.last_opacity_ms != 0u, "non-empty tags were not marked recent");
+  begun = addon::BeginHudD3D12(present, lists[0].Get(), images[0].Get(), 0u, now);
+  Check(begun.n == nullptr && begun.reason == addon::HudReason::NOT_READ, "captured tags triggered correction without FG");
+  const auto consumed_without_fg = tags.Totals();
+  Check(consumed_without_fg.last_hudless_ms == counted.last_hudless_ms && consumed_without_fg.last_opacity_ms == counted.last_opacity_ms,
+        "HUD inputs lost freshness when correction did not run");
   tags.Clear();
   Check(tags.Totals().last_hudless_ms == 0u && tags.Totals().last_opacity_ms == 0u
         && tags.Totals().hudless == counted.hudless, "clearing tags retained freshness or lost lifetime counts");
+  const addon::ImageKey back_buffer = {.device = reinterpret_cast<uint64_t>(device.Get()), .image = reinterpret_cast<uint64_t>(images[0].Get())};
+  input.Note(back_buffer, now);
+  static_cast<void>(input.Decide(back_buffer, reinterpret_cast<uint64_t>(images[1].Get()), reinterpret_cast<uint64_t>(images[2].Get()), true, now));
+  Check(input.FrameGenerationReads(now), "simulated FG read was not observed");
   for (uint32_t frame = 1u; frame <= addon::HUD_SETTLE_PRESENTS; ++frame) {
     tags.Record(nullptr, resource_tags.data(), static_cast<uint32_t>(resource_tags.size()));
-    begun = addon::BeginHudD3D12(present, lists[0].Get(), images[0].Get(), frame);
-    Check(frame == addon::HUD_SETTLE_PRESENTS ? begun.n != nullptr : begun.reason == addon::HudReason::SETTLING, "FG-off tags did not settle");
+    begun = addon::BeginHudD3D12(present, lists[0].Get(), images[0].Get(), frame, now);
+    Check(frame == addon::HUD_SETTLE_PRESENTS ? begun.n != nullptr : begun.reason == addon::HudReason::SETTLING, "Before FG tags did not settle");
     const auto consumed = tags.Totals();
     Check(consumed.last_hudless_ms != 0u && consumed.last_opacity_ms != 0u, "consuming valid HUD inputs erased their arrival timestamps");
   }
@@ -246,13 +273,20 @@ void Composer() {
   tags.Clear();
   tags.Record(nullptr, resource_tags.data(), 1u);
   Check(tags.Totals().last_hudless_ms != 0u && tags.Totals().last_opacity_ms == 0u, "HUD-less-only tag accounting retained opacity freshness");
-  begun = addon::BeginHudD3D12(present, lists[0].Get(), images[0].Get(), addon::HUD_SETTLE_PRESENTS + 1u);
+  begun = addon::BeginHudD3D12(present, lists[0].Get(), images[0].Get(), addon::HUD_SETTLE_PRESENTS + 1u, now);
   Check(begun.n == nullptr && begun.reason == addon::HudReason::NO_OPACITY, "D3D12 composer accepted missing opacity");
+  Check(!settle.OnDropout(begun.reason, now), "first D3D12 dropout did not allow retry");
+  for (uint32_t i = 0u; i < addon::HUD_SETTLE_PRESENTS; ++i) static_cast<void>(settle.Check(addon::HudReason::USABLE));
+  Check(settle.OnDropout(begun.reason, now + std::chrono::milliseconds(60)), "repeated D3D12 dropout did not pause correction");
+  tags.Record(nullptr, resource_tags.data(), static_cast<uint32_t>(resource_tags.size()));
+  begun = addon::BeginHudD3D12(present, lists[0].Get(), images[0].Get(), addon::HUD_SETTLE_PRESENTS + 2u, now);
+  Check(begun.n == nullptr && begun.reason == addon::HudReason::UNSTABLE, "D3D12 used new tags while correction was paused");
+  Check(tags.Totals().last_hudless_ms != 0u && tags.Totals().last_opacity_ms != 0u, "pausing correction disabled tag diagnostics");
   Hr(lists[0]->Close());
   tags.Record(nullptr, resource_tags.data(), static_cast<uint32_t>(resource_tags.size()));
   tags.SetStoring(false);
   Check(!tags.Take().frame, "turning correction off retained tags");
-  std::cout << "PASS D3D12 FG-off tags, settle, command-list rotation, opacity composition and missing-opacity rejection\n";
+  std::cout << "PASS D3D12 tag freshness without FG, Before FG opacity composition and missing-opacity rejection\n";
 
   // The overlay reads Status after BeginFrame, following the native-NR evaluate on the game list.
   for (const auto placement_source : {ui::PlacementSource::AUTO, ui::PlacementSource::DLSS, ui::PlacementSource::PRESENT}) {
@@ -349,6 +383,6 @@ void Composer() {
 }  // namespace
 
 int main() {
-  try { Policy(); Composer(); return 0; }
+  try { Policy(); DropoutPolicy(); Composer(); return 0; }
   catch (const std::exception& error) { std::cerr << "FAIL " << error.what() << '\n'; return 1; }
 }

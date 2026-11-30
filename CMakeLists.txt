@@ -16,6 +16,12 @@ elseif(UPLIFT_ARCH STREQUAL "x64" AND NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "UPLIFT_ARCH=x64 needs the x64 tools (vcvars64)")
 endif()
 
+# XMX publishes STL-backed model data to the release XeFG runtime. Keep its
+# container layout in Debug too, across all C++ objects that link together.
+if(MSVC AND UPLIFT_ARCH STREQUAL "x64")
+  add_compile_definitions("$<$<AND:$<CONFIG:Debug>,$<COMPILE_LANGUAGE:CXX>>:_ITERATOR_DEBUG_LEVEL=0>")
+endif()
+
 # The tests, their helpers (src/testing) and the experiment tools are built only where they exist: the public source tree is the
 # add-on alone, built by this same file.
 set(UPLIFT_WITH_TESTS OFF)

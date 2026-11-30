@@ -235,15 +235,14 @@ void NgxBridge::BeforeEvaluate(ngx_hooks::EvaluateCall* call) {
         native_nr && ngx_hooks::KindOf(native_nr->feature) == ngx_hooks::FeatureKind::NEURAL_RENDERING) {
       if (call->parameters != nullptr) {
         ProbeNativeNr(call, *native_nr);
-        call->native_nr_controls = routing_.NativeNrParameterOverrides();
-        if (call->list != nullptr && !call->native_nr_controls) {
-          const auto frame = ngx_hooks::CaptureNativeNrFrame(*call->parameters, call->handle, *native_nr);
-          if (routing_.BeforeNativeNrEvaluate(call->list, frame, native_nr->device)) {
+        const auto frame = ngx_hooks::CaptureNativeNrFrame(*call->parameters, call->handle, *native_nr);
+        if (ngx_hooks::NativeNrEnabled(frame)) {
+          call->native_nr_controls = routing_.NativeNrParameterOverrides();
+          if (call->list != nullptr && routing_.BeforeNativeNrEvaluate(call->list, frame, native_nr->device)) {
             call->skip_original = true;
             return;
           }
-        } else if (call->list == nullptr) {
-          routing_.NoteNativeNrHookBypass(native_nr->device, native_nr->serial, nullptr, "no command list");
+          if (call->list == nullptr) routing_.NoteNativeNrHookBypass(native_nr->device, native_nr->serial, nullptr, "no command list");
         }
       } else {
         routing_.NoteNativeNrHookBypass(native_nr->device, native_nr->serial, call->list, "no parameters");
@@ -368,7 +367,7 @@ void NgxBridge::AfterEvaluate(ngx_hooks::NgxApi api, ID3D12GraphicsCommandList* 
       const void* const device = tracked_device != nullptr ? tracked_device : record->device;
       if (device == nullptr) return;
       const ngx_hooks::DlssFrame frame = ngx_hooks::CaptureNativeNrFrame(*parameters, handle, *record);
-      if (frame.native_nr && frame.native_nr->enabled) routing_.OnNativeNrEvaluate(device, tracked_device != nullptr ? list : nullptr, frame);
+      if (ngx_hooks::NativeNrEnabled(frame)) routing_.OnNativeNrEvaluate(device, tracked_device != nullptr ? list : nullptr, frame);
       return;
     }
     if (ngx_hooks::KindOf(record->feature) != ngx_hooks::FeatureKind::UPSCALER) {

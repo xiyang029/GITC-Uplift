@@ -7,7 +7,9 @@
 
 namespace uplift::addon {
 
-enum class NativeNrPath : uint8_t { AFTER, REPLACE, DISABLED_FALLBACK };
+enum class NativeNrPath : uint8_t { AFTER, REPLACE };
+// Where this frame's one NR pass belongs. A Present fallback implies a reservation; a bare reservation stays at DLSS.
+enum class NativeNrRoute : uint8_t { NORMAL, AFTER_DLSS, PRESENT };
 
 // Scoped to one Present interval. Failed or disabled native calls alone never claim the image.
 struct NativeNrFrame {
@@ -32,14 +34,18 @@ struct NativeNrFrame {
     // One Uplift temporal chain per primary frame, irrespective of the number of native evaluations.
     return !native_applied && !GameOwns(output) && !ordinary_dlss_applied;
   }
-  [[nodiscard]] bool ReservesGameListRoute(bool native_mode, bool live) const {
-    return NativeOwns() || (native_mode && (live || deferred_to_native));
+  [[nodiscard]] bool ReservesGameListRoute() const {
+    return NativeOwns() || deferred_to_native;
   }
-  [[nodiscard]] bool NeedsPresentFallback(bool native_mode, bool live) const {
-    return ReservesGameListRoute(native_mode, live) && !NativeOwns() && !ordinary_dlss_applied;
+  [[nodiscard]] bool NeedsPresentFallback() const {
+    return deferred_to_native && !NativeOwns() && !ordinary_dlss_applied;
   }
-  [[nodiscard]] bool DeferOrdinaryDlss(bool native_mode, bool live) {
-    if (!ReservesGameListRoute(native_mode, live)) return false;
+  [[nodiscard]] NativeNrRoute Route() const {
+    if (NeedsPresentFallback()) return NativeNrRoute::PRESENT;
+    return ReservesGameListRoute() ? NativeNrRoute::AFTER_DLSS : NativeNrRoute::NORMAL;
+  }
+  [[nodiscard]] bool DeferOrdinaryDlss(bool expect_native) {
+    if (!expect_native && !ReservesGameListRoute()) return false;
     deferred_to_native = true;
     return true;
   }

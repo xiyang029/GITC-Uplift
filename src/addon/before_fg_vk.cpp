@@ -166,13 +166,12 @@ void BeforeFgVk::BeginHud(const HudPresentVk& hud, VkQueue queue, const VkPresen
   if (hud.input == nullptr || hud.settle == nullptr) return;
   const HudFrameFacts facts = {.width = chain.size.width, .height = chain.size.height, .format = static_cast<uint32_t>(chain.vk_format),
                                .api = TagApi::VULKAN};
-  hud_.reason = DecideHudFrame(true, taken, facts);
+  hud_.reason = DecideHudFrame(true, hud.input->FrameGenerationReads(hud.now), taken, facts);
   NoteHudFormats(hud_.reason, taken, facts);
-  const bool admitted = hud.settle->Admit(hud_.reason);
-  if (IsHudFrameUsable(hud_.reason) && !admitted) hud_.reason = HudReason::SETTLING;
-  color::HudComposerVk* const composer = (IsHudFrameUsable(hud_.reason) ? ComposerFor(chain) : nullptr);
+  hud_.reason = hud.settle->Check(hud_.reason);
+  color::HudComposerVk* const composer = (hud_.reason == HudReason::USABLE ? ComposerFor(chain) : nullptr);
   if (composer != nullptr) composer->Retire(hud.input->Presents());
-  if (!IsHudFrameUsable(hud_.reason)) return;
+  if (hud_.reason != HudReason::USABLE) return;
   const auto& tagged = *taken.frame;
   const color::HudComposerVk::Inputs inputs = {
       .back_buffer = frame->image.image, .format = chain.vk_format, .size = {chain.size.width, chain.size.height},
@@ -183,8 +182,7 @@ void BeforeFgVk::BeginHud(const HudPresentVk& hud, VkQueue queue, const VkPresen
   const std::span<const VkSemaphore> waits = {app.pWaitSemaphores, app.waitSemaphoreCount};
   const auto begun = (composer != nullptr ? composer->Begin(queue, waits, inputs, hud.input->Presents()) : std::nullopt);
   if (!begun) {
-    hud_.reason = HudReason::NO_FREE_IMAGE;
-    static_cast<void>(hud.settle->Admit(hud_.reason));  // the next use waits out the settle count again
+    hud_.reason = hud.settle->Check(HudReason::NO_FREE_IMAGE);
     return;
   }
   frame->record_image = {.image = begun->image, .size = chain.size, .format = chain.format, .copy_dest = true};

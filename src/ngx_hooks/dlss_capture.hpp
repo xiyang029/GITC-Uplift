@@ -52,6 +52,14 @@ struct DlssFrame {
   std::optional<NativeNrInputs> native_nr;
 };
 
+// An absent NativeNrInputs means this is not a game-owned NR call; a present one carrying ENABLED=false is a call the game disabled.
+[[nodiscard]] inline bool NativeNrEnabled(const DlssFrame& frame) noexcept {
+  return frame.native_nr.has_value() && frame.native_nr->enabled;
+}
+[[nodiscard]] inline bool NativeNrDisabled(const DlssFrame& frame) noexcept {
+  return frame.native_nr.has_value() && !frame.native_nr->enabled;
+}
+
 [[nodiscard]] DlssFrame CaptureDlssFrame(const NVSDK_NGX_Parameter& parameters, const NVSDK_NGX_Handle* handle,
                                          const FeatureRecord& record);
 // Capture a D3D12 game-owned DLSS-NR evaluate from its DLSSNR.* resource namespace.

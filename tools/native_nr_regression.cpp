@@ -55,17 +55,15 @@ void NativeModes() {
     Check(controls.has_value() == (enabled && parameter_only), "native parameter override ignored the master switch");
     if (controls) Check(*controls == nr::Controls{.intensity = .4f, .local_tone = .3f, .local_structure = .2f,
         .auto_mask = false, .skin_structure = .1f, .style = 2u}, "native parameter controls changed");
-    Check(ui::ToSessionOptions(settings).enabled == (enabled && !parameter_only),
-          "parameter-only mode stacked an Uplift session");
+    Check(ui::ToSessionOptions(settings).enabled == enabled, "native mode overrode the master switch for fallback");
     const auto frame = addon::BuildFrameSettings({.settings = &settings});
     Check(frame.native_nr_mode == settings.native_nr_mode, "frame settings lost the selected native NR mode");
-    Check(frame.session.enabled == (enabled && !parameter_only),
-          "frame/helper settings re-enabled extra Uplift NR");
+    Check(frame.session.enabled == enabled, "frame settings lost the ordinary fallback session");
   }
   for (size_t previous = 0u; previous < keys.size(); ++previous) for (size_t next = 0u; next < keys.size(); ++next) {
     ui::Settings settings; settings.enabled = true; apply(settings, previous, true); apply(settings, next, true);
     Check(selected(settings) == 1u && ui::FindSetting(keys[next])->get(settings) == 1.0, "native NR modes were not mutually exclusive");
-    Check(ui::ToSessionOptions(settings).enabled == (next == 1u || next == 2u), "exclusive mode selected the wrong Uplift session state");
+    Check(ui::ToSessionOptions(settings).enabled, "native mode disabled the ordinary fallback session");
     Check(ui::NativeNrParameterOverrides(settings).has_value() == (next == 0u), "non-parameter mode retained native parameter overrides");
     apply(settings, (next + 1u) % keys.size(), false);
     Check(ui::FindSetting(keys[next])->get(settings) == 1.0, "clearing an inactive key cleared the selected native NR mode");
@@ -89,8 +87,7 @@ void NativeModes() {
     Check(selected(settings) == 1u, "persisted native NR modes could stack");
     const size_t expected = (store.modes & 4u) ? 2u : (store.modes & 2u) ? 1u : 0u;
     Check(ui::FindSetting(keys[expected])->get(settings) == 1.0, "config mode conflict did not follow schema order");
-    Check(ui::ToSessionOptions(settings).enabled == (expected == 1u || expected == 2u),
-          "loaded native mode selected the wrong Uplift session state");
+    Check(ui::ToSessionOptions(settings).enabled, "loaded native mode disabled the ordinary fallback session");
     Check(ui::NativeNrParameterOverrides(settings).has_value() == (expected == 0u),
           "loaded native parameter override did not select the merged mode");
   }
@@ -192,12 +189,6 @@ void CaptureAndPolicy(Gpu& gpu) {
   ready = original; ready.color_region.width = 639u; Check(!addon::NativeNrInputsReady(&tracked, &ready, &reason), "mismatched active extents admitted");
   ready = original; ready.native_nr->enabled = false;
   Check(!addon::NativeNrInputsReady(&tracked, &ready, &reason), "disabled native NR admitted by ordinary replacement");
-  constexpr auto fallback = addon::NativeNrInputPolicy::DISABLED_FALLBACK;
-  Check(addon::NativeNrInputsReady(&tracked, &ready, &reason, fallback), "valid disabled fallback rejected");
-  auto wrong_extent = ready; --wrong_extent.color_region.width;
-  Check(!addon::NativeNrInputsReady(&tracked, &wrong_extent, &reason, fallback), "disabled fallback accepted mismatched extents");
-  auto enabled = original;
-  Check(!addon::NativeNrInputsReady(&tracked, &enabled, &reason, fallback), "disabled fallback admitted an enabled call");
   ready = original; ready.output = no_uav.Get(); ready.output_region = ready.color_region;
   Check(!addon::NativeNrInputsReady(&tracked, &ready, &reason), "Output without UAV capability admitted");
   ready = original; ready.color = output.Get(); ready.color_region = ready.output_region;
@@ -333,14 +324,15 @@ void PresetRestoreRetry() {
 
 void FrameReservation() {
   addon::NativeNrFrame frame;
-  Check(!frame.DeferOrdinaryDlss(false, true), "parameter mode reserved an ordinary DLSS frame");
-  Check(frame.DeferOrdinaryDlss(true, true) && frame.NeedsPresentFallback(true, false),
-        "releasing the handle lost the fallback after ordinary DLSS had deferred");
-  Check(frame.Close().NeedsPresentFallback(true, false) && !frame.NeedsPresentFallback(true, false),
+  Check(!frame.DeferOrdinaryDlss(false), "idle native NR reserved an ordinary DLSS frame");
+  Check(frame.DeferOrdinaryDlss(true) && frame.NeedsPresentFallback() && frame.Route() == addon::NativeNrRoute::PRESENT,
+        "ordinary DLSS deferral lost the Present fallback");
+  Check(frame.Close().NeedsPresentFallback() && !frame.NeedsPresentFallback(),
         "a deferred evaluate leaked past its Present boundary");
+  Check(frame.Route() == addon::NativeNrRoute::NORMAL, "a closed frame still reserved a route");
   frame.ordinary_dlss_applied = true;
   int first_output = 0, second_output = 0;
-  Check(!frame.CanApplyNative(&first_output) && !frame.NeedsPresentFallback(true, true),
+  Check(!frame.CanApplyNative(&first_output) && !frame.NeedsPresentFallback(),
         "a late native handle could run NR again after ordinary DLSS had applied it");
   (void)frame.Close();
   for (const bool reverse : {false, true}) {
@@ -349,11 +341,12 @@ void FrameReservation() {
     frame.MarkGameOutput(other);
     Check(frame.CanApplyNative(main) && !frame.CanApplyNative(other), "successful original call claimed another output");
     frame.MarkGameOutput(main);
+    Check(frame.Route() == addon::NativeNrRoute::AFTER_DLSS, "a native game output did not reserve the DLSS route");
     Check(!frame.CanApplyNative(main) && frame.Close().GameOwns(main), "same-output duplicate escaped ownership");
   }
 }
 
-void DisabledFallbackAndOwnership(Gpu& gpu) {
+void NativeFallbackAndOwnership(Gpu& gpu) {
   auto fake = std::make_unique<Runtime>();
   Runtime* const runtime = fake.get();
   std::string error;
@@ -385,12 +378,12 @@ void DisabledFallbackAndOwnership(Gpu& gpu) {
   addon::FrameSettings settings;
   settings.session.enabled = true;
   settings.session.pass_count = 2u;
-  settings.source = ui::PlacementSource::DLSS;
-  settings.native_nr_mode = ui::NativeNrMode::AFTER;
+  settings.source = ui::PlacementSource::PRESENT;
+  settings.native_nr_mode = ui::NativeNrMode::REPLACE;
   settings.encoding = color::Encoding::SRGB;
   const addon::FrameFacts facts = {.game_facing_present = true, .effects_on = true, .split_capable = true};
   const auto now = [] { return std::chrono::steady_clock::now(); };
-  const auto begin = [&] { return context->BeginFrame(gpu.queue.Get(), settings, facts, {.resource = backbuffer.Get()}, true, now()); };
+  const auto begin = [&](bool marker = false) { return context->BeginFrame(gpu.queue.Get(), settings, facts, {.resource = backbuffer.Get()}, marker, now()); };
   const auto submit = [&] {
     gpu.Submit();
     context->SubmitTokens(host.tokens, gpu.queue.Get(), GetCurrentThreadId(), now());
@@ -400,56 +393,62 @@ void DisabledFallbackAndOwnership(Gpu& gpu) {
   };
   const auto check_present = [&] {
     const auto point = begin();
-    Check(point == addon::TriggerPoint::PRESENT && context->FrameReady(), "live-but-idle/failed native NR did not arm Present");
+    Check(point == addon::TriggerPoint::PRESENT && context->FrameReady(), "inactive/failed native NR did not arm Present");
     const auto status = context->Status();
     Check(status.group_count == 1u && status.groups[0].stage == addon::Stage::PRESENT && status.groups[0].count == 2u,
           "Present fallback did not configure the full Session chain");
-    Check(context->OnBeginEffects(true) == addon::TriggerPoint::NONE && context->OnTechnique(true) == addon::TriggerPoint::NONE,
+    Check(context->OnBeginEffects(false) == addon::TriggerPoint::NONE && context->OnTechnique(true) == addon::TriggerPoint::NONE,
           "native fallback also armed an effects trigger");
     return point;
   };
-  context->SetNativeNrFeatureLive(true);
   for (unsigned i = 0u; i < 1000u && context->NrState() != nr::SessionState::ACTIVE; ++i) { begin(); Sleep(1u); }
   Check(context->NrState() == nr::SessionState::ACTIVE, "native routing runtime did not load");
-  const auto idle = context->Run(&host, D3D12_RESOURCE_STATE_PRESENT, check_present());
-  Check(idle.nr_applied && idle.passes_run == 2u, "live idle handle blocked ordinary Present NR");
-  submit();
   addon::ListState tracked;
   ngx_hooks::DlssFrame frame = {.color = color.Get(), .output = output.Get(), .color_region = {16u, 12u, 640u, 360u},
                                 .output_region = {8u, 4u, 640u, 360u}};
   frame.native_nr.emplace().enabled = false;
-  const auto fallback = [&](ngx_hooks::DlssFrame input) {
-    Check(addon::NativeNrInputsReady(&tracked, &input, nullptr, addon::NativeNrInputPolicy::DISABLED_FALLBACK), "disabled inputs rejected");
-    return context->OnNativeNrEvaluate(input, host, now(), addon::NativeNrPath::DISABLED_FALLBACK);
+  for (const auto mode : {ui::NativeNrMode::PARAMETERS, ui::NativeNrMode::AFTER, ui::NativeNrMode::REPLACE}) {
+    settings.native_nr_mode = mode;
+    begin();
+    context->MarkNativeNrPassthrough(frame);
+    const auto idle = context->Run(&host, D3D12_RESOURCE_STATE_PRESENT, check_present());
+    Check(idle.nr_applied && idle.passes_run == 2u, "disabled native call blocked ordinary Uplift NR");
+    submit();
+    frame.native_nr->enabled = true;
+    context->MarkNativeNrPassthrough(frame);
+    Check(begin() == addon::TriggerPoint::NONE && !context->FrameReady(), "ordinary NR stacked on an active native frame");
+    check_present();
+    frame.native_nr->enabled = false;
+  }
+  frame.native_nr->enabled = true;
+  const auto replace = [&](ngx_hooks::DlssFrame input) {
+    context->NoteNativeNrSite();
+    if (!addon::NativeNrInputsReady(&tracked, &input, nullptr)) return sources::PipelineResult{};
+    return context->OnNativeNrEvaluate(input, host, now(), addon::NativeNrPath::REPLACE);
   };
   runtime->fail = true;
-  Check(!fallback(frame).nr_applied, "failed fallback would skip the original call");
+  Check(!replace(frame).nr_applied, "failed replacement would skip the original call");
   auto read = gpu.Readback(output.Get(), UAV); submit();
-  Check(read.At<uint32_t>(8u, 4u) == 0xffb0b0b0u, "failed disabled fallback modified Output");
+  Check(read.At<uint32_t>(8u, 4u) == 0xffb0b0b0u, "failed replacement modified Output");
   runtime->fail = false;
-  // The original failed (or remained disabled) and the handle was released before Present.
-  context->NoteNativeNrSite();
-  context->SetNativeNrFeatureLive(false);
+  // A failed replacement with no successful original still allows Uplift at Present.
   check_present();
-  context->SetNativeNrFeatureLive(true);
-  const auto ran = fallback(frame);
-  Check(ran.nr_applied && ran.passes_run == 2u, "disabled distinct Color→Output fallback did not apply the full native slice");
+  const auto ran = replace(frame);
+  Check(ran.nr_applied && ran.passes_run == 2u, "distinct Color/Output replacement did not apply the full native slice");
   read = gpu.Readback(output.Get(), UAV); submit();
   Check(read.At<uint32_t>(8u, 4u) == 0xff606060u && read.At<uint32_t>(0u, 0u) == 0xffb0b0b0u,
-        "disabled fallback read stale Output or wrote outside the active region");
-  Check(!fallback(frame).nr_applied, "second evaluate replaced an already claimed frame");
+        "replacement read stale Output or wrote outside the active region");
+  Check(!replace(frame).nr_applied, "second evaluate replaced an already claimed frame");
   Check(begin() == addon::TriggerPoint::NONE && !context->FrameReady(), "Present reprocessed a replaced native frame");
   check_present();  // ownership did not leak through a Present which did not call Run
   frame.color = frame.output = alias.Get();
-  Check(fallback(frame).nr_applied, "disabled aliased Color/Output fallback did not apply");
+  Check(replace(frame).nr_applied, "aliased Color/Output replacement did not apply");
   read = gpu.Readback(alias.Get(), UAV); submit();
-  Check(read.At<uint32_t>(8u, 4u) == 0xff606060u, "disabled aliased fallback ignored the input origin");
-  Check(begin() == addon::TriggerPoint::NONE, "aliased fallback did not claim the frame");
+  Check(read.At<uint32_t>(8u, 4u) == 0xff606060u, "aliased replacement ignored the input origin");
+  Check(begin() == addon::TriggerPoint::NONE, "aliased replacement did not claim the frame");
   context->MarkNativeNrPassthrough(frame);  // The enabled original succeeded; no Uplift host was needed.
-  Check(!fallback(frame).nr_applied, "disabled call overwrote an earlier native success");
-  context->SetNativeNrFeatureLive(false);  // the game may release its handle before this Present
-  Check(begin() == addon::TriggerPoint::NONE && !context->FrameReady(), "release lost successful native frame ownership");
-  context->SetNativeNrFeatureLive(true);
+  Check(!replace(frame).nr_applied, "replacement overwrote an earlier native success");
+  Check(begin() == addon::TriggerPoint::NONE && !context->FrameReady(), "successful native frame ownership was lost");
   check_present();
   context->MarkNativeNrPassthrough(frame);
   context->CloseNativeNrFrame();  // outer Present rejected before BeginFrame
@@ -460,12 +459,12 @@ void DisabledFallbackAndOwnership(Gpu& gpu) {
   auxiliary.color_region.height = auxiliary.output_region.height = 240u;
   for (const bool auxiliary_first : {false, true}) {
     const auto offer_auxiliary = [&] {
-      Check(!context->IsNativeNrPresentCandidate(auxiliary) && !fallback(auxiliary).nr_applied,
+      Check(!context->IsNativeNrPresentCandidate(auxiliary) && !context->OnNativeNrEvaluate(auxiliary, host, now(), addon::NativeNrPath::REPLACE).nr_applied,
             "auxiliary DLSS-NR output entered the primary temporal chain");
       context->MarkNativeNrPassthrough(auxiliary);
     };
     if (auxiliary_first) offer_auxiliary();
-    Check(fallback(frame).nr_applied, "auxiliary evaluation prevented the primary DLSS-NR fallback");
+    Check(replace(frame).nr_applied, "auxiliary evaluation prevented the primary DLSS-NR replacement");
     if (!auxiliary_first) offer_auxiliary();
     submit();
     Check(begin() == addon::TriggerPoint::NONE, "primary recording did not own Present");
@@ -474,9 +473,7 @@ void DisabledFallbackAndOwnership(Gpu& gpu) {
   check_present();  // a successful auxiliary evaluate does not own the primary image
   context->MarkNativeNrPassthrough(frame);
   Check(begin() == addon::TriggerPoint::NONE, "full-frame passthrough without a tracked host armed Present fallback");
-  context->SetNativeNrFeatureLive(false);
-  settings.source = ui::PlacementSource::PRESENT;
-  Check(begin() == addon::TriggerPoint::NONE && context->FrameReady(), "ordinary Present did not arm its marker");
+  Check(begin(true) == addon::TriggerPoint::NONE && context->FrameReady(), "ordinary Present did not arm its marker");
   context->NoteNativeNrSite();  // a new handle appeared after the ordinary effects trigger was armed
   context->MarkNativeNrPassthrough(frame);
   const auto marker = context->OnTechnique(true);
@@ -485,11 +482,11 @@ void DisabledFallbackAndOwnership(Gpu& gpu) {
   Check(begin() == addon::TriggerPoint::NONE && !context->FrameReady(), "effects trigger discarded ownership before Present");
 
   settings.native_nr_mode = ui::NativeNrMode::REPLACE;
-  context->SetNativeNrFeatureLive(true);
-  auto trace_now = now();
+  // The preceding routing checks can exhaust the diagnostic rate limit on a fast GPU.
+  auto trace_now = now() + std::chrono::seconds(2);
   const auto trace_begin = [&] {
     trace_now += std::chrono::milliseconds(2);
-    return context->BeginFrame(gpu.queue.Get(), settings, facts, {.resource = backbuffer.Get()}, true, trace_now);
+    return context->BeginFrame(gpu.queue.Get(), settings, facts, {.resource = backbuffer.Get()}, false, trace_now);
   };
   trace_begin();
   const auto passthrough = [&](std::string_view reason) {
@@ -551,9 +548,32 @@ void DisabledFallbackAndOwnership(Gpu& gpu) {
   trace_now += std::chrono::seconds(2);
   passthrough("bypass A");
   Check(frame_logs.back().find("; suppressed=0") == std::string::npos, "quiet window lost the suppressed transition count");
+
+  settings.source = ui::PlacementSource::DLSS;
+  auto dlss = frame;
+  dlss.native_nr.reset();
+  (void)context->OnDlssEvaluate(dlss, host, now());  // first main DLSS sighting
+  for (const auto mode : {ui::NativeNrMode::PARAMETERS, ui::NativeNrMode::AFTER, ui::NativeNrMode::REPLACE}) {
+    settings.native_nr_mode = mode;
+    begin();
+    frame.native_nr->enabled = true;
+    context->MarkNativeNrPassthrough(frame);
+    Check(begin() == addon::TriggerPoint::NONE && !context->FrameReady(), "active native NR did not own the frame");
+    Check(!context->OnDlssEvaluate(dlss, host, now()).nr_applied, "DLSS did not defer to expected native NR");
+    frame.native_nr->enabled = false;
+    context->MarkNativeNrPassthrough(frame);
+    Check(context->Run(&host, D3D12_RESOURCE_STATE_PRESENT, check_present()).nr_applied,
+          "original NR stopped after ordinary DLSS deferred, but Present did not fill the gap");
+    submit();
+    Check(context->OnDlssEvaluate(dlss, host, now()).nr_applied, "inactive native NR did not restore Source = DLSS");
+    submit();
+    const auto point = begin();
+    Check(!context->FrameReady() && !context->Run(&host, D3D12_RESOURCE_STATE_PRESENT, point).nr_applied,
+          "ordinary DLSS ran again at Present");
+  }
   context->Teardown();
   std::cout << "PASS native NR frame diagnostics: bypass, Present fallback, recovery/reset, submit proof, dedup and rate limit\n";
-  std::cout << "PASS disabled fallback pixels/failure/alias, full-chain idle Present and one-frame ownership\n";
+  std::cout << "PASS all-mode ordinary Present fallback, replacement pixels/failure/alias and one-frame ownership\n";
 }
 
 void Pixels(Gpu& gpu) {
@@ -671,5 +691,5 @@ int main() { try {
     if (message.starts_with("Native NR gap:")) gap_logs.emplace_back(message);
     if (message.starts_with("Native NR submit:")) submit_logs.emplace_back(message);
   }, nullptr, nr::LogLevel::TRACE);
-  NativeModes(); ParameterViews(); ViewportLifetime(); PresetRestoreRetry(); FrameReservation(); Gpu gpu; CaptureAndPolicy(gpu); DisabledFallbackAndOwnership(gpu); Pixels(gpu); std::cout << "PASS native NR replacement regression\n"; return 0; }
+  NativeModes(); ParameterViews(); ViewportLifetime(); PresetRestoreRetry(); FrameReservation(); Gpu gpu; CaptureAndPolicy(gpu); NativeFallbackAndOwnership(gpu); Pixels(gpu); std::cout << "PASS native NR replacement regression\n"; return 0; }
   catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; } }

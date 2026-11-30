@@ -166,7 +166,7 @@ void DeviceContext::FinishNativeNrTrace(std::chrono::steady_clock::time_point no
            "Native NR frame: context={} frame={} serial={} calls={} replace={} site={} reason=[{}] game_nr_succeeded={} "
            "present={} trigger=[{}] present_reason=[{}] reset(game_hint={}, uplift_first_pass={}, present_first_pass={}); suppressed={}",
            static_cast<const void*>(this), t.frame, t.serial, t.calls, replacement,
-           t.calls == 0u ? "-" : t.path == NativeNrPath::DISABLED_FALLBACK ? "game-disabled" : "game-enabled",
+           t.calls == 0u ? "-" : "game-enabled",
            t.bypass.empty() ? reason(t.native_reason) : std::string_view(t.bypass), t.game, present, TriggerPointName(t.trigger), reason(t.present_reason),
            t.game_reset_hint, t.uplift_reset, t.present_reset, std::exchange(native_nr_trace_suppressed_, 0u));
   if (t.Gap() || recovered || t.hook_bypasses != 0u || (t.uplift && t.game)) {
@@ -218,7 +218,7 @@ TriggerPoint DeviceContext::BeginFrame(ID3D12CommandQueue* queue, const FrameSet
     return TriggerPoint::NONE;
   }
   const bool native_mode_changed = settings_.native_nr_mode != settings.native_nr_mode
-      && (ui::UsesNativeNrGameList(settings_.native_nr_mode) || ui::UsesNativeNrGameList(settings.native_nr_mode));
+      && (ui::UsesNativeNrRouting(settings_.native_nr_mode) || ui::UsesNativeNrRouting(settings.native_nr_mode));
   if (native_mode_changed) {
     after_dlss_->OweReset();
     native_nr_reset_owed_ = true;
@@ -278,7 +278,7 @@ TriggerPoint DeviceContext::BeginFrame(ID3D12CommandQueue* queue, const FrameSet
   std::optional<color::Encoding> present_encoding;
   nr::Size present_size;
   // For a later group only while some pass is stored at another stage, so the default path reads nothing more.
-  const bool native_mode = ui::UsesNativeNrGameList(settings_.native_nr_mode);
+  const bool native_mode = settings.session.enabled && ui::UsesNativeNrRouting(settings.native_nr_mode);
   const auto native_target_size = [&]() -> nr::Size {
     if (!native_mode && !completed.NativeOwns()) return {};
     if (!target.size.Empty()) return target.size;
@@ -289,13 +289,14 @@ TriggerPoint DeviceContext::BeginFrame(ID3D12CommandQueue* queue, const FrameSet
   }();
   const bool native_size_changed = native_target_size != native_nr_present_size_;
   native_nr_present_size_ = native_target_size;
-  // Wait until this boundary to choose the fallback: an earlier DLSS evaluate cannot know that
-  // the live native handle will go unused. Never arm a second recording for a completed image.
+  // Only actual work on the last frame predicts native work on the next. A created or idle handle does not.
   // The previous geometry cannot identify the image at a resize boundary.
   const NativeNrFrame ownership = native_size_changed ? NativeNrFrame{.ordinary_dlss_applied = completed.ordinary_dlss_applied,
       .deferred_to_native = completed.deferred_to_native} : completed;
-  const bool native_reserves = ownership.ReservesGameListRoute(native_mode, native_nr_feature_live_);
-  const bool native_present_fallback = ownership.NeedsPresentFallback(native_mode, native_nr_feature_live_);
+  native_nr_previous_frame_ = native_mode && ownership.NativeOwns();
+  const NativeNrRoute native_route = ownership.Route();
+  const bool native_reserves = native_route != NativeNrRoute::NORMAL;
+  const bool native_present_fallback = native_route == NativeNrRoute::PRESENT;
   const bool present_pass1 = native_present_fallback || (!native_reserves && placement_.placement == Placement::PRESENT);
   const bool present_possible = present_pass1 || (!native_reserves && SplitStored(settings_, facts_.split_capable));
   if (present_possible && !target.problem.empty()) {
@@ -318,8 +319,9 @@ TriggerPoint DeviceContext::BeginFrame(ID3D12CommandQueue* queue, const FrameSet
     }
   }
   present_cannot_ = (!present_problem.empty() ? present_problem : (present_encoding ? std::string() : std::string("the back buffer cannot reach NR")));
-  const auto exclusive = native_reserves ? std::optional(native_present_fallback ? Placement::PRESENT : Placement::AFTER_DLSS)
-                                         : std::nullopt;
+  const auto exclusive = native_route == NativeNrRoute::PRESENT   ? std::optional(Placement::PRESENT)
+                       : native_route == NativeNrRoute::AFTER_DLSS ? std::optional(Placement::AFTER_DLSS)
+                                                                   : std::nullopt;
   // If settings changed after the evaluate, still preserve the ownership of the image about to be presented.
   const bool skip_present = ownership.NativeOwns() || (native_reserves && ownership.ordinary_dlss_applied);
   UpdateChain(exclusive);
@@ -460,7 +462,7 @@ TriggerPoint DeviceContext::BeginFrame(ID3D12CommandQueue* queue, const FrameSet
     const auto point = trigger_.OnPresent(false, false, false);
     return skip_present ? TriggerPoint::NONE : point;
   }
-  return trigger_.OnPresent(marker_expected && !facts.hudless_present, facts.effects_on && !facts.hudless_present, facts.marker_rendered_early);
+  return trigger_.OnPresent(marker_expected, facts.effects_on, facts.marker_rendered_early);
 }
 
 nr::SkipReason DeviceContext::PresentWorkSkip() const {
@@ -605,7 +607,7 @@ bool DeviceContext::NoteMainEvaluate(const ngx_hooks::DlssFrame& frame, std::chr
     // A placement change decided here needs the same bookkeeping BeginFrame gives
     // it, or the log stays silent and the work size keeps the old placement's until the next present.
     NotePlacementChange();
-    if (!native_nr_feature_live_ || !ui::UsesNativeNrGameList(settings_.native_nr_mode)) {
+    if (!native_nr_frame_.ReservesGameListRoute()) {
       UpdateChain();  // split chain follows pass 1's placement, with the latest present's back buffer
     }
     // The same release BeginFrame gives a placement change, so the Present motion
@@ -646,16 +648,27 @@ bool DeviceContext::IsNativeNrPresentCandidate(const ngx_hooks::DlssFrame& frame
 }
 
 void DeviceContext::MarkNativeNrPassthrough(const ngx_hooks::DlssFrame& frame) {
-  if (IsNativeNrPresentCandidate(frame)) native_nr_frame_.MarkGameOutput(frame.output);
+  if (ngx_hooks::NativeNrEnabled(frame) && IsNativeNrPresentCandidate(frame)) native_nr_frame_.MarkGameOutput(frame.output);
+}
+
+bool DeviceContext::DeferOrdinaryNr(std::chrono::steady_clock::time_point now) {
+  // Predict only for a DLSS-stage pass that would run before we know whether native NR runs again.
+  const bool expect_native = native_nr_previous_frame_ && IsDlssStage(placement_.placement) && last_present_
+      && now - *last_present_ < PRESENT_STARVATION;
+  if (native_nr_frame_.DeferOrdinaryDlss(expect_native)) return true;
+  // The fallback was exclusive for its Present; the next ordinary DLSS evaluation follows Source again.
+  if (exclusive_chain_) UpdateChain();
+  return false;
 }
 
 sources::PipelineResult DeviceContext::OnNativeNrEvaluate(const ngx_hooks::DlssFrame& frame, sources::DlssFrameHost& host,
                                                           std::chrono::steady_clock::time_point now, NativeNrPath path) {
-  if (!IsNativeNrPresentCandidate(frame) || !native_nr_frame_.CanApplyNative(frame.output)) return {.reason = nr::SkipReason::INACTIVE};
-  const bool replacing_native = path != NativeNrPath::AFTER;
-  const bool route_enabled = path == NativeNrPath::DISABLED_FALLBACK ? ui::UsesNativeNrGameList(settings_.native_nr_mode)
-      : settings_.native_nr_mode == (path == NativeNrPath::REPLACE ? ui::NativeNrMode::REPLACE : ui::NativeNrMode::AFTER);
-  if (!route_enabled || !dlss_unavailable_reason_.empty() || core_hold_.Held() || session_->State() != nr::SessionState::ACTIVE) return {.reason = nr::SkipReason::NR_OFF};
+  if (!ngx_hooks::NativeNrEnabled(frame) || !IsNativeNrPresentCandidate(frame)
+      || !native_nr_frame_.CanApplyNative(frame.output)) return {.reason = nr::SkipReason::INACTIVE};
+  const bool replacing_native = path == NativeNrPath::REPLACE;
+  const bool route_enabled = settings_.native_nr_mode == (replacing_native ? ui::NativeNrMode::REPLACE : ui::NativeNrMode::AFTER);
+  if (!settings_.session.enabled || !route_enabled || !dlss_unavailable_reason_.empty() || core_hold_.Held()
+      || session_->State() != nr::SessionState::ACTIVE) return {.reason = nr::SkipReason::NR_OFF};
   if (torn_down_ || device_lost_ || NoteDeviceRemoved(now)) return {.reason = nr::SkipReason::DEVICE_REMOVED};
   if (native_nr_feature_serial_ != frame.serial || native_nr_path_ != path) {
     native_nr_feature_serial_ = frame.serial;
@@ -663,7 +676,6 @@ sources::PipelineResult DeviceContext::OnNativeNrEvaluate(const ngx_hooks::DlssF
     after_dlss_->OweReset();
     native_nr_reset_owed_ = true;
   }
-  if (frame.output == nullptr || frame.output_region.width == 0u || frame.output_region.height == 0u) return {.reason = nr::SkipReason::INVALID_INPUT};
   // Native DLSS-NR is expected to leave its output in UAV state on this same list. Reject outputs
   // that cannot legally take the UAV hand-off used by AfterDlssSource/RecordUav.
   if ((frame.output->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0u) {
@@ -702,8 +714,7 @@ sources::PipelineResult DeviceContext::OnDlssEvaluate(const ngx_hooks::DlssFrame
   }
   NoteDlssFeature(frame.serial);
   const std::optional<bool> before_reset = std::exchange(before_reset_, std::nullopt);  // this evaluate's, from BeforeDlssEvaluate
-  if (native_nr_frame_.DeferOrdinaryDlss(ui::UsesNativeNrGameList(settings_.native_nr_mode),
-                                           native_nr_feature_live_)) return {.reason = nr::SkipReason::NONE};
+  if (DeferOrdinaryNr(now)) return {.reason = nr::SkipReason::NONE};
   sources::DlssRecordingBatch recording_host(host, settings_.restore);
   // Copy the game's motion vectors on its list for the present that closes this frame: with Source = Present, and (split
   // chain) for a later group at Present.
@@ -1020,8 +1031,7 @@ sources::AfterDlssConfig DeviceContext::DlssConfig(const sources::WorkLayout& la
 ID3D12Resource* DeviceContext::BeforeDlssEvaluate(const ngx_hooks::DlssFrame& frame, sources::DlssFrameHost& host,
                                                   std::chrono::steady_clock::time_point now) {
   if (torn_down_ || device_lost_ || NoteDeviceRemoved(now)) return nullptr;
-  if (native_nr_frame_.DeferOrdinaryDlss(ui::UsesNativeNrGameList(settings_.native_nr_mode),
-                                           native_nr_feature_live_)) return nullptr;
+  if (DeferOrdinaryNr(now)) return nullptr;
   NoteDlssFeature(frame.serial);
   if (placement_.placement != Placement::BEFORE_UPSCALING || dlss_idle_) return nullptr;
   frame_size_ = {frame.color_region.width, frame.color_region.height};

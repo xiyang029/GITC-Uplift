@@ -24,6 +24,7 @@ enum class TagApi : uint8_t { UNKNOWN, D3D12, VULKAN };
 enum class HudReason : uint8_t {
   USABLE,
   CORRECTION_OFF,
+  NOT_READ,
   SETTLING,
   NOT_TAGGED,
   MORE_THAN_ONE_FRAME,
@@ -37,6 +38,9 @@ enum class HudReason : uint8_t {
   USAGE,
   EFFECTS_ON,
   NO_FREE_IMAGE,  // the composer had no free N, or could not make one
+  NR_NOT_APPLIED,
+  UNSTABLE,
+  COUNT,
 };
 
 // One tagged image. `native` is an ID3D12Resource* or a VkImage; 0 = none. The description fields are filled only
@@ -74,7 +78,7 @@ class HudTags {
   ~HudTags();
 
   void SetApi(TagApi api) noexcept;
-  // Off clears and releases. UICorrection On stores tags even when frame generation is off.
+  // Off clears and releases. HUD inputs only can collect tags independently of UI correction.
   void SetStoring(bool storing) noexcept;
   // slSetTag: no frame token. `viewport` is an sl::ViewportHandle*, `tags` an sl::ResourceTag array.
   void Record(const sl::ViewportHandle* viewport, const sl::ResourceTag* tags, uint32_t count) noexcept;

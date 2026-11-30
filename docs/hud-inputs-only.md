@@ -11,26 +11,18 @@ skip NGX evaluation, or falsify a successful result/presentation count.
 2. Keep frame generation enabled in the game's own menu.
 3. Enable **HUD inputs only (experimental)**. It takes priority over multiplier,
    Dynamic MFG, XMX and the FG-preset drain while enabled.
-4. For Uplift to use the tagged HUD-less image, set **UI correction** to **On**
-   and select a supported Present route. Capturing tags alone does not move
-   native-NR Replace/After processing to Present.
-5. Check **Currently**: the backend must have accepted Off. The HUD-less and
+4. Check **Currently**: the backend must have accepted Off. The HUD-less and
    opacity counters must continue increasing, with **recent tags 1/1**.
 
 Counters are lifetime non-empty tag submissions. Recent means a tag arrived
 within two seconds; it does not prove the two textures belong to one frame or
-meet size/format/lifetime requirements. The existing UI-correction note reports
-whether a pair is actually usable. Explicitly invalidating tags clears freshness;
+meet size/format/lifetime requirements. Explicitly invalidating tags clears freshness;
 normal consumption preserves the last arrival time until it ages out.
-The five-second log trace also includes the previous selected Present's actual
-UI-correction outcome, so increasing counters are not confused with composition.
 
-On the native Direct3D 12 Present route with FG off, active ReShade effects do
-not invalidate the HUD inputs. Uplift runs NR on its HUD-less copy and composes
-the HUD back in the same Present call, before ReShade applies its effects. The
-Uplift technique does not defer this detached target to a later event. With FG
-running, the existing restriction remains: an early HUD-less copy cannot be
-given to FG when it would miss the effects applied to the displayed frame.
+Tag collection is independent of **UI correction**. HUD-less alpha composition
+only runs on the Before Framegen path when DLSS-G is reading Uplift's output.
+When the backend accepts Off, HUD inputs only can still report tags, but those
+tags do not trigger HUD-less alpha composition.
 
 The backend's real last `numFramesActuallyPresented` answer and observed NGX FG
 Evaluate call count are reported separately. An Evaluate call is not a GPU
@@ -61,6 +53,6 @@ Whether inputs survive and how much power is saved require an in-game test.
 a controlled backend, covering options ABI versions 1–5, repeated requests,
 override priority, live switching, game-side Off, refusal/retry, unknown ABI,
 extension-chain lifetime, real presentation counts, config and Chinese text.
-`uplift_hud_present_regression` covers actual D3D12 tag freshness, FG-off HUD
-composition with active effects/techniques, same-Present trigger timing and
-restoration of ordinary placement, as well as native-NR status.
+`uplift_hud_present_regression` covers D3D12 tag freshness with and without FG
+reads, the Before Framegen alpha blend, early effect/technique rejection, and
+native-NR status.

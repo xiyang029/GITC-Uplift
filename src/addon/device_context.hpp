@@ -204,9 +204,8 @@ class DeviceContext {
   sources::PipelineResult OnDlssEvaluate(const ngx_hooks::DlssFrame& frame, sources::DlssFrameHost& host,
                                          std::chrono::steady_clock::time_point now);
   // A live handle reserves the game-list route, not ownership of any particular frame.
-  void SetNativeNrFeatureLive(bool live) { native_nr_feature_live_ = live; }
   [[nodiscard]] bool IsNativeNrPresentCandidate(const ngx_hooks::DlssFrame& frame) const;
-  void NoteNativeNrSite() { native_nr_feature_live_ = native_nr_frame_.deferred_to_native = true; }
+  void NoteNativeNrSite() { native_nr_frame_.deferred_to_native = true; }
   void MarkNativeNrPassthrough(const ngx_hooks::DlssFrame& frame);
   void CloseNativeNrFrame();
   // Called only for Replace mode, including an unsuccessful request at the game's disabled NR call site.
@@ -364,6 +363,7 @@ class DeviceContext {
   // OnDlssEvaluate's opening, shared with DecideAfterEvaluate: the removal check (false, with the status reset, after a removal), the core hold's
   // resume, DLSS seen, the cadence and the present-starvation catch-up.
   bool NoteMainEvaluate(const ngx_hooks::DlssFrame& frame, std::chrono::steady_clock::time_point now);
+  bool DeferOrdinaryNr(std::chrono::steady_clock::time_point now);
   void NoteDlssFeature(uint64_t serial);
   // The recordings of both DLSS placements on `host`'s list, with the status they set: shared by the Direct3D 12 paths (OnDlssEvaluate,
   // BeforeDlssEvaluate) and the Direct3D 11 bridge's (RecordBridgedStage). Split chain: After DLSS records stage group `group` (Before upscaling is always
@@ -469,7 +469,7 @@ class DeviceContext {
   bool dlss_paused_ = false;  // no evaluate for DLSS_IDLE_MINIMUM, at any placement (Status's DLSS_PAUSED)
   bool dlss_latch_tripped_ = false;
   bool logged_after_dlss_ = false;  // "NR trigger: after DLSS" was logged in this activation
-  bool native_nr_feature_live_ = false;
+  bool native_nr_previous_frame_ = false;
   NativeNrFrame native_nr_frame_;
   nr::Size native_nr_present_size_;
   struct NativeNrTrace {

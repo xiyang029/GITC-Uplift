@@ -191,7 +191,7 @@ struct DeviceEntry {
   std::unique_ptr<color::HudComposerD3D12> hud_composer;
   addon::HudSettle hud_settle;
   bool hud_used = false;
-  std::string hud_note;  // UI correction's note while it is On at Present
+  std::string hud_note;  // UI correction's note while it is On and frame generation reads Uplift's output
   color::ColorSpace output_space = color::ColorSpace::UNKNOWN;
   std::string message;                                   // why this device has no context
   bool rejected = false;                                 // not NVIDIA, or the context failed to start: decided once
@@ -428,12 +428,12 @@ struct AddonState {
   AddonRouting routing;
   // HUD-less (design §1): the images this add-on's NR changed before frame generation, read by the bridge at DLSS-G's evaluate.
   addon::FgInput fg_input;
-  // HUD-less (design §2): Streamline's HUD-less and opacity tags, stored while UICorrection On, including with FG off.
+  // Streamline HUD-less and opacity tags for Before FG correction or HUD inputs only diagnostics.
   addon::HudTags hud_tags;
   // The last Present's reason when the HUD-less image was not used, for the DiagnosticBeforeFG trace (design §9).
   std::atomic<addon::HudReason> last_hud_reason{addon::HudReason::CORRECTION_OFF};
   // Unusable Presents by reason while use is wanted, for the trace.
-  std::array<std::atomic<uint32_t>, static_cast<size_t>(addon::HudReason::NO_FREE_IMAGE) + 1u> hud_reasons{};
+  std::array<std::atomic<uint32_t>, static_cast<size_t>(addon::HudReason::COUNT)> hud_reasons{};
   addon::NgxBridge bridge{routing, &fg_input};
   ngx_hooks::HookInstaller hooks;
   bool diagnostic_before_fg = false;
@@ -717,7 +717,7 @@ void AddonRouting::NoteNativeNrHookBypass(const void* feature_device, uint64_t s
 }
 
 bool AddonRouting::BeforeNativeNrEvaluate(ID3D12GraphicsCommandList* list, const ngx_hooks::DlssFrame& frame, const void* feature_device) {
-  if (!frame.native_nr) return false;
+  if (!ngx_hooks::NativeNrEnabled(frame)) return false;
   StampThisThread();
   addon::ListState* const list_state = addon::FindListState(list);
   if (list_state == nullptr) {
@@ -727,41 +727,37 @@ bool AddonRouting::BeforeNativeNrEvaluate(ID3D12GraphicsCommandList* list, const
   const std::unique_lock lock(g_state->mutex);
   const HoldsLockForNr holds;
   const auto mode = g_state->settings.native_nr_mode;
-  if (!g_state->settings.enabled || !ui::UsesNativeNrGameList(mode)) return false;
+  if (!g_state->settings.enabled || !ui::UsesNativeNrRouting(mode)) return false;
   addon::DeviceContext* const context = ContextOf(list_state->device);
   if (context == nullptr || !context->IsNativeNrPresentCandidate(frame)) return false;
   context->NoteNativeNrSite();
-  const bool disabled = !frame.native_nr->enabled;
-  if (!disabled && mode != ui::NativeNrMode::REPLACE) return false;
-  const auto policy = disabled ? addon::NativeNrInputPolicy::DISABLED_FALLBACK : addon::NativeNrInputPolicy::ENABLED_ONLY;
-  const auto path = disabled ? addon::NativeNrPath::DISABLED_FALLBACK : addon::NativeNrPath::REPLACE;
+  if (mode != ui::NativeNrMode::REPLACE) return false;
+  constexpr auto path = addon::NativeNrPath::REPLACE;
   ngx_hooks::DlssFrame replacement = frame;
   std::string reason;
-  if (!addon::NativeNrInputsReady(list_state, &replacement, &reason, policy)) {
-    if (mode == ui::NativeNrMode::REPLACE) context->NoteNativeNrReplacement(frame, path, {}, reason, list);
+  if (!addon::NativeNrInputsReady(list_state, &replacement, &reason)) {
+    context->NoteNativeNrReplacement(frame, path, {}, reason, list);
     static std::atomic<bool> logged_unavailable{false};
-    if (!disabled && !logged_unavailable.exchange(true, std::memory_order_relaxed)) {
+    if (!logged_unavailable.exchange(true, std::memory_order_relaxed)) {
       nr::Logf(nr::LogLevel::INFO, "Native DLSS-NR replacement bypassed ({}); native evaluate will run", reason);
     }
     return false;
   }
   addon::ReshadeDlssFrameHost host(list_state);
   const auto result = context->OnNativeNrEvaluate(replacement, host, std::chrono::steady_clock::now(), path);
-  if (mode == ui::NativeNrMode::REPLACE) context->NoteNativeNrReplacement(frame, path, result, {}, list);
+  context->NoteNativeNrReplacement(frame, path, result, {}, list);
   NoteLatchIfTripped(g_state, context);
   if (!result.nr_applied) {
     static std::atomic<bool> logged_pipeline_skip{false};
-    if (!disabled && result.reason != nr::SkipReason::INACTIVE && !logged_pipeline_skip.exchange(true, std::memory_order_relaxed)) {
+    if (result.reason != nr::SkipReason::INACTIVE && !logged_pipeline_skip.exchange(true, std::memory_order_relaxed)) {
       nr::Logf(nr::LogLevel::INFO, "Native DLSS-NR replacement did not complete (reason {}); native evaluate will run",
                static_cast<uint32_t>(result.reason));
     }
     return false;
   }
-  static std::atomic<bool> logged_fallback{false}, logged_replacement{false};
-  auto& logged = disabled ? logged_fallback : logged_replacement;
-  if (!logged.exchange(true, std::memory_order_relaxed)) {
-    nr::Log(nr::LogLevel::INFO, disabled ? "Game-owned DLSS-NR is disabled; Uplift NR ran at the native call site"
-                                       : "Uplift replaced native DLSS-NR on the game's command list; native evaluate skipped (subsequent replacements are not logged)");
+  static std::atomic<bool> logged_replacement{false};
+  if (!logged_replacement.exchange(true, std::memory_order_relaxed)) {
+    nr::Log(nr::LogLevel::INFO, "Uplift replaced native DLSS-NR on the game's command list; native evaluate skipped (subsequent replacements are not logged)");
   }
   return true;
 }
@@ -772,9 +768,10 @@ void AddonRouting::OnNativeNrEvaluate(const void* device, ID3D12GraphicsCommandL
   const std::unique_lock lock(g_state->mutex);
   const HoldsLockForNr holds;
   const auto mode = g_state->settings.enabled ? g_state->settings.native_nr_mode : ui::NativeNrMode::OFF;
-  if (!ui::UsesNativeNrGameList(mode)) return;
+  if (!ui::UsesNativeNrRouting(mode)) return;
   addon::DeviceContext* const context = ContextOf(static_cast<api::device*>(const_cast<void*>(device)));
-  if (context == nullptr || !context->IsNativeNrPresentCandidate(frame)) return;
+  if (context == nullptr) return;
+  // The candidate check lives in DeviceContext's After pass and in MarkNativeNrPassthrough; neither path needs it twice.
   if (mode == ui::NativeNrMode::AFTER && list_state != nullptr && list_state->device == device) {
     addon::ReshadeDlssFrameHost host(list_state);
     context->OnNativeNrEvaluate(frame, host, std::chrono::steady_clock::now(), addon::NativeNrPath::AFTER);
@@ -1254,14 +1251,23 @@ std::optional<addon::HudPresentD3D12> HudPresentFor(AddonState& state, DeviceEnt
     }
     entry.hud_composer = std::move(composer);
   }
+  if (!state.fg_input.FrameGenerationReads(std::chrono::steady_clock::now())) entry.hud_composer->Release(state.fg_input.Presents());
   entry.hud_composer->Retire(state.fg_input.Presents());
   return addon::HudPresentD3D12{.composer = entry.hud_composer.get(), .tags = &state.hud_tags, .input = &state.fg_input, .settle = &entry.hud_settle,
                                 .use_wanted = true};
 }
 
 // After a Present that decided: NR history restarts when use starts or stops; the note records the resulting HUD-less state.
-void NoteHudPresent(DeviceEntry& entry, bool wanted, addon::HudReason reason, bool used) {
-  if (wanted && !used && !addon::IsHudFrameUsable(reason)) {
+void NoteHudPresent(DeviceEntry& entry, bool wanted, addon::HudReason reason, bool used, std::chrono::steady_clock::time_point now) {
+  if (wanted && !used) {
+    if (reason == addon::HudReason::USABLE) reason = addon::HudReason::NR_NOT_APPLIED;
+    if (entry.hud_used) {
+      const bool paused = entry.hud_settle.OnDropout(reason, now);
+      nr::Logf(paused ? nr::LogLevel::WARN : nr::LogLevel::INFO,
+               "HUD-less correction dropped out: {}; {}", addon::HudReasonText(reason),
+               (paused ? "keeping the ordinary backbuffer path to prevent flicker" : "waiting for stable inputs before one retry"));
+      if (paused) reason = addon::HudReason::UNSTABLE;
+    }
     g_state->last_hud_reason.store(reason, std::memory_order_relaxed);
     g_state->hud_reasons[static_cast<size_t>(reason)].fetch_add(1u, std::memory_order_relaxed);
   }
@@ -1271,19 +1277,12 @@ void NoteHudPresent(DeviceEntry& entry, bool wanted, addon::HudReason reason, bo
   }
   entry.hud_used = used;
   const std::string_view why = addon::HudReasonText(reason);
-  std::string note;
-  if (!wanted) {
-    note.clear();
+  if (!wanted || (!used && reason == addon::HudReason::NOT_READ)) {
+    entry.hud_note.clear();  // not Before FG: the placement's own note stands
   } else if (used) {
-    note = uplift::text::HUDLESS_UI_CORRECTION_USED;
-  } else if (addon::IsHudFrameUsable(reason)) {
-    note = uplift::text::HUDLESS_UI_CORRECTION_IDLE;
+    entry.hud_note = uplift::text::HUDLESS_UI_CORRECTION_USED;
   } else {
-    note = std::vformat(uplift::text::HUDLESS_UI_CORRECTION_UNUSABLE, std::make_format_args(why));
-  }
-  if (note != entry.hud_note) {
-    entry.hud_note = std::move(note);
-    if (wanted) nr::Logf(nr::LogLevel::INFO, "HUD-less Present: {}", entry.hud_note);
+    entry.hud_note = std::vformat(uplift::text::HUDLESS_UI_CORRECTION_UNUSABLE, std::make_format_args(why));
   }
 }
 
@@ -1922,7 +1921,7 @@ void BeforeFgDxgi(IDXGISwapChain* chain, UINT flags, const DXGI_PRESENT_PARAMETE
         const auto hud = HudPresentFor(*g_state, entry, native_device, entry.before_fg.outer_config->settings.hudless_use == addon::HudlessUse::USE);
         const auto result = route->Record(chain, native_device, *entry.context, entry.before_fg.outer_config->settings,
                                     entry.before_fg.outer_config->facts, entry.output_space, now, (hud ? &*hud : nullptr));
-        NoteHudPresent(entry, hud.has_value(), result.hud_reason, result.replacement.owner != nullptr);
+        NoteHudPresent(entry, hud.has_value(), result.hud_reason, result.replacement.owner != nullptr, now);
         addon::ReportPresentPasses(entry.before_fg.activity, g_state->fg_input, result.image, result.passes, now, result.replacement, result.hud_inputs);
         entry.before_fg.outer_present_passes = result.passes;
         if (result.passes) {
@@ -2105,14 +2104,15 @@ void BeforeFgVk(VkQueue queue, const VkPresentInfoKHR* info, addon::streamline::
           const bool native = entry.vk_dlss && entry.before_fg.outer_config && entry.before_fg.outer_config->facts.vk_native_present;
           // HUD-less (design §5): with UICorrection On the route records into N; FinishHud always follows it.
           const addon::BeforeFgVk::HudPresentVk hud = {.tags = &g_state->hud_tags, .input = &g_state->fg_input, .settle = &entry.hud_settle,
-                                                       .use_wanted = (g_state->settings.ui_correction == ui::UiCorrection::ON)};
+                                                       .use_wanted = (g_state->settings.ui_correction == ui::UiCorrection::ON),
+                                                       .now = std::chrono::steady_clock::now()};
           const auto result = native
               ? g_state->before_fg_vk.Record(queue, game_queue, *info, *entry.vk_dlss, entry.before_fg.outer_config->settings, entry.before_fg.outer_config->facts, entry.before_fg.outer_holds_nr, forwarded->native_tick, std::chrono::steady_clock::now(), &hud)
               : RecordOuterVulkanBridge(entry, device, game_queue, queue, *info, *forwarded, &hud);
           const addon::BeforeFgVk::HudOutcome hud_outcome =
               g_state->before_fg_vk.FinishHud(result.passes != 0u && forwarded->failure == VK_SUCCESS, forwarded->failure != VK_SUCCESS);
-          if (!hud.use_wanted) g_state->before_fg_vk.ReleaseHud(g_state->fg_input.Presents());
-          NoteHudPresent(entry, hud_outcome.wanted, hud_outcome.reason, hud_outcome.replacement.owner != nullptr);
+          if (!hud.use_wanted || !g_state->fg_input.FrameGenerationReads(hud.now)) g_state->before_fg_vk.ReleaseHud(g_state->fg_input.Presents());
+          NoteHudPresent(entry, hud_outcome.wanted, hud_outcome.reason, hud_outcome.replacement.owner != nullptr, hud.now);
           if (forwarded->failure != VK_SUCCESS) {
             entry.before_fg.note = {BeforeFgNote::VK_RELAY_FAILED};
           } else if (result.passes) {
@@ -2299,7 +2299,7 @@ std::string BlockedReason(AddonState& state, DeviceEntry& entry) {
     const std::optional<std::chrono::steady_clock::time_point> last_evaluated =
         state.bridge.Registry().LastEvaluated(ngx_hooks::FeatureKind::NEURAL_RENDERING);
     foreign = addon::ForeignNrProducer({
-        .foreign_nr_evaluating = !ui::UsesNativeNrGameList(state.settings.native_nr_mode)
+        .foreign_nr_evaluating = !ui::UsesNativeNrRouting(state.settings.native_nr_mode)
             && last_evaluated
                                  && now - *last_evaluated < addon::FOREIGN_NR_IDLE_MS,
         .renodx_marker = addon::IsEnvironmentMarkerSet(addon::RENODX_NR_MARKER),
@@ -2931,13 +2931,13 @@ void OnPresent(api::command_queue* queue, api::swapchain* swapchain, const api::
     AddonState& state = *g_state;
 
     addon::host::PollEnabled(state, now);
-    // HUD-less (design §2): before any route returns. Present can use the tags even with FG off, provided the game still supplies them.
-    // Auto never uses them; the evaluate hides by the same setting on every route.
+    // Collect tags for Before FG correction, or independently for HUD inputs only.
     state.bridge.SetHideHudless(state.settings.hide_hudless);
-    state.hud_tags.SetStoring(state.settings.ui_correction == ui::UiCorrection::ON || state.settings.fg_hud_inputs_only);
+    const bool fg_reads_uplift = state.fg_input.FrameGenerationReads(now);
+    state.hud_tags.SetStoring((state.settings.ui_correction == ui::UiCorrection::ON && fg_reads_uplift) || state.settings.fg_hud_inputs_only);
 
     DeviceEntry& entry = state.devices[device];
-    if (state.settings.ui_correction != ui::UiCorrection::ON) entry.hud_note = {};  // HUD-less: no stale "On" note after leaving On
+    if (state.settings.ui_correction != ui::UiCorrection::ON || !fg_reads_uplift) entry.hud_note.clear();
     // The device's API, from its first present on: Bridged(), DlssApiOf() and the panel answer the same before and after a bridge exists.
     entry.d3d11 = (device_api == api::device_api::d3d11);
     entry.d3d10 = (device_api == api::device_api::d3d10);
@@ -2950,6 +2950,7 @@ void OnPresent(api::command_queue* queue, api::swapchain* swapchain, const api::
       addon::host::CountVulkanPresent(entry, device);
     }
     if (!entry.selector.OnPresent(swapchain, now)) return;
+    if (!state.settings.enabled || state.settings.ui_correction != ui::UiCorrection::ON) entry.hud_settle.Reset();
     reflex.device = ReflexDevice(device);
     reflex.choices = addon::reflex::Desired();
     if (reflex.device && reflex.choices.fps != 0u) {
@@ -3344,9 +3345,6 @@ void OnPresent(api::command_queue* queue, api::swapchain* swapchain, const api::
         removable->RemoveDevice();
       }
     }
-    const bool native_game_list = settings.enabled && ui::UsesNativeNrGameList(settings.native_nr_mode);
-    const bool native_nr_live = native_game_list && state.bridge.Registry().LiveCount(ngx_hooks::FeatureKind::NEURAL_RENDERING, device) != 0u;
-    entry.context->SetNativeNrFeatureLive(native_nr_live);
     const bool nr_allowed =
         state.claim.Update(device, settings.enabled, before.dlss_seen, before.session.state != nr::SessionState::OFF);
     // Without a running UPLIFT_MASK there is no mask to bind; the copy is released (and the native context's too, in the Vulkan block
@@ -3454,33 +3452,27 @@ void OnPresent(api::command_queue* queue, api::swapchain* swapchain, const api::
       addon::ApplyBeforeFgDx12(entry.before_fg, frame_settings, frame_facts, decision, before_fg_facts.outer_matches_primary);
       if (decision.state == addon::BeforeFgState::ARM_OUTER) entry.context->NoteDisplayedPresent(now, frame_facts.ngx_frame_generation);
     }
-    // HUD-less (design §5): use ReShade's Present with FG off too. With FG on this still needs the confirmed pre-FG route: tags taken
-    // after FG may belong to another frame. Both routes record only at Present, before any ReShade effects or Uplift technique.
+    // HUD-less (design §5): ReShade before frame generation on Direct3D 12 records NR into N at the present point only, on ReShade's
+    // immediate list, and never while ReShade's effects or an Uplift technique would change the frame after NR.
     std::optional<addon::HudPresentD3D12> early_hud;
     addon::HudBegun early_begun;
     ID3D12GraphicsCommandList* early_list = nullptr;
-    if (device_api == api::device_api::d3d12 && !Bridged(entry) && !entry.before_fg.outer_owns_frame) {
-      const bool frame_generation_active = addon::streamline::FrameGenerationActive(
-          fg_mode, before_fg_facts.ngx_live != 0u || entry.context->HasFrameGenerationCadence());
-      const bool ordered = entry.before_fg.early_confirmed || !frame_generation_active;
+    if (device_api == api::device_api::d3d12 && !Bridged(entry) && !entry.before_fg.outer_owns_frame && entry.before_fg.early_confirmed) {
       early_hud = HudPresentFor(state, entry, reinterpret_cast<ID3D12Device*>(device->get_native()),
-                                ordered && frame_settings.hudless_use == addon::HudlessUse::USE);
+                                fg_mode != addon::streamline::FgMode::OFF && frame_settings.hudless_use == addon::HudlessUse::USE);
       api::command_list* const immediate = (early_hud ? queue->get_immediate_command_list() : nullptr);
       if (immediate != nullptr) {
         early_hud->early = true;
         early_hud->effects_on = frame_facts.effects_on;
         early_hud->technique_expected = (entry.marker.handle != 0u);
-        early_hud->frame_generation_active = frame_generation_active;
         early_list = reinterpret_cast<ID3D12GraphicsCommandList*>(immediate->get_native());
-        early_begun = addon::BeginHudD3D12(*early_hud, early_list, reinterpret_cast<ID3D12Resource*>(entry.back_buffer.handle), state.fg_input.Presents());
+        early_begun = addon::BeginHudD3D12(*early_hud, early_list, reinterpret_cast<ID3D12Resource*>(entry.back_buffer.handle), state.fg_input.Presents(), now);
         if (early_begun.n) {
           target.resource = early_begun.n;
-          frame_facts.hudless_present = true;
           // Run flushes pending work before NR. Mark the native copy now so that flush submits it before reading N.
           immediate->barrier(api::resource{0u}, api::resource_usage::unordered_access, api::resource_usage::unordered_access);
         }
       }
-      if (!early_hud) NoteHudPresent(entry, false, addon::HudReason::CORRECTION_OFF, false);
     }
     const addon::TriggerPoint point = entry.before_fg.outer_owns_frame ? addon::TriggerPoint::NONE
         : entry.context->BeginFrame(frame_queue, frame_settings, frame_facts, target, entry.marker.handle != 0u, now);
@@ -3523,7 +3515,7 @@ void OnPresent(api::command_queue* queue, api::swapchain* swapchain, const api::
         queue->flush_immediate_command_list();  // the composer's fence follows the work it marks
         entry.hud_composer->Submitted(reinterpret_cast<ID3D12CommandQueue*>(queue->get_native()));
       }
-      if (early_hud) NoteHudPresent(entry, true, early_begun.reason, early_begun.n != nullptr && passes != 0u);
+      if (early_hud) NoteHudPresent(entry, true, early_begun.reason, early_begun.n != nullptr && passes != 0u, now);
     }
 
     // The safety latch, persisted so the next start keeps the DLSS placements off, and
@@ -3544,9 +3536,12 @@ void OnPresent(api::command_queue* queue, api::swapchain* swapchain, const api::
     // Source = Present game still needs it once MotionVectors wants DLSS's motion vectors there too.
     // Never for a bridged device: a bridge never records on a game's Direct3D 12 list, and a Direct3D 11 DLSS game must not turn state tracking
     // on for a mod's device.
-    addon::SetTracking(state.tracking_registered && state.settings.enabled && (before.dlss_seen || native_nr_live) && !Bridged(entry)
+    // A created handle can arm tracking ahead of its first evaluate, but does not reserve the NR route.
+    const bool track_native_nr_lists = ui::UsesNativeNrRouting(state.settings.native_nr_mode)
+        && state.bridge.Registry().LiveCount(ngx_hooks::FeatureKind::NEURAL_RENDERING, device) != 0u;
+    addon::SetTracking(state.tracking_registered && state.settings.enabled && (before.dlss_seen || track_native_nr_lists) && !Bridged(entry)
                        && state.dlss_unavailable_reason.empty()
-                       && (native_nr_live || state.settings.source != ui::PlacementSource::PRESENT
+                       && (track_native_nr_lists || state.settings.source != ui::PlacementSource::PRESENT
                            || state.settings.motion_vectors == ui::MotionVectorSource::AUTO
                            || state.settings.motion_vectors == ui::MotionVectorSource::DLSS
                            || (entry.before_fg.outer_owns_frame && frame_settings.motion_vectors)));
@@ -4077,7 +4072,7 @@ void OnReshadeOverlay(api::effect_runtime* runtime) {
         chain_note = status.chain_note;
         facts.chain_note = chain_note;
         view.ui_correction_note = status.ui_correction_note;
-        // HUD-less: a Present note also applies when the game supplies tags with FG off.
+        // HUD-less: while frame generation reads Uplift's output (Before FG), the note says what UI correction does there.
         if (!entry.hud_note.empty()) {
           view.ui_correction_note = entry.hud_note;
         } else if (state.settings.ui_correction != ui::UiCorrection::ON && state.fg_input.FrameGenerationReads(now)) {

@@ -74,8 +74,9 @@ bool SingleSampledLayer(const TaggedImage& image) {
 
 }  // namespace
 
-HudReason DecideHudFrame(bool use_wanted, const TakeResult& taken, const HudFrameFacts& back_buffer) {
+HudReason DecideHudFrame(bool use_wanted, bool frame_generation_reads, const TakeResult& taken, const HudFrameFacts& back_buffer) {
   if (!use_wanted) return HudReason::CORRECTION_OFF;
+  if (!frame_generation_reads) return HudReason::NOT_READ;
   if (!taken.frame) return (taken.reason == HudReason::USABLE ? HudReason::NOT_TAGGED : taken.reason);
   const TaggedImage& hudless = taken.frame->hudless;
   const TaggedImage& opacity = taken.frame->opacity;
@@ -95,15 +96,9 @@ HudReason DecideHudFrame(bool use_wanted, const TakeResult& taken, const HudFram
   } else if (hudless.denies_shader_reads || opacity.denies_shader_reads) {
     return HudReason::USAGE;
   }
-  // With FG running, N may be handed to its evaluate and must include the same effects as the displayed frame.
-  // With FG off, compose N into the real frame here; ReShade then applies its effects to that composed frame.
-  if (back_buffer.early && back_buffer.frame_generation_active && (back_buffer.effects_on || back_buffer.technique_expected)) {
-    return HudReason::EFFECTS_ON;
-  }
+  if (back_buffer.early && (back_buffer.effects_on || back_buffer.technique_expected)) return HudReason::EFFECTS_ON;
   return HudReason::USABLE;
 }
-
-bool IsHudFrameUsable(HudReason reason) noexcept { return reason == HudReason::USABLE; }
 
 void NoteHudFormats(HudReason reason, const TakeResult& taken, const HudFrameFacts& back_buffer) {
   if (reason != HudReason::FORMAT || !taken.frame) return;
@@ -122,17 +117,32 @@ void NoteHudFormats(HudReason reason, const TakeResult& taken, const HudFrameFac
 }
 
 std::string_view HudReasonText(HudReason reason) {
+  static_assert(text::HUD_REASON_TEXTS.size() == static_cast<size_t>(HudReason::COUNT));
   const auto index = static_cast<size_t>(reason);
   return (index < text::HUD_REASON_TEXTS.size() ? text::HUD_REASON_TEXTS[index] : std::string_view{});
 }
 
-bool HudSettle::Admit(HudReason reason) noexcept {
-  if (!IsHudFrameUsable(reason)) {
+HudReason HudSettle::Check(HudReason reason) noexcept {
+  if (unstable_) return HudReason::UNSTABLE;
+  if (reason != HudReason::USABLE) {
     usable_ = 0u;
-    return false;
+    return reason;
   }
   usable_ = std::min(usable_ + 1u, HUD_SETTLE_PRESENTS);
-  return usable_ >= HUD_SETTLE_PRESENTS;
+  return usable_ >= HUD_SETTLE_PRESENTS ? HudReason::USABLE : HudReason::SETTLING;
+}
+
+bool HudSettle::OnDropout(HudReason reason, std::chrono::steady_clock::time_point now) noexcept {
+  if (!IsHudDropoutReason(reason)) return unstable_;
+  constexpr auto retry_window = std::chrono::seconds(2);
+  usable_ = 0u;
+  unstable_ = unstable_ || (last_dropout_ && now - *last_dropout_ <= retry_window);
+  last_dropout_ = now;
+  return unstable_;
+}
+
+void HudSettle::Reset() noexcept {
+  *this = {};
 }
 
 }  // namespace uplift::addon
