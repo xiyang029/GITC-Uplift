@@ -33,9 +33,13 @@ class BeforeFgVk {
   struct HudPresentVk {
     HudTags* tags = nullptr;
     FgInput* input = nullptr;
-    HudSettle* settle = nullptr;
     bool use_wanted = false;
     std::chrono::steady_clock::time_point now;
+    bool inputs_only = false;
+    bool early = false;
+    bool effects_on = false;
+    bool technique_expected = false;
+    VkImageLayout back_buffer_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;  // Deferred OnBeginEffects callers supply the render-target layout.
   };
   struct HudOutcome {
     bool wanted = false;
@@ -52,6 +56,8 @@ class BeforeFgVk {
     std::string_view reason;
   };
   Frame Prepare(VkQueue queue, const VkPresentInfoKHR& app, color::Encoding encoding, const HudPresentVk* hud = nullptr);
+  // Ordinary Present already orders work on its own queue; no Before FG handoff or Present semaphore relay.
+  Frame PreparePresentHud(VkQueue queue, VkSwapchainKHR chain, uint32_t index, color::Encoding encoding, const HudPresentVk& hud);
   // Always after the route that used a Prepare with `hud`: puts the HUD back when `applied` (NR recorded passes into N and the present's
   // forwarding is intact) and leaves N where DLSS-G reads it.
   // `forwarding_failed`: the relay may have consumed the present's semaphores without signalling them again, so the composer's last
@@ -66,6 +72,7 @@ class BeforeFgVk {
                 const FrameSettings& settings, const FrameFacts& facts, bool holds_nr, bool& outer_ticked, std::chrono::steady_clock::time_point now,
                 const HudPresentVk* hud = nullptr);
  private:
+  Frame PrepareFrame(VkQueue queue, const VkPresentInfoKHR& app, color::Encoding encoding, const HudPresentVk* hud, bool ordinary);
   struct Image { VkImage resource{}; bool acquired = false; };
   struct Chain {
     Binding binding;
@@ -87,7 +94,7 @@ class BeforeFgVk {
     bool warned = false;
   };
   std::unordered_map<VkQueue, QueueHost> hosts_;
-  // HUD-less: each device's composer (null after a failed start, not retried), freed in DestroyDevice; the frame in progress.
+  // HUD-less: each device's successfully initialized composer, freed in DestroyDevice; failed starts may retry.
   color::HudComposerVk* ComposerFor(const Chain& chain);
   void BeginHud(const HudPresentVk& hud, VkQueue queue, const VkPresentInfoKHR& app, const Chain& chain, TakeResult taken, Frame* frame);
   std::unordered_map<VkDevice, std::unique_ptr<color::HudComposerVk>> composers_;

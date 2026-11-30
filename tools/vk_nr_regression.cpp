@@ -10,9 +10,11 @@
 #include <vector>
 #include "color/color_pipeline.hpp"
 #include "color/vk_color_pipeline.hpp"
+#include "color/hud_composer_vk.hpp"
 #include "nr/vk_handles.hpp"
 #include "sources/vk_nr_pipeline.hpp"
 #include "vk/interop.hpp"
+#include "vk/present_relay_host.hpp"
 
 using namespace uplift;
 void Check(bool yes, const char* what) { if (!yes) throw std::runtime_error(what); }
@@ -20,6 +22,12 @@ void Vk(VkResult r) { if (r != VK_SUCCESS) throw std::runtime_error("Vulkan resu
 constexpr VkImageSubresourceLayers layers{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
 constexpr VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
 std::atomic<unsigned> errors{0u};
+PFN_vkCreateImage hud_create_image = nullptr;
+unsigned hud_allocations_until_failure = 0u;
+VKAPI_ATTR VkResult VKAPI_CALL HudCreateImage(VkDevice device, const VkImageCreateInfo* info, const VkAllocationCallbacks* allocator, VkImage* image) {
+  if (hud_allocations_until_failure != 0u && --hud_allocations_until_failure == 0u) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+  return hud_create_image(device, info, allocator, image);
+}
 VKAPI_ATTR VkBool32 VKAPI_CALL Debug(VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT,
                                     const VkDebugUtilsMessengerCallbackDataEXT* message, void*) {
   if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) { ++errors; std::cerr << message->pMessage << '\n'; }
@@ -45,12 +53,12 @@ struct Gpu {
     uint32_t count = 0u; Vk(enumerate_layers(&count, nullptr)); std::vector<VkLayerProperties> available(count); Vk(enumerate_layers(&count, available.data()));
     for (auto& l : available) validation |= std::strcmp(l.layerName, "VK_LAYER_KHRONOS_validation") == 0;
     const char* layer = "VK_LAYER_KHRONOS_validation";
-    const char* extensions[] = {VK_EXT_DEBUG_UTILS_EXTENSION_NAME, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME};
+    const char* extensions[] = {VK_EXT_DEBUG_UTILS_EXTENSION_NAME, VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME};
     VkValidationFeatureEnableEXT sync = VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT;
     VkValidationFeaturesEXT features{.sType = VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT, .enabledValidationFeatureCount = 1u, .pEnabledValidationFeatures = &sync};
     VkApplicationInfo app{.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "Uplift NR regression", .apiVersion = VK_API_VERSION_1_2};
     VkInstanceCreateInfo create{.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pNext = validation ? &features : nullptr, .pApplicationInfo = &app,
-      .enabledLayerCount = validation ? 1u : 0u, .ppEnabledLayerNames = &layer, .enabledExtensionCount = validation ? 2u : 1u, .ppEnabledExtensionNames = extensions};
+      .enabledLayerCount = validation ? 1u : 0u, .ppEnabledLayerNames = &layer, .enabledExtensionCount = validation ? 3u : 2u, .ppEnabledExtensionNames = extensions};
     Vk(I<PFN_vkCreateInstance>("vkCreateInstance")(&create, nullptr, &instance));
     VkDebugUtilsMessengerCreateInfoEXT debug{.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
       .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT, .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT, .pfnUserCallback = Debug};
@@ -68,8 +76,8 @@ struct Gpu {
     VkPhysicalDeviceTimelineSemaphoreFeatures timeline{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, .timelineSemaphore = VK_TRUE};
     VkPhysicalDeviceFeatures supported{}; I<PFN_vkGetPhysicalDeviceFeatures>("vkGetPhysicalDeviceFeatures")(physical, &supported);
     VkPhysicalDeviceFeatures enabled{}; enabled.shaderStorageImageExtendedFormats = supported.shaderStorageImageExtendedFormats;
-    const char* push = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
-    VkDeviceCreateInfo dc{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &timeline, .queueCreateInfoCount = 1u, .pQueueCreateInfos = &q, .enabledExtensionCount = 1u, .ppEnabledExtensionNames = &push, .pEnabledFeatures = &enabled};
+    const char* device_extensions[] = {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    VkDeviceCreateInfo dc{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &timeline, .queueCreateInfoCount = 1u, .pQueueCreateInfos = &q, .enabledExtensionCount = 2u, .ppEnabledExtensionNames = device_extensions, .pEnabledFeatures = &enabled};
     Vk(I<PFN_vkCreateDevice>("vkCreateDevice")(physical, &dc, nullptr, &device)); gd = I<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr");
 #define RESOLVE(name) f.name = D<PFN_##name>(#name); Check(f.name != nullptr, #name);
     UPLIFT_VK_NR_FUNCTIONS(RESOLVE) UPLIFT_VK_NR_FUNCTIONS_WITH_KHR_ALIAS(RESOLVE) RESOLVE(vkCmdPushDescriptorSetKHR)
@@ -101,8 +109,8 @@ struct Gpu {
       .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, .oldLayout = from, .newLayout = to, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = image, .subresourceRange = range};
     f.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &b);
   }
-  vk::NrImage Image(uint32_t w, uint32_t h, VkFormat format, const void* data = nullptr, uint32_t pixel_bytes = 0u) {
-    vk::NrImage image; Check(vk::CreateNrImage(f, device, memory, format, w, h, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, true, &image), "Vulkan image allocation failed");
+  vk::NrImage Image(uint32_t w, uint32_t h, VkFormat format, const void* data = nullptr, uint32_t pixel_bytes = 0u, VkImageUsageFlags extra_usage = 0u) {
+    vk::NrImage image; Check(vk::CreateNrImage(f, device, memory, format, w, h, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | extra_usage, true, &image), "Vulkan image allocation failed");
     images.push_back(image); Transition(image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
     if (data) { auto b = MakeBuffer(size_t(w) * h * pixel_bytes); std::memcpy(b.mapped, data, size_t(w) * h * pixel_bytes);
       VkBufferImageCopy c{.imageSubresource = layers, .imageExtent = {w, h, 1u}}; upload(commands, b.buffer, image.image, VK_IMAGE_LAYOUT_GENERAL, 1u, &c); Transition(image.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL); }
@@ -324,4 +332,82 @@ void QueueOrder(Gpu& gpu) {
   std::cout<<"PASS Vulkan dual-queue ordering, queue-pair retirement, failed signal/wait and CPU fallback\n";
 }
 
-int main(){try{{Gpu gpu;Fusion(gpu);ExposureBlendRateLimitGpu(gpu);Present(gpu);QueueOrder(gpu);}Check(errors.load()==0u,"Vulkan validation errors");return 0;}catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<'\n';return 1;}}
+void HudAllocationRecovery(Gpu& gpu) {
+  auto backbuffer = gpu.Image(64u, 64u, VK_FORMAT_R8G8B8A8_UNORM);
+  auto hudless = gpu.Image(64u, 64u, VK_FORMAT_R8G8B8A8_UNORM);
+  auto opacity = gpu.Image(64u, 64u, VK_FORMAT_R8G8B8A8_UNORM);
+  gpu.Submit();
+  auto functions = gpu.f;
+  hud_create_image = functions.vkCreateImage;
+  functions.vkCreateImage = HudCreateImage;
+  const color::HudComposerVk::Inputs inputs = {.back_buffer = backbuffer.image, .format = VK_FORMAT_R8G8B8A8_UNORM, .size = {64u, 64u},
+      .hudless = hudless.image, .hudless_format = VK_FORMAT_R8G8B8A8_UNORM, .hudless_layout = VK_IMAGE_LAYOUT_GENERAL,
+      .opacity = opacity.image, .opacity_format = VK_FORMAT_R8G8B8A8_UNORM, .opacity_layout = VK_IMAGE_LAYOUT_GENERAL};
+  for (unsigned fail_at : {1u, 3u}) {
+    color::HudComposerVk composer;
+    std::string error;
+    const std::array families{gpu.family};
+    Check(composer.Initialize(functions, gpu.device, gpu.memory, gpu.family, families, &error), error.c_str());
+    hud_allocations_until_failure = fail_at;
+    Check(!composer.Begin(gpu.queues[0], {}, inputs, 1u), "HUD allocation fault was not exercised");
+    Check(hud_allocations_until_failure == 0u, "HUD allocation failed before the injected fault");
+    const auto recovered = composer.Begin(gpu.queues[0], {}, inputs, 2u);
+    Check(recovered.has_value(), "same-size Vulkan HUD images stayed locked out after an allocation failure");
+    Vk(composer.EndAndClose(gpu.queues[0], {}, false));
+    Vk(gpu.idle(gpu.device));
+    composer.Destroy();
+  }
+  std::cout << "PASS Vulkan HUD first/partial allocation failure, cleanup and same-size recovery\n";
+}
+
+void HudInputsOnlyCompose(Gpu& gpu, bool deferred = false) {
+  const std::array<uint32_t, 3> final_pixels{0xff333333u, 0xff333333u, 0xffccccccu};
+  const std::array<uint32_t, 3> hudless_pixels{0xff333333u, 0xff333333u, 0xff333333u};
+  const std::array<uint32_t, 3> alpha_pixels{0u, 0x80808080u, 0xffffffffu};
+  auto final = gpu.Image(3u, 1u, VK_FORMAT_R8G8B8A8_UNORM, final_pixels.data(), 4u, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+  auto hudless = gpu.Image(3u, 1u, VK_FORMAT_R8G8B8A8_UNORM, hudless_pixels.data(), 4u);
+  auto opacity = gpu.Image(3u, 1u, VK_FORMAT_R8G8B8A8_UNORM, alpha_pixels.data(), 4u);
+  const VkImageLayout back_buffer_layout = deferred ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+  gpu.Transition(final.image, VK_IMAGE_LAYOUT_GENERAL, back_buffer_layout);
+  gpu.Submit();
+  color::HudComposerVk composer;
+  std::string error;
+  const std::array families{gpu.family};
+  Check(composer.Initialize(gpu.f, gpu.device, gpu.memory, gpu.family, families, &error), error.c_str());
+  const color::HudComposerVk::Inputs inputs{.back_buffer = final.image, .format = VK_FORMAT_R8G8B8A8_UNORM, .size = {3u, 1u},
+      .hudless = hudless.image, .hudless_format = VK_FORMAT_R8G8B8A8_UNORM, .hudless_layout = VK_IMAGE_LAYOUT_GENERAL,
+      .opacity = opacity.image, .opacity_format = VK_FORMAT_R8G8B8A8_UNORM, .opacity_layout = VK_IMAGE_LAYOUT_GENERAL,
+      .back_buffer_layout = back_buffer_layout};
+  const auto begun = composer.Begin(gpu.queues[0], {}, inputs, 1u);
+  Check(begun.has_value(), "Vulkan HUD inputs only failed to begin without FG");
+  auto host = vk::PresentRelayHost::Create(gpu.f, gpu.device, gpu.queues[0], gpu.family, &error);
+  Check(host != nullptr, error.c_str());
+  Check(!host->BeginFrame({}), "Before FG accepted absent game completion semaphores");
+  Check(host->BeginOrdinaryFrame(), "ordinary Present required FG completion semaphores");
+  host->Register(begun->image, {3u, 1u});
+  host->Barrier(begun->image, vk::Usage::PRESENT, vk::Usage::COPY_DEST);
+  host->Barrier(begun->image, vk::Usage::COPY_DEST, vk::Usage::PRESENT);
+  Vk(host->FinishFrame());
+  // Simulate NR changing only N; no FG feature or FG read exists in this fixture.
+  gpu.Transition(begun->image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+  const VkClearColorValue corrected{.float32 = {.6f, .6f, .6f, 1.f}};
+  gpu.f.vkCmdClearColorImage(gpu.commands, begun->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &corrected, 1u, &range);
+  gpu.Transition(begun->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+  gpu.Submit();
+  Vk(composer.EndAndClose(gpu.queues[0], {}, true));
+  gpu.Transition(final.image, back_buffer_layout, VK_IMAGE_LAYOUT_GENERAL);
+  const auto output = gpu.Read(final, 3u, 1u, 4u);
+  gpu.Submit();
+  const auto* pixels = static_cast<const uint8_t*>(output.mapped);
+  const std::array<int, 3> expected{153, 102, 204};
+  for (size_t pixel = 0u; pixel < expected.size(); ++pixel)
+    for (size_t channel = 0u; channel < 3u; ++channel)
+      Check(std::abs(int(pixels[pixel * 4u + channel]) - expected[pixel]) <= 1, "Vulkan HUD-only composition changed clear, partial or opaque HUD pixels");
+  composer.Destroy();
+  host->Destroy();
+  gpu.Clear();
+  std::cout << "PASS Vulkan HUD inputs only without FG: clear/partial/opaque HUD pixel composition\n";
+  if (deferred) std::cout << "PASS Vulkan deferred HUD composition restores COLOR_ATTACHMENT_OPTIMAL\n";
+}
+
+int main(){try{{Gpu gpu;Fusion(gpu);ExposureBlendRateLimitGpu(gpu);Present(gpu);QueueOrder(gpu);HudAllocationRecovery(gpu);HudInputsOnlyCompose(gpu);HudInputsOnlyCompose(gpu,true);}Check(errors.load()==0u,"Vulkan validation errors");return 0;}catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<'\n';return 1;}}

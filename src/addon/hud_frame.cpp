@@ -76,7 +76,7 @@ bool SingleSampledLayer(const TaggedImage& image) {
 
 HudReason DecideHudFrame(bool use_wanted, bool frame_generation_reads, const TakeResult& taken, const HudFrameFacts& back_buffer) {
   if (!use_wanted) return HudReason::CORRECTION_OFF;
-  if (!frame_generation_reads) return HudReason::NOT_READ;
+  if (!frame_generation_reads && !back_buffer.inputs_only) return HudReason::NOT_READ;
   if (!taken.frame) return (taken.reason == HudReason::USABLE ? HudReason::NOT_TAGGED : taken.reason);
   const TaggedImage& hudless = taken.frame->hudless;
   const TaggedImage& opacity = taken.frame->opacity;
@@ -120,29 +120,6 @@ std::string_view HudReasonText(HudReason reason) {
   static_assert(text::HUD_REASON_TEXTS.size() == static_cast<size_t>(HudReason::COUNT));
   const auto index = static_cast<size_t>(reason);
   return (index < text::HUD_REASON_TEXTS.size() ? text::HUD_REASON_TEXTS[index] : std::string_view{});
-}
-
-HudReason HudSettle::Check(HudReason reason) noexcept {
-  if (unstable_) return HudReason::UNSTABLE;
-  if (reason != HudReason::USABLE) {
-    usable_ = 0u;
-    return reason;
-  }
-  usable_ = std::min(usable_ + 1u, HUD_SETTLE_PRESENTS);
-  return usable_ >= HUD_SETTLE_PRESENTS ? HudReason::USABLE : HudReason::SETTLING;
-}
-
-bool HudSettle::OnDropout(HudReason reason, std::chrono::steady_clock::time_point now) noexcept {
-  if (!IsHudDropoutReason(reason)) return unstable_;
-  constexpr auto retry_window = std::chrono::seconds(2);
-  usable_ = 0u;
-  unstable_ = unstable_ || (last_dropout_ && now - *last_dropout_ <= retry_window);
-  last_dropout_ = now;
-  return unstable_;
-}
-
-void HudSettle::Reset() noexcept {
-  *this = {};
 }
 
 }  // namespace uplift::addon

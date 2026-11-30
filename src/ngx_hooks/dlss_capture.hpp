@@ -4,7 +4,6 @@
 
 #include "ngx_hooks/feature_registry.hpp"
 #include "nr/ngx.hpp"
-#include "nr/native_inputs.hpp"
 #include "nr/types.hpp"
 #include "nr/vk_handles.hpp"
 
@@ -19,7 +18,6 @@ struct NativeNrInputs {
   std::optional<bool> depth_inverted;
   bool ui_correction = false;
   bool enabled = true;
-  nr::NativeInputStatuses input_status{};
   // Expected entry state from the NGX contract: shader-read for distinct Color, UAV when Color aliases Output.
   // This is not queried from the resource; the barrier trace is diagnostic and incomplete.
   D3D12_RESOURCE_STATES color_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -55,9 +53,6 @@ struct DlssFrame {
 // An absent NativeNrInputs means this is not a game-owned NR call; a present one carrying ENABLED=false is a call the game disabled.
 [[nodiscard]] inline bool NativeNrEnabled(const DlssFrame& frame) noexcept {
   return frame.native_nr.has_value() && frame.native_nr->enabled;
-}
-[[nodiscard]] inline bool NativeNrDisabled(const DlssFrame& frame) noexcept {
-  return frame.native_nr.has_value() && !frame.native_nr->enabled;
 }
 
 [[nodiscard]] DlssFrame CaptureDlssFrame(const NVSDK_NGX_Parameter& parameters, const NVSDK_NGX_Handle* handle,

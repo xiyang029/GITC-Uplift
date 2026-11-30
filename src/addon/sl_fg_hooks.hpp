@@ -25,10 +25,10 @@ void SetForceMultiplier(uint32_t multiplier);
 void SetHudInputsOnly(bool enabled);
 [[nodiscard]] bool HudInputsOnlyWanted();
 [[nodiscard]] bool HudInputsOnlyActive();  // true only after the backend accepted this mode's Off
+// Original game request, before addon overrides. False before a supported enabled request or after shutdown.
+// Panel/preset replays and the inputs-only backend Off do not change it.
+[[nodiscard]] bool GameRequestsFrameGeneration();
 void NoteFgEvaluate();
-// The selected Present's previous UI-correction outcome, in addition to tag availability.
-void TraceHudInputs(uint64_t hudless, uint64_t opacity, bool recent_hudless, bool recent_opacity, std::string_view correction);
-
 // Dynamic MFG: submit DLSSGMode::eDynamic and let NVIDIA's provider own multiplier selection
 // and pacing. `target_fps` 0 = follow the active display refresh rate.
 void SetDynamicMfg(bool enabled, uint32_t target_fps);

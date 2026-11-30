@@ -1258,19 +1258,8 @@ PipelineResult NrPipeline::RecordUav(ID3D12GraphicsCommandList* list, const UavT
   }
   const nr::Rect copied = separate_source ? color_region : nr::Rect{.width = size.width, .height = size.height};
   nr::FrameInputs nr_inputs = inputs;
-  nr::NativeInputReport report{.status = inputs.native_input_status, .foveated = foveated};
-  // Direct pipeline clients need no capture metadata. Preserve an explicit rejection/disable reason.
-  const std::array reported_inputs = {inputs.depth, inputs.motion, inputs.control_mask, inputs.backbuffer, inputs.ui, inputs.ui_alpha};
-  for (size_t i = 0u; i < reported_inputs.size(); ++i) {
-    if (reported_inputs[i].resource != nullptr) report.status[i] = nr::NativeInputStatus::READY;
-  }
   if (foveated) {
-    if (inputs.motion.resource != nullptr) {
-      const bool supported = MotionViewFormat(inputs.motion.resource->GetDesc().Format).has_value();
-      const bool converted = ConvertWorkMotion(list, slot, nr_inputs, work);
-      report.status[1] = converted ? nr::NativeInputStatus::REMAPPED
-          : supported ? nr::NativeInputStatus::REMAP_FAILED : nr::NativeInputStatus::FORMAT_UNSUPPORTED;
-    }
+    if (inputs.motion.resource != nullptr) ConvertWorkMotion(list, slot, nr_inputs, work);
     if (inputs.native_nr) {
       const std::array bindings = {&nr_inputs.depth, &nr_inputs.control_mask, &nr_inputs.backbuffer, &nr_inputs.ui, &nr_inputs.ui_alpha};
       for (uint32_t i = 0u; i < bindings.size(); ++i) {
@@ -1284,9 +1273,6 @@ PipelineResult NrPipeline::RecordUav(ID3D12GraphicsCommandList* list, const UavT
                                               native_formats[i], work.image, work.foveation);
           Transition(list, remapped, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, COMPUTE_READ);
         }
-        const size_t report_index = i == 0u ? 0u : i + 1u;
-        report.status[report_index] = recorded ? nr::NativeInputStatus::REMAPPED
-            : native_formats[i] == DXGI_FORMAT_UNKNOWN ? nr::NativeInputStatus::FORMAT_UNSUPPORTED : nr::NativeInputStatus::REMAP_FAILED;
         if (recorded) *bindings[i] = {remapped, {0u, 0u, work.image.width, work.image.height}};
         else WarnOnce(&native_input_warned_, "Native NR: an optional input could not follow the foveated grid; binding null instead");
       }
@@ -1294,19 +1280,6 @@ PipelineResult NrPipeline::RecordUav(ID3D12GraphicsCommandList* list, const UavT
         nr_inputs.ui_correction = false;
       }
     } else nr_inputs.depth = {};  // the ordinary After-DLSS path has no warped depth
-  }
-  if (inputs.native_nr) {
-    report.zero_motion = nr_inputs.motion.resource == nullptr;
-    report.ui_correction = nr_inputs.ui_correction;
-    if (!native_input_report_ || *native_input_report_ != report) {
-      native_input_report_ = report;
-      nr::Logf(nr::LogLevel::INFO,
-          "Native NR inputs: Depth={}; Motion={}{}; ControlMask={}; Backbuffer={}; UI={}; UIAlpha={}; foveated={}; UI correction={}; work={}x{}",
-          nr::NativeInputStatusName(report.status[0]), nr::NativeInputStatusName(report.status[1]),
-          report.zero_motion ? " -> zero-motion" : "", nr::NativeInputStatusName(report.status[2]),
-          nr::NativeInputStatusName(report.status[3]), nr::NativeInputStatusName(report.status[4]),
-          nr::NativeInputStatusName(report.status[5]), foveated, report.ui_correction, work.image.width, work.image.height);
-    }
   }
   const MotionSource motion_source = (nr_inputs.motion.resource != nullptr ? MotionSource::DIRECT : MotionSource::NONE);
   profile.Copied();

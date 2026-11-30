@@ -41,8 +41,7 @@ struct Routing final : addon::NgxRouting {
   ngx_hooks::SrOverrides DlssPresetOverrides() override { return sr; }
   ngx_hooks::SrOverrides RrPresetOverrides() override { return rr; }
   std::optional<nr::Controls> NativeNrParameterOverrides() override { return std::nullopt; }
-  bool BeforeNativeNrEvaluate(ID3D12GraphicsCommandList*, const ngx_hooks::DlssFrame&, const void*) override { return false; }
-  void NoteNativeNrHookBypass(const void*, uint64_t, ID3D12GraphicsCommandList*, std::string_view) override {}
+  bool BeforeNativeNrEvaluate(ID3D12GraphicsCommandList*, const ngx_hooks::DlssFrame&) override { return false; }
   void OnNativeNrEvaluate(const void*, ID3D12GraphicsCommandList*, const ngx_hooks::DlssFrame&) override {}
   const void* DeviceOf(ID3D12GraphicsCommandList*) override { return nullptr; }
   nr::Size SwapchainSize(const void*) override { return {}; }

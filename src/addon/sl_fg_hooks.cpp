@@ -38,11 +38,11 @@ using GetFeatureFunctionFn = PFun_slGetFeatureFunction*;
 std::atomic<uint32_t> g_force_multiplier{0u};   // 0 = follow the game; 2..kMaxMultiplier = force
 std::atomic<bool> g_hud_inputs_only{false};
 std::atomic<bool> g_hud_inputs_active{false};
+std::atomic<bool> g_game_fg_requested{false};
 enum class HudInputsResult { WAITING, ACCEPTED, REFUSED, UNSUPPORTED };
 std::atomic<HudInputsResult> g_hud_inputs_result{HudInputsResult::WAITING};
 std::atomic<uint64_t> g_hud_fg_evaluates{0u};
 std::atomic<uint32_t> g_hud_presented_batch{0u};
-std::atomic<uint64_t> g_hud_trace_at{0u};
 // The provider reports numFramesToGenerateMax 5 (6x) on this stack; the panel offers up to 6x.
 constexpr uint32_t kMaxMultiplier = 6u;
 std::atomic<bool> g_dynamic_enabled{false};
@@ -319,13 +319,15 @@ bool SubmitDrainOff() {
 // through the panel's wrapper, not the raw function: the multiplier and option rows a player set must
 // still stand after the switch -- the drain only borrows the submission to release the model.
 sl::Result HookedSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options);
+sl::Result SetOptionsAt(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options, FixedRetryClock::time_point now,
+                       bool game_request = true);
 
 void ResumeGameRequest() {
   sl::ViewportHandle viewport{};
   sl::DLSSGOptions options{};
   if (!LastEnabledRequest(viewport, options)) return;
   LogSlResult("resubmitted the game's own frame-generation options after the FG preset switch",
-              HookedSetOptions(viewport, options));
+              SetOptionsAt(viewport, options, FixedRetryClock::now(), false));
 }
 
 void CacheReplaySubmission(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options) {
@@ -450,10 +452,15 @@ sl::Result CallSetOptions(const sl::ViewportHandle& viewport, const sl::DLSSGOpt
   return result;
 }
 
-sl::Result SetOptionsAt(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options, FixedRetryClock::time_point now) {
+sl::Result SetOptionsAt(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options, FixedRetryClock::time_point now, bool game_request) {
   const std::lock_guard guard(g_lifecycle_mutex);
   const auto real = g_real_set_options.load(std::memory_order_acquire);
   if (real == nullptr) return sl::Result::eErrorNotInitialized;
+  if (game_request) {
+    g_game_fg_requested.store(options.structType == sl::DLSSGOptions::s_structType
+        && options.structVersion >= sl::kStructVersion1 && options.structVersion <= sl::kStructVersion5
+        && KnownMode(options.mode) && options.mode != sl::DLSSGMode::eOff, std::memory_order_release);
+  }
   CacheReplaySubmission(viewport, options);
   if (!KnownMode(options.mode)) {
     g_fixed_refusals.clear();
@@ -855,6 +862,7 @@ void ProbeDynamicSupport(const sl::ViewportHandle& viewport) {
 
 void BeforeShutdown() {
   const std::lock_guard guard(g_lifecycle_mutex);
+  g_game_fg_requested.store(false, std::memory_order_release);
   g_shutting_down = true;
   g_real_set_options.store(nullptr, std::memory_order_release);
   g_real_get_state.store(nullptr, std::memory_order_release);
@@ -888,7 +896,6 @@ void BeforeShutdown() {
   g_hud_inputs_result.store(HudInputsResult::WAITING, std::memory_order_release);
   g_hud_fg_evaluates.store(0u, std::memory_order_relaxed);
   g_hud_presented_batch.store(0u, std::memory_order_relaxed);
-  g_hud_trace_at.store(0u, std::memory_order_relaxed);
 }
 
 void AfterShutdown() {
@@ -913,7 +920,6 @@ void SetHudInputsOnly(bool enabled) {
     g_hud_fg_evaluates.store(0u, std::memory_order_relaxed);
     g_hud_presented_batch.store(0u, std::memory_order_relaxed);
   }
-  g_hud_trace_at.store(0u, std::memory_order_relaxed);
   g_replay_pending.store(true, std::memory_order_release);
   nr::Logf(nr::LogLevel::INFO, "sl-fg: HUD inputs only {}; {}", enabled ? "on" : "off",
            enabled ? "submitting real backend Off; the game must still provide HUD-less/opacity tags"
@@ -922,22 +928,10 @@ void SetHudInputsOnly(bool enabled) {
 
 bool HudInputsOnlyWanted() { return g_hud_inputs_only.load(std::memory_order_acquire); }
 bool HudInputsOnlyActive() { return g_hud_inputs_active.load(std::memory_order_acquire); }
+bool GameRequestsFrameGeneration() { return g_game_fg_requested.load(std::memory_order_acquire); }
 
 void NoteFgEvaluate() {
   if (HudInputsOnlyWanted() || HudInputsOnlyActive()) g_hud_fg_evaluates.fetch_add(1u, std::memory_order_relaxed);
-}
-
-void TraceHudInputs(uint64_t hudless, uint64_t opacity, bool recent_hudless, bool recent_opacity, std::string_view correction) {
-  if (!HudInputsOnlyWanted() && !HudInputsOnlyActive()) return;
-  const uint64_t now = GetTickCount64();
-  uint64_t previous = g_hud_trace_at.load(std::memory_order_relaxed);
-  if (previous != 0u && now - previous < 5000u) return;
-  if (!g_hud_trace_at.compare_exchange_strong(previous, now, std::memory_order_relaxed)) return;
-  nr::Logf(nr::LogLevel::INFO,
-           "sl-fg: HUD inputs only trace: wanted={} backend_off_accepted={} result={} HUD-less tags={} opacity tags={} recent={}/{} NGX FG evaluate calls={} last presented batch={}; previous UI correction: {}",
-           HudInputsOnlyWanted(), HudInputsOnlyActive(), static_cast<uint32_t>(g_hud_inputs_result.load(std::memory_order_acquire)),
-           hudless, opacity, recent_hudless, recent_opacity, g_hud_fg_evaluates.load(std::memory_order_relaxed),
-           g_hud_presented_batch.load(std::memory_order_relaxed), correction);
 }
 
 void SetDynamicMfg(bool enabled, uint32_t target_fps) {
@@ -1067,7 +1061,7 @@ void RefreshFromPanel() {
   if (dynamic && !HudInputsOnlyWanted() && !g_dynamic_support_seen.load(std::memory_order_acquire)) {
     ProbeDynamicSupport(viewport);  // the game's own GetState may predate FG being enabled
   }
-  const sl::Result result = HookedSetOptions(viewport, options);
+  const sl::Result result = SetOptionsAt(viewport, options, FixedRetryClock::now(), false);
   LogSlResult(HudInputsOnlyWanted() ? "HUD inputs only: live Off replay" : "live game-request replay", result);
 }
 

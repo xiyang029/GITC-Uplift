@@ -198,6 +198,7 @@ struct HelperFrame {
   vk::GameHost* outer_vulkan_host = nullptr;
   vk::ImageInfo outer_vulkan_image;
   color::ColorSpace outer_color_space = color::ColorSpace::UNKNOWN;
+  vk::GameHost* present_vulkan_host = nullptr;  // Ordinary Present HUD target; does not select the Before FG route.
 };
 
 class HelperFront {

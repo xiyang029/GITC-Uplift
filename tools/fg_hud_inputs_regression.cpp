@@ -99,6 +99,7 @@ sl::Result FeatureResolver(sl::Feature, const char* name, void*& function) {
 }
 
 void Wrappers() {
+  Check(!GameRequestsFrameGeneration(), "correction allowed before any original game request");
   g_real_set_options.store(&Backend);
   g_real_get_state.store(&BackendState);
   const sl::ViewportHandle viewport{};
@@ -212,6 +213,60 @@ void Wrappers() {
   NoteFgEvaluate();
   Check(ReadLiveState().fg_evaluates == 2u, "disabled mode kept collecting evaluate counts");
   std::cout << "PASS observed evaluate counts and unmodified real presentation answers\n";
+}
+
+void GameRequestGate() {
+  g_real_set_options.store(&Backend);
+  SetForceMultiplier(0u);
+  SetDynamicMfg(false, 0u);
+  SetHudInputsOnly(true);
+  backend_result = sl::Result::eOk;
+  const sl::ViewportHandle viewport{27u};
+  sl::DLSSGOptions game{};
+  game.mode = sl::DLSSGMode::eOn;
+  Check(HookedSetOptions(viewport, game) == sl::Result::eOk
+        && GameRequestsFrameGeneration() && submitted.back().mode == sl::DLSSGMode::eOff,
+        "forced backend Off was attributed to the game");
+  SetForceMultiplier(3u);
+  RefreshFromPanel();
+  Check(GameRequestsFrameGeneration() && submitted.back().mode == sl::DLSSGMode::eOff,
+        "panel replay changed the original enabled game request");
+  game.mode = sl::DLSSGMode::eOff;
+  Check(HookedSetOptions(viewport, game) == sl::Result::eOk
+        && !GameRequestsFrameGeneration() && HudInputsOnlyActive(),
+        "menu-like game Off was not observed before overrides");
+  game.mode = sl::DLSSGMode::eOn;
+  Check(HookedSetOptions(viewport, game) == sl::Result::eOk && GameRequestsFrameGeneration(),
+        "game On after menu-like Off was not observed");
+  for (const auto mode : {sl::DLSSGMode::eAuto, sl::DLSSGMode::eDynamic, sl::DLSSGMode::eOn}) {
+    game.mode = mode;
+    Check(HookedSetOptions(viewport, game) == sl::Result::eOk && GameRequestsFrameGeneration()
+          && submitted.back().mode == sl::DLSSGMode::eOff,
+          "enabled original mode did not permit inputs-only correction with backend Off");
+  }
+  backend_result = sl::Result::eErrorInvalidState;
+  Check(HookedSetOptions(viewport, game) == backend_result, "inputs-only mode hid the real backend refusal");
+  game.mode = sl::DLSSGMode::eOff;
+  Check(HookedSetOptions(viewport, game) == backend_result && !GameRequestsFrameGeneration(),
+        "game Off did not stop inputs-only correction when the backend refused");
+  SetForceMultiplier(4u);
+  RefreshFromPanel();
+  Check(!GameRequestsFrameGeneration(), "panel replay revived correction after game Off");
+  game.mode = sl::DLSSGMode::eOn;
+  Check(HookedSetOptions(viewport, game) == backend_result && GameRequestsFrameGeneration(),
+        "raw game On was confused with the backend result");
+  const size_t before_unknown = submitted.size();
+  game.structVersion = 99u;
+  Check(HookedSetOptions(viewport, game) == sl::Result::eErrorUnsupportedInterface
+        && !GameRequestsFrameGeneration() && submitted.size() == before_unknown,
+        "unsupported ABI permitted correction or reached the backend");
+  backend_result = sl::Result::eOk;
+  game.structVersion = 5u;
+  SetHudInputsOnly(false);
+  SetForceMultiplier(0u);
+  Check(HookedSetOptions(viewport, game) == sl::Result::eOk, "game request test restore failed");
+  RefreshFromPanel();
+  std::cout << "PASS original game FG gate: Off/On recovery, Auto/Dynamic, replays, refusal and ABI\n";
 }
 
 void FixedMultiplierRetry() {
@@ -339,9 +394,11 @@ void ReplayAndDrain() {
   // Exercise the real tick completion path: timeout must restore the newest game request.
   g_drain_started_ms.store(GetTickCount64() - kDrainTimeoutMs);
   g_drain_resets.store(addon::FgPresetResets());
+  const bool game_requested = GameRequestsFrameGeneration();
   FgPresetTick();
   Check(!Draining() && submitted.back().mode == sl::DLSSGMode::eOn && submitted.back().colorWidth == 2560u,
         "drain did not restore the latest game request");
+  Check(GameRequestsFrameGeneration() == game_requested, "preset restore changed the original game request");
   std::cout << "PASS viewport extension lifetime, real drain submissions, refusal and live resume\n";
 }
 
@@ -360,6 +417,7 @@ void ShutdownAndReinitialize() {
   g_drain_resets.store(42u);
   g_real_get_feature_function.store(reinterpret_cast<void*>(&FeatureResolver));
   BeforeShutdown();
+  Check(!GameRequestsFrameGeneration(), "shutdown retained an enabled game request");
   Check(g_real_set_options.load() == nullptr && g_real_get_state.load() == nullptr,
         "shutdown retained plugin function addresses");
   Check(!g_replay_valid && !g_replay_pending.load()
@@ -391,6 +449,7 @@ void ShutdownAndReinitialize() {
   RefreshFromPanel();
   FgPresetTick();
   Check(submitted.size() == before, "shutdown replayed into an old plugin");
+  Check(!GameRequestsFrameGeneration(), "stale wrappers revived correction after shutdown");
   AfterShutdown();
   Check(HookedGetFeatureFunction(sl::kFeatureDLSS_G, "slDLSSGSetOptions", function) == sl::Result::eErrorNotInitialized,
         "uninitialized runtime query fabricated a plugin address");
@@ -403,6 +462,7 @@ void ShutdownAndReinitialize() {
   g_replay_pending.store(true);
   RefreshFromPanel();
   Check(submitted.size() == before, "new plugin inherited the old instance's replay");
+  Check(!GameRequestsFrameGeneration(), "new plugin inherited an enabled game request");
   Check(HookedSetOptions(viewport, game) == sl::Result::eOk && replacement_calls == 1u
         && submitted.back().mode == sl::DLSSGMode::eOff, "replacement plugin did not receive the preserved panel choice");
   SetHudInputsOnly(false);
@@ -827,6 +887,7 @@ void SettingsAndText() {
 int main() {
   try {
     uplift::addon::slfg::Wrappers();
+    uplift::addon::slfg::GameRequestGate();
     uplift::addon::slfg::FixedMultiplierRetry();
     uplift::addon::slfg::ReplayAndDrain();
     uplift::addon::slfg::ShutdownAndReinitialize();

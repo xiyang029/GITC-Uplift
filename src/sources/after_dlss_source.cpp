@@ -59,8 +59,6 @@ GameFrame ReadGameFrame(const ngx_hooks::DlssFrame& frame, ID3D12Resource* resou
     game.inputs.ui_alpha = native.ui_alpha;
     game.inputs.ui_correction = native.ui_correction;
     game.inputs.native_nr = true;
-    game.inputs.native_input_status = native.input_status;
-    if (!config.motion_vectors) game.inputs.native_input_status[1] = nr::NativeInputStatus::DISABLED;
     if (!config.depth_inverted && native.depth_inverted) game.inputs.depth_inverted = *native.depth_inverted ? 1 : 0;
   }
   return game;
@@ -71,7 +69,7 @@ PipelineResult AfterDlssSource::Run(DlssFrameHost& host, const ngx_hooks::DlssFr
   // Pessimistic; only a frame that applies NR clears the owed reset.
   const bool reset_was_owed = std::exchange(reset_owed_, true);
   ID3D12GraphicsCommandList* const list = host.NativeList();
-  if (list == nullptr || frame.output == nullptr) return {.reason = nr::SkipReason::INVALID_INPUT};
+  if (list == nullptr || frame.output == nullptr || (config.replace_native_nr && frame.color == nullptr)) return {.reason = nr::SkipReason::INVALID_INPUT};
   if (!host.StateKnown()) return {.reason = nr::SkipReason::LIST_STATE_UNKNOWN};
   // Only direct lists are supported; runtime safety on compute lists is unverified.
   if (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return {.reason = nr::SkipReason::COMPUTE_QUEUE};

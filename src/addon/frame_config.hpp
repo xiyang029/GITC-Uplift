@@ -46,6 +46,10 @@ enum class FgPresentPath {
 // HUD-less: whether NR may run on the game's HUD-less image at Present. Only UICorrection On uses it.
 enum class HudlessUse : uint8_t { NEVER, USE };
 
+[[nodiscard]] inline bool HudInputsOnlyCorrection(const ui::Settings& settings) {
+  return settings.fg_hud_inputs_only && settings.ui_correction == ui::UiCorrection::ON;
+}
+
 // The settings one frame runs with on its route: BuildFrameSettings's output (the user's settings, the drag and the controls'
 // coalescer at the present), which a route adjusts on its own copy only to drain at once (NO_GRACE), to run at Present (`source`, `pre_upscale`) or for
 // Before FG's outer inputs (ApplyOuterInputs: the three motion fields). Used by the evaluates until the next present.

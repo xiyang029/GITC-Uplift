@@ -219,8 +219,6 @@ bool HudComposerVk::EnsureRing(const Inputs& inputs, uint64_t present_number) {
       && ring_->size.height == inputs.size.height) {
     return true;
   }
-  if (allocation_failed_ && failed_format_ == inputs.format && failed_size_.width == inputs.size.width && failed_size_.height == inputs.size.height) return false;
-  allocation_failed_ = false;
   const Pass pass = PassFor(inputs.format);
   if (pass.storage == Storage::NONE || pipelines_[static_cast<size_t>(pass.storage)] == VK_NULL_HANDLE) return false;
   if (ring_) {
@@ -259,15 +257,15 @@ bool HudComposerVk::EnsureRing(const Inputs& inputs, uint64_t present_number) {
                      Stored(inputs.hudless_format), &ring->hudless_copy);
   }
   if (!made) {
-    nr::Logf(nr::LogLevel::WARN, "HUD-less composer (Vulkan): its images ({}x{}) could not be made; the HUD-less image is hidden until the size or format changes",
-             inputs.size.width, inputs.size.height);
+    if (!std::exchange(allocation_warned_, true)) {
+      nr::Logf(nr::LogLevel::WARN, "HUD-less composer (Vulkan): its images ({}x{}) could not be made; this frame skips correction and later frames retry",
+               inputs.size.width, inputs.size.height);
+    }
     FreeRing(*ring);
-    allocation_failed_ = true;
-    failed_format_ = inputs.format;
-    failed_size_ = inputs.size;
     return false;
   }
   ring_ = std::move(ring);
+  allocation_warned_ = false;
   next_slot_ = 0u;
   return true;
 }
@@ -312,7 +310,7 @@ std::optional<HudComposerVk::Begun> HudComposerVk::Begin(VkQueue queue, std::spa
   next_slot_ = (slot_ + 1u) % RING;
   frame_ = inputs;
   begun_ = true;
-  return Begun{.image = slot.n->image, .format = PassFor(inputs.format).stored, .ngx = &slot.n->ngx};
+  return Begun{.image = slot.n->image, .ngx = &slot.n->ngx};
 }
 
 VkResult HudComposerVk::EndAndClose(VkQueue queue, std::span<const VkSemaphore> present_waits, bool applied) {
@@ -335,7 +333,7 @@ VkResult HudComposerVk::EndAndClose(VkQueue queue, std::span<const VkSemaphore> 
     if (!ring.hudless_copy.image) slot.transient.push_back(hudless_view);
     slot.transient.push_back(opacity_view);
     const std::array<VkImageMemoryBarrier, 6> before = {
-        Barrier(frame_.back_buffer, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+        Barrier(frame_.back_buffer, frame_.back_buffer_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
         Barrier(ring.final_copy.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
         Barrier(slot.n->image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, READ),
         Barrier(hudless, hudless_layout, READ),
@@ -373,7 +371,7 @@ VkResult HudComposerVk::EndAndClose(VkQueue queue, std::span<const VkSemaphore> 
     functions_.vkCmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr,
                                     0u, nullptr, static_cast<uint32_t>(to_copy.size()), to_copy.data());
     functions_.vkCmdCopyImage(buffer, ring.output.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, frame_.back_buffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &copy);
-    const std::array<VkImageMemoryBarrier, 3> after = {Barrier(frame_.back_buffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR),
+    const std::array<VkImageMemoryBarrier, 3> after = {Barrier(frame_.back_buffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, frame_.back_buffer_layout),
                                                        Barrier(hudless, READ, hudless_layout),
                                                        Barrier(frame_.opacity, READ, frame_.opacity_layout)};
     functions_.vkCmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0u, 0u,

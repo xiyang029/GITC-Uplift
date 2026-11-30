@@ -80,8 +80,9 @@ std::string_view ModeName(FgMode mode);
 
 // Whether the overlay shows the game's frame generation as running: the stage diagram's FG box and the Before FG choice read this one
 // fact. `detected`: the device's frame generation detector or a running Before FG pass; `owns_frame`: Before FG's outer Present owns the frame.
+// A known Off remains Off when HUD inputs only owns that Present.
 [[nodiscard]] constexpr bool FrameGenerationShown(FgMode mode, bool detected, bool owns_frame) {
-  return owns_frame || FrameGenerationActive(mode, detected);
+  return FrameGenerationActive(mode, detected || owns_frame);
 }
 
 }  // namespace uplift::addon::streamline

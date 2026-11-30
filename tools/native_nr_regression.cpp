@@ -16,9 +16,9 @@
 #include <DirectXPackedVector.h>
 #include "native_nr_test_gpu.hpp"
 #include "native_nr_parameter_view.hpp"
-#include "addon/command_list_tracker.hpp"
 #include "addon/device_context.hpp"
 #include "addon/frame_config.hpp"
+#include "addon/ngx_bridge.hpp"
 #include "addon/sl_nr_viewports.hpp"
 #include "ngx_hooks/dlss_capture.hpp"
 #include "nr/host.hpp"
@@ -31,10 +31,6 @@ using Microsoft::WRL::ComPtr;
 using namespace uplift;
 using namespace uplift::native_nr_test;
 namespace {
-std::vector<std::string> input_logs;
-std::vector<std::string> frame_logs;
-std::vector<std::string> gap_logs;
-std::vector<std::string> submit_logs;
 void NativeModes() {
   constexpr std::array<std::string_view, 3> keys = {"OverrideNativeNrParameters", "UpliftAfterNativeNr", "ReplaceNativeNr"};
   const auto apply = [&](ui::Settings& settings, size_t mode, bool on) {
@@ -136,14 +132,10 @@ struct Runtime final : nr::Host {
   std::chrono::steady_clock::time_point Now() override { return std::chrono::steady_clock::now(); }
   void Transition(ID3D12GraphicsCommandList* list, ID3D12Resource* image, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) override { Barrier(list, image, before, after); }
 };
-void Trace(addon::ListState& tracked, ID3D12Resource* image, D3D12_RESOURCE_STATES state) {
-  tracked.barrier_trace[tracked.barrier_trace_count++] = {.resource = reinterpret_cast<uint64_t>(image), .after = static_cast<uint32_t>(state)};
-}
 void CaptureAndPolicy(Gpu& gpu) {
   std::vector<uint32_t> pixels(size_t(672u) * 384u, 0xff404040u);
   auto color = gpu.Texture(672u, 384u, DXGI_FORMAT_R8G8B8A8_UNORM, pixels.data(), 4u);
   auto output = gpu.Texture(672u, 384u, DXGI_FORMAT_R8G8B8A8_UNORM, pixels.data(), 4u, UAV);
-  auto no_uav = gpu.Texture(672u, 384u, DXGI_FORMAT_R8G8B8A8_UNORM, pixels.data(), 4u, READ, D3D12_RESOURCE_FLAG_NONE);
   auto mask = gpu.Texture(672u, 384u, DXGI_FORMAT_R8G8B8A8_UNORM, pixels.data(), 4u);
   Parameters parameters; parameters.Set(nr::keys::COLOR.resource, color.Get()); parameters.Set(nr::keys::OUTPUT.resource, output.Get());
   parameters.Set(nr::keys::COLOR.subrect.base_x, 32u); parameters.Set(nr::keys::COLOR.subrect.base_y, 24u);
@@ -151,69 +143,43 @@ void CaptureAndPolicy(Gpu& gpu) {
   parameters.Set(nr::keys::CONTROL_MASK.resource, mask.Get()); parameters.Set(nr::keys::DEPTH.resource, mask.Get());
   parameters.Set(nr::keys::MVEC.resource, mask.Get()); parameters.Set(nr::keys::BACKBUFFER.resource, color.Get());
   parameters.Set(nr::keys::UI.resource, mask.Get()); parameters.Set(nr::keys::UI_ALPHA.resource, mask.Get());
+  parameters.Set(nr::keys::UI_ALPHA.subrect.base_x, 8u); parameters.Set(nr::keys::UI_ALPHA.subrect.width, 640u);
   parameters.Set(nr::keys::DEPTH_INVERTED, 1u); parameters.Set(nr::keys::UI_CORRECTION, 1); parameters.Set(nr::keys::RESET, 1u);
-  auto original = ngx_hooks::CaptureNativeNrFrame(parameters, nullptr, {});
+  const auto original = ngx_hooks::CaptureNativeNrFrame(parameters, nullptr, {});
   Check(original.color_region.width == 640u && original.color_region.height == 360u && original.reset, "native region remainder or unsigned reset lost");
-  Check(original.native_nr && original.native_nr->depth_inverted.value_or(false) && original.native_nr->ui_correction, "native flags lost");
-  std::string reason; auto ready = original;
-  addon::ListState unobserved;
-  Check(addon::NativeNrInputsReady(&unobserved, &ready, &reason), "valid NGX inputs required a ReShade-observed barrier");
-  Check(ready.native_nr->color_state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-      && ready.depth == mask.Get() && ready.motion_vectors == mask.Get() && ready.native_nr->control_mask.resource == mask.Get(),
-      "NGX input-state contract did not cover an unobserved command list");
-  auto alias_without_trace = original; alias_without_trace.color = output.Get(); alias_without_trace.color_region = alias_without_trace.output_region;
-  Check(addon::NativeNrInputsReady(&unobserved, &alias_without_trace, &reason)
-      && alias_without_trace.native_nr->color_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-      "aliased Color/Output did not use the output UAV contract");
-  ready = original; ready.color = output.Get(); ready.color_region = ready.output_region;
-  Check(addon::NativeNrInputsReady(&unobserved, &ready, &reason)
-      && ready.native_nr->color_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-      "game-owned aliased Color/Output was rejected from the handle resize path");
-  ready = original;
-  Check(addon::NativeNrInputsReady(&unobserved, &ready, &reason),
-      "separate Color/Output inputs were blocked from the handle resize path");
-  addon::ListState tracked; Trace(tracked, color.Get(), READ); Trace(tracked, output.Get(), UAV); Trace(tracked, mask.Get(), READ);
-  ready = original; Check(addon::NativeNrInputsReady(&tracked, &ready, &reason), reason.c_str());
-  Check(ready.native_nr->control_mask.resource == mask.Get() && ready.native_nr->ui_alpha.resource == mask.Get(), "readable native auxiliary inputs lost");
+  Check(ngx_hooks::NativeNrEnabled(original) && original.native_nr->depth_inverted.value_or(false)
+      && original.native_nr->ui_correction, "native flags lost");
+  Check(original.native_nr->color_state == READ, "distinct native Color did not use the NGX shader-read contract");
   sources::AfterDlssConfig config; config.replace_native_nr = true;
-  const auto game = sources::ReadGameFrame(ready, output.Get(), ready.output_region, ready.reset, config);
+  const auto game = sources::ReadGameFrame(original, output.Get(), original.output_region, original.reset, config);
   Check(game.target.source.resource == color.Get() && game.target.resource == output.Get() && game.inputs.depth_inverted == 1
-      && game.inputs.control_mask.resource == mask.Get() && game.inputs.ui_correction, "native inputs did not reach the replacement frame");
+      && game.inputs.depth.resource == mask.Get() && game.inputs.motion.resource == mask.Get()
+      && game.inputs.control_mask.resource == mask.Get() && game.inputs.backbuffer.resource == color.Get()
+      && game.inputs.ui.resource == mask.Get() && game.inputs.ui_alpha.resource == mask.Get()
+      && game.inputs.ui_alpha.rect.x == 8u && game.inputs.ui_alpha.rect.width == 640u
+      && game.inputs.ui_correction, "native bindings or UI correction did not reach the replacement unchanged");
   config.depth_inverted = false;
-  Check(sources::ReadGameFrame(ready, output.Get(), ready.output_region, false, config).inputs.depth_inverted == 0, "explicit panel depth direction was overridden");
-  tracked.barrier_trace_count = 2u; ready = original;
-  Check(addon::NativeNrInputsReady(&tracked, &ready, &reason), "partial barrier trace blocked valid NGX inputs");
-  Check(ready.depth == mask.Get() && ready.motion_vectors == mask.Get() && ready.native_nr->control_mask.resource == mask.Get()
-      && ready.native_nr->ui.resource == mask.Get() && ready.native_nr->ui_alpha.resource == mask.Get()
-      && ready.native_nr->ui_correction, "valid optional inputs were dropped because the trace was incomplete");
-  ready = original; ready.color_region.width = 639u; Check(!addon::NativeNrInputsReady(&tracked, &ready, &reason), "mismatched active extents admitted");
-  ready = original; ready.native_nr->enabled = false;
-  Check(!addon::NativeNrInputsReady(&tracked, &ready, &reason), "disabled native NR admitted by ordinary replacement");
-  ready = original; ready.output = no_uav.Get(); ready.output_region = ready.color_region;
-  Check(!addon::NativeNrInputsReady(&tracked, &ready, &reason), "Output without UAV capability admitted");
-  ready = original; ready.color = output.Get(); ready.color_region = ready.output_region;
-  Check(addon::NativeNrInputsReady(&tracked, &ready, &reason), "aliased UAV Color/Output regressed");
-  ready = original; Trace(tracked, color.Get(), UAV);
-  Check(addon::NativeNrInputsReady(&tracked, &ready, &reason)
-      && ready.native_nr->color_state == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-      "diagnostic barriers overrode the NGX Color entry-state contract");
-  ready = original; ready.native_nr->control_mask.rect = {670u, 380u, 8u, 8u}; Trace(tracked, mask.Get(), READ);
-  Check(addon::NativeNrInputsReady(&tracked, &ready, &reason) && !ready.native_nr->control_mask.resource, "invalid optional region did not fall back to null");
-  Check(ready.native_nr->input_status[2] == nr::NativeInputStatus::INVALID_REGION, "invalid-region diagnosis lost");
-  ready = original; ready.depth = nullptr;
-  Check(addon::NativeNrInputsReady(&tracked, &ready, &reason) && ready.native_nr->input_status[0] == nr::NativeInputStatus::MISSING,
-        "missing-input diagnosis lost");
-  ready = original; ready.depth = output.Get(); ready.depth_region = ready.output_region;
-  Check(addon::NativeNrInputsReady(&tracked, &ready, &reason) && ready.native_nr->input_status[0] == nr::NativeInputStatus::OUTPUT_ALIAS,
-        "output-alias diagnosis lost");
-  ready = original; tracked.barrier_trace_count = 2u;
-  Check(addon::NativeNrInputsReady(&tracked, &ready, &reason) && ready.native_nr->input_status[0] == nr::NativeInputStatus::READY,
-        "incomplete diagnostic trace was treated as authoritative state");
+  Check(sources::ReadGameFrame(original, output.Get(), original.output_region, false, config).inputs.depth_inverted == 0,
+        "explicit panel depth direction was overridden");
   config.motion_vectors = false;
-  Check(sources::ReadGameFrame(ready, output.Get(), ready.output_region, false, config).inputs.native_input_status[1] == nr::NativeInputStatus::DISABLED,
-        "panel motion-disable diagnosis lost");
-  Check(!addon::NativeNrInputsReady(nullptr, &original, &reason), "untracked command list admitted");
-  gpu.Submit(); std::cout << "PASS native capture, subrects, signed/unsigned flags, auxiliary forwarding and safe fallback\n";
+  Check(!sources::ReadGameFrame(original, output.Get(), original.output_region, false, config).inputs.motion.resource,
+        "panel motion-disable was ignored");
+  parameters.Set(nr::keys::COLOR.resource, output.Get());
+  const auto alias = ngx_hooks::CaptureNativeNrFrame(parameters, nullptr, {});
+  Check(alias.native_nr->color_state == UAV, "aliased Color/Output did not use the output UAV contract");
+  parameters.Set(nr::keys::ENABLED, 0u);
+  Check(!ngx_hooks::NativeNrEnabled(ngx_hooks::CaptureNativeNrFrame(parameters, nullptr, {})), "unsigned disabled native NR was enabled");
+  parameters.Set(nr::keys::ENABLED, 1);
+  Check(ngx_hooks::NativeNrEnabled(ngx_hooks::CaptureNativeNrFrame(parameters, nullptr, {})), "signed enabled native NR was disabled");
+  parameters.Set(nr::keys::UI.resource, static_cast<ID3D12Resource*>(nullptr));
+  parameters.Set(nr::keys::UI_ALPHA.resource, static_cast<ID3D12Resource*>(nullptr));
+  const auto missing = ngx_hooks::CaptureNativeNrFrame(parameters, nullptr, {});
+  const auto missing_game = sources::ReadGameFrame(missing, output.Get(), missing.output_region, false, config);
+  Check(!missing_game.inputs.ui.resource && !missing_game.inputs.ui_alpha.resource && missing_game.inputs.ui_correction,
+        "capture changed the game's optional bindings or UI correction request");
+  parameters.Set(nr::keys::UI_CORRECTION, 0u);
+  Check(!ngx_hooks::CaptureNativeNrFrame(parameters, nullptr, {}).native_nr->ui_correction, "game UI correction Off was ignored");
+  gpu.Submit(); std::cout << "PASS native capture, subrects, enabled flags, alias states and unchanged auxiliary forwarding\n";
 }
 // Independent double-precision oracle: invert the density integral by bisection,
 // rather than repeating the shader's four-step Newton inverse.
@@ -324,15 +290,15 @@ void PresetRestoreRetry() {
 
 void FrameReservation() {
   addon::NativeNrFrame frame;
-  Check(!frame.DeferOrdinaryDlss(false), "idle native NR reserved an ordinary DLSS frame");
-  Check(frame.DeferOrdinaryDlss(true) && frame.NeedsPresentFallback() && frame.Route() == addon::NativeNrRoute::PRESENT,
-        "ordinary DLSS deferral lost the Present fallback");
-  Check(frame.Close().NeedsPresentFallback() && !frame.NeedsPresentFallback(),
-        "a deferred evaluate leaked past its Present boundary");
-  Check(frame.Route() == addon::NativeNrRoute::NORMAL, "a closed frame still reserved a route");
+  Check(!frame.ReservesGameListRoute(), "idle native NR reserved an ordinary DLSS frame");
+  frame.native_site = true;
+  Check(frame.ReservesGameListRoute() && !frame.NativeOwns(),
+        "an actual enabled native site failed to reserve its frame");
+  Check(frame.Close().ReservesGameListRoute() && !frame.ReservesGameListRoute(),
+        "a native reservation leaked past its Present boundary");
   frame.ordinary_dlss_applied = true;
   int first_output = 0, second_output = 0;
-  Check(!frame.CanApplyNative(&first_output) && !frame.NeedsPresentFallback(),
+  Check(!frame.CanApplyNative(&first_output),
         "a late native handle could run NR again after ordinary DLSS had applied it");
   (void)frame.Close();
   for (const bool reverse : {false, true}) {
@@ -341,12 +307,12 @@ void FrameReservation() {
     frame.MarkGameOutput(other);
     Check(frame.CanApplyNative(main) && !frame.CanApplyNative(other), "successful original call claimed another output");
     frame.MarkGameOutput(main);
-    Check(frame.Route() == addon::NativeNrRoute::AFTER_DLSS, "a native game output did not reserve the DLSS route");
+    Check(frame.ReservesGameListRoute(), "a native game output did not reserve the DLSS route");
     Check(!frame.CanApplyNative(main) && frame.Close().GameOwns(main), "same-output duplicate escaped ownership");
   }
 }
 
-void NativeFallbackAndOwnership(Gpu& gpu) {
+void NativeRoutingAndOwnership(Gpu& gpu) {
   auto fake = std::make_unique<Runtime>();
   Runtime* const runtime = fake.get();
   std::string error;
@@ -393,17 +359,16 @@ void NativeFallbackAndOwnership(Gpu& gpu) {
   };
   const auto check_present = [&] {
     const auto point = begin();
-    Check(point == addon::TriggerPoint::PRESENT && context->FrameReady(), "inactive/failed native NR did not arm Present");
+    Check(point == addon::TriggerPoint::PRESENT && context->FrameReady(), "inactive native NR did not restore Source = Present");
     const auto status = context->Status();
     Check(status.group_count == 1u && status.groups[0].stage == addon::Stage::PRESENT && status.groups[0].count == 2u,
-          "Present fallback did not configure the full Session chain");
+          "ordinary Present did not configure the full Session chain");
     Check(context->OnBeginEffects(false) == addon::TriggerPoint::NONE && context->OnTechnique(true) == addon::TriggerPoint::NONE,
-          "native fallback also armed an effects trigger");
+          "ordinary Present also armed an effects trigger");
     return point;
   };
   for (unsigned i = 0u; i < 1000u && context->NrState() != nr::SessionState::ACTIVE; ++i) { begin(); Sleep(1u); }
   Check(context->NrState() == nr::SessionState::ACTIVE, "native routing runtime did not load");
-  addon::ListState tracked;
   ngx_hooks::DlssFrame frame = {.color = color.Get(), .output = output.Get(), .color_region = {16u, 12u, 640u, 360u},
                                 .output_region = {8u, 4u, 640u, 360u}};
   frame.native_nr.emplace().enabled = false;
@@ -422,17 +387,35 @@ void NativeFallbackAndOwnership(Gpu& gpu) {
   }
   frame.native_nr->enabled = true;
   const auto replace = [&](ngx_hooks::DlssFrame input) {
-    context->NoteNativeNrSite();
-    if (!addon::NativeNrInputsReady(&tracked, &input, nullptr)) return sources::PipelineResult{};
     return context->OnNativeNrEvaluate(input, host, now(), addon::NativeNrPath::REPLACE);
   };
+  const auto check_no_retry = [&] {
+    const auto point = begin(true);
+    Check(point == addon::TriggerPoint::NONE && !context->FrameReady(), "failed native NR armed a Present retry");
+    Check(!context->Run(&host, D3D12_RESOURCE_STATE_PRESENT, addon::TriggerPoint::PRESENT).nr_applied,
+          "failed native NR ran through a stale Present callback");
+    Check(context->OnBeginEffects(true) == addon::TriggerPoint::NONE && context->OnTechnique(true) == addon::TriggerPoint::NONE,
+          "failed native NR armed a delayed effects retry");
+  };
+  auto invalid = frame;
+  invalid.color = nullptr;
+  Check(replace(invalid).reason == nr::SkipReason::INVALID_INPUT, "replacement treated missing Color as the output image");
+  check_no_retry();
+  invalid = frame; invalid.color_region.width = 639u;
+  Check(replace(invalid).reason == nr::SkipReason::INVALID_INPUT, "pipeline admitted mismatched native colour/output extents");
+  check_no_retry();
+  invalid = frame; invalid.output = backbuffer.Get(); invalid.output_region = {0u, 0u, 640u, 360u};
+  Check(replace(invalid).reason == nr::SkipReason::INVALID_INPUT, "pipeline admitted an output without UAV capability");
+  check_no_retry();
   runtime->fail = true;
   Check(!replace(frame).nr_applied, "failed replacement would skip the original call");
   auto read = gpu.Readback(output.Get(), UAV); submit();
   Check(read.At<uint32_t>(8u, 4u) == 0xffb0b0b0u, "failed replacement modified Output");
   runtime->fail = false;
-  // A failed replacement with no successful original still allows Uplift at Present.
-  check_present();
+  // Even when the original produces no output, a failed replacement never moves the chain to Present.
+  check_no_retry();
+  read = gpu.Readback(backbuffer.Get(), D3D12_RESOURCE_STATE_PRESENT); submit();
+  Check(read.At<uint32_t>(0u, 0u) == 0xffb0b0b0u, "failed replacement changed the presented image");
   const auto ran = replace(frame);
   Check(ran.nr_applied && ran.passes_run == 2u, "distinct Color/Output replacement did not apply the full native slice");
   read = gpu.Readback(output.Get(), UAV); submit();
@@ -480,74 +463,61 @@ void NativeFallbackAndOwnership(Gpu& gpu) {
   Check(marker == addon::TriggerPoint::MARKER && !context->Run(&host, D3D12_RESOURCE_STATE_PRESENT, marker).nr_applied,
         "a delayed effects trigger applied NR after a successful native evaluate");
   Check(begin() == addon::TriggerPoint::NONE && !context->FrameReady(), "effects trigger discarded ownership before Present");
+  Check(begin(true) == addon::TriggerPoint::NONE && context->FrameReady(), "ordinary Present did not restore its marker");
+  runtime->fail = true;
+  Check(!replace(frame).nr_applied, "late native failure unexpectedly completed");
+  runtime->fail = false;
+  frame.native_nr->enabled = false;
+  context->MarkNativeNrPassthrough(frame);
+  frame.native_nr->enabled = true;
+  const auto failed_marker = context->OnTechnique(true);
+  Check(failed_marker == addon::TriggerPoint::MARKER
+        && !context->Run(&host, D3D12_RESOURCE_STATE_PRESENT, failed_marker).nr_applied,
+        "a delayed effects trigger retried a failed native replacement");
+  submit();
+  check_no_retry();
 
   settings.native_nr_mode = ui::NativeNrMode::REPLACE;
-  // The preceding routing checks can exhaust the diagnostic rate limit on a fast GPU.
-  auto trace_now = now() + std::chrono::seconds(2);
-  const auto trace_begin = [&] {
-    trace_now += std::chrono::milliseconds(2);
-    return context->BeginFrame(gpu.queue.Get(), settings, facts, {.resource = backbuffer.Get()}, false, trace_now);
-  };
-  trace_begin();
-  const auto passthrough = [&](std::string_view reason) {
-    context->NoteNativeNrSite();
-    context->NoteNativeNrReplacement(frame, addon::NativeNrPath::REPLACE, {}, reason);
-    context->MarkNativeNrPassthrough(frame);
-    Check(trace_begin() == addon::TriggerPoint::NONE, "game passthrough armed Present NR");
-  };
+  begin();
   frame.serial = 17u;
   frame.native_nr->enabled = true;
-  passthrough("test input bypass");
-  Check(frame_logs.back().find("serial=17 calls=1 replace=not-applied site=game-enabled reason=[test input bypass] game_nr_succeeded=true present=not-armed")
-            != std::string::npos, "native bypass and game ownership lost in the frame diagnostic");
-  const size_t stable = frame_logs.size();
-  for (int i = 0; i < 12; ++i) passthrough("test input bypass");
-  Check(frame_logs.size() == stable, "stable passthrough logged every frame");
-
-  context->NoteNativeNrSite();
-  context->NoteNativeNrReplacement(frame, addon::NativeNrPath::REPLACE, {.reason = nr::SkipReason::DESCRIPTORS_BUSY});
-  const auto present = trace_begin();
-  Check(present == addon::TriggerPoint::PRESENT, "failed Replace did not arm Present");
-  Check(context->Run(&host, D3D12_RESOURCE_STATE_PRESENT, present).nr_applied, "failed Replace did not run Present fallback");
-  Check(frame_logs.size() == stable + 1u
-      && frame_logs.back().find("reason=[descriptors busy] game_nr_succeeded=false present=applied trigger=[before effects]") != std::string::npos,
-      "Present outcome was not logged alongside the same frame's replacement failure");
-  submit();
-
   frame.reset = true;
-  context->NoteNativeNrSite();
   const auto replaced = context->OnNativeNrEvaluate(frame, host, now(), addon::NativeNrPath::REPLACE);
   Check(replaced.nr_applied && replaced.first_pass_reset, "native replacement did not report the actual first-pass reset");
-  context->NoteNativeNrReplacement(frame, addon::NativeNrPath::REPLACE, replaced, {}, host.list);
-  context->NoteNativeNrReplacement(frame, addon::NativeNrPath::REPLACE, {.reason = nr::SkipReason::INACTIVE});
+  const auto duplicate = context->OnNativeNrEvaluate(frame, host, now(), addon::NativeNrPath::REPLACE);
+  Check(!duplicate.nr_applied && !duplicate.recorded && duplicate.reason == nr::SkipReason::INACTIVE,
+        "a duplicate replacement recorded a second NR chain");
   submit();
-  Check(trace_begin() == addon::TriggerPoint::NONE, "recovered replacement armed Present");
-  Check(frame_logs.back().find("calls=2 replace=applied site=game-enabled reason=[-] game_nr_succeeded=false present=not-armed") != std::string::npos
-      && frame_logs.back().find("reset(game_hint=true, uplift_first_pass=true, present_first_pass=false)") != std::string::npos,
-      "replacement recovery/reset was lost or a duplicate overwrote its result");
-
-  const size_t before_gap = gap_logs.size();
-  const size_t before_submit_log = submit_logs.size();
+  Check(begin() == addon::TriggerPoint::NONE, "recovered replacement armed Present");
   frame.reset = false;
-  context->NoteNativeNrHookBypass(frame.serial, host.list, "untracked command list");
-  const auto gap = trace_begin();
-  Check(gap == addon::TriggerPoint::PRESENT && context->Run(&host, D3D12_RESOURCE_STATE_PRESENT, gap).nr_applied,
-        "a hook bypass changed the Present fallback policy");
-  Check(gap_logs.size() == before_gap + 1u && gap_logs.back().find("state=present-fallback") != std::string::npos
-      && gap_logs.back().find("hook_bypasses=1 hook_serial=17") != std::string::npos
-      && gap_logs.back().find("hook_reason=[untracked command list]") != std::string::npos,
-      "a hook-level bypass was indistinguishable from no NGX call");
-  Check(submit_logs.size() == before_submit_log + 1u && submit_logs.back().find("latest token=") != std::string::npos
-      && submit_logs.back().find("proof=true") != std::string::npos && submit_logs.back().find("ordered=true") != std::string::npos,
-      "the fallback lost the previous native recording's submission proof");
-  submit();
 
-  const size_t before_burst = frame_logs.size();
-  for (int i = 0; i < 20; ++i) passthrough(i % 2 ? "bypass A" : "bypass B");
-  Check(frame_logs.size() <= before_burst + 8u, "flapping diagnostics were not rate limited");
-  trace_now += std::chrono::seconds(2);
-  passthrough("bypass A");
-  Check(frame_logs.back().find("; suppressed=0") == std::string::npos, "quiet window lost the suppressed transition count");
+  // Source = Present still observes DLSS before native NR, with or without the pre-SR hook.
+  // Observation/input capture must not toggle temporal ownership or reset a continuous native history.
+  auto observed_dlss = frame;
+  observed_dlss.native_nr.reset();
+  observed_dlss.feature = NVSDK_NGX_Feature_SuperSampling;
+  observed_dlss.serial = 41u;
+  for (const auto mode : {ui::NativeNrMode::AFTER, ui::NativeNrMode::REPLACE}) {
+    settings.native_nr_mode = mode;
+    settings.source = ui::PlacementSource::PRESENT;
+    for (const bool pre_upscale : {false, true}) {
+      settings.pre_upscale = pre_upscale;
+      begin();
+      for (unsigned interval = 0u; interval < 3u; ++interval) {
+        if (pre_upscale) Check(context->BeforeDlssEvaluate(observed_dlss, host, now()) == nullptr,
+            "Source = Present unexpectedly ran pre-SR NR");
+        Check(!context->OnDlssEvaluate(observed_dlss, host, now()).nr_applied,
+            "Source = Present unexpectedly ran ordinary DLSS-stage NR");
+        const auto result = context->OnNativeNrEvaluate(frame, host, now(),
+            mode == ui::NativeNrMode::REPLACE ? addon::NativeNrPath::REPLACE : addon::NativeNrPath::AFTER);
+        Check(result.nr_applied, "DLSS observation prevented native NR");
+        if (interval != 0u) Check(!result.first_pass_reset, "DLSS input capture reset continuous native history");
+        submit();
+        Check(begin() == addon::TriggerPoint::NONE, "continuous native recording armed Present");
+      }
+    }
+  }
+  std::cout << "PASS continuous native history with Source = Present and pre/post-SR observation\n";
 
   settings.source = ui::PlacementSource::DLSS;
   auto dlss = frame;
@@ -555,25 +525,96 @@ void NativeFallbackAndOwnership(Gpu& gpu) {
   (void)context->OnDlssEvaluate(dlss, host, now());  // first main DLSS sighting
   for (const auto mode : {ui::NativeNrMode::PARAMETERS, ui::NativeNrMode::AFTER, ui::NativeNrMode::REPLACE}) {
     settings.native_nr_mode = mode;
-    begin();
-    frame.native_nr->enabled = true;
-    context->MarkNativeNrPassthrough(frame);
-    Check(begin() == addon::TriggerPoint::NONE && !context->FrameReady(), "active native NR did not own the frame");
-    Check(!context->OnDlssEvaluate(dlss, host, now()).nr_applied, "DLSS did not defer to expected native NR");
-    frame.native_nr->enabled = false;
-    context->MarkNativeNrPassthrough(frame);
-    Check(context->Run(&host, D3D12_RESOURCE_STATE_PRESENT, check_present()).nr_applied,
-          "original NR stopped after ordinary DLSS deferred, but Present did not fill the gap");
-    submit();
-    Check(context->OnDlssEvaluate(dlss, host, now()).nr_applied, "inactive native NR did not restore Source = DLSS");
-    submit();
-    const auto point = begin();
-    Check(!context->FrameReady() && !context->Run(&host, D3D12_RESOURCE_STATE_PRESENT, point).nr_applied,
-          "ordinary DLSS ran again at Present");
+    for (const bool pre_upscale : {false, true}) for (const bool native_first : {false, true}) for (const bool enabled : {false, true}) {
+      settings.pre_upscale = pre_upscale;
+      dlss.feature = NVSDK_NGX_Feature_SuperSampling;
+      begin();
+      (void)context->OnDlssEvaluate(dlss, host, now());
+      submit();
+      begin();
+      frame.native_nr->enabled = true;
+      context->MarkNativeNrPassthrough(frame);
+      Check(begin() == addon::TriggerPoint::NONE && !context->FrameReady(), "active native NR did not own the frame");
+      frame.native_nr->enabled = enabled;
+      const auto native_call = [&] {
+        if (enabled) context->NoteNativeNrSite();
+        if (mode != ui::NativeNrMode::PARAMETERS) {
+          const auto path = mode == ui::NativeNrMode::REPLACE ? addon::NativeNrPath::REPLACE : addon::NativeNrPath::AFTER;
+          const auto result = context->OnNativeNrEvaluate(frame, host, now(), path);
+          Check(result.nr_applied == (enabled && native_first), "native recording ignored current-interval Source ownership");
+          if (!result.nr_applied) Check(!result.recorded && result.reason == nr::SkipReason::INACTIVE,
+              "disabled or late native call recorded extra Uplift work");
+        }
+        context->MarkNativeNrPassthrough(frame);
+      };
+      if (native_first) native_call();
+      if (native_first && enabled) {
+        frame.native_nr->enabled = false;
+        context->MarkNativeNrPassthrough(frame);
+        Check(context->BeforeDlssEvaluate(dlss, host, now()) == nullptr
+              && !context->OnDlssEvaluate(dlss, host, now()).nr_applied, "later disabled call discarded this interval's native ownership");
+      } else if (pre_upscale) {
+        Check(context->BeforeDlssEvaluate(dlss, host, now()) != nullptr, "previous native frame blocked Source before upscaling");
+        Check(!context->OnDlssEvaluate(dlss, host, now()).nr_applied, "pre-upscale Source ran a second NR after DLSS");
+      } else {
+        Check(context->OnDlssEvaluate(dlss, host, now()).nr_applied, "previous native frame blocked Source after DLSS");
+      }
+      if (!native_first) native_call();
+      submit();
+      const auto point = begin();
+      Check(!context->FrameReady() && !context->Run(&host, D3D12_RESOURCE_STATE_PRESENT, point).nr_applied,
+            "ordinary DLSS ran again at Present");
+    }
   }
   context->Teardown();
-  std::cout << "PASS native NR frame diagnostics: bypass, Present fallback, recovery/reset, submit proof, dedup and rate limit\n";
-  std::cout << "PASS all-mode ordinary Present fallback, replacement pixels/failure/alias and one-frame ownership\n";
+  std::cout << "PASS ordinary Source routing, no native failure retries, replacement pixels/failure/alias and one-frame ownership\n";
+  std::cout << "PASS previous native activity never blocks Source: three modes, Enabled On/Off, pre/post-SR and both call orders\n";
+}
+
+void NativeBridgeDispatch(Gpu& gpu) {
+  struct Routing final : addon::NgxRouting {
+    unsigned calls = 0u, overrides = 0u, after = 0u;
+    bool enabled = false;
+    const void* device = nullptr;
+    ngx_hooks::SrOverrides DlssPresetOverrides() override { return {}; }
+    ngx_hooks::SrOverrides RrPresetOverrides() override { return {}; }
+    std::optional<nr::Controls> NativeNrParameterOverrides() override { ++overrides; return nr::Controls{}; }
+    bool BeforeNativeNrEvaluate(ID3D12GraphicsCommandList*, const ngx_hooks::DlssFrame& frame) override {
+      ++calls; enabled = ngx_hooks::NativeNrEnabled(frame);
+      return true;
+    }
+    void OnNativeNrEvaluate(const void*, ID3D12GraphicsCommandList*, const ngx_hooks::DlssFrame&) override { ++after; }
+    const void* DeviceOf(ID3D12GraphicsCommandList*) override { return device; }
+    nr::Size SwapchainSize(const void*) override { return {640u, 360u}; }
+    bool IsOwnCode(const void*) override { return false; }
+    void OnMainEvaluate(const void*, ID3D12GraphicsCommandList*, const ngx_hooks::DlssFrame&) override {}
+  } routing;
+  routing.device = gpu.device.Get();
+  addon::NgxBridge bridge(routing);
+  Parameters parameters;
+  int handle_identity = 0;
+  auto* const handle = reinterpret_cast<NVSDK_NGX_Handle*>(&handle_identity);
+  const ngx_hooks::CreateCall create{.list = gpu.list.Get(), .feature = NVSDK_NGX_Feature_Reserved18, .parameters = &parameters};
+  bridge.AfterCreate(create, handle, NVSDK_NGX_Result_Success);
+  for (const bool no_list : {false, true}) for (const bool enabled : {true, false}) for (const bool unsigned_flag : {false, true}) {
+    if (unsigned_flag) parameters.Set(nr::keys::ENABLED, static_cast<unsigned>(enabled));
+    else parameters.Set(nr::keys::ENABLED, static_cast<int>(enabled));
+    const unsigned before = routing.calls, overrides = routing.overrides;
+    const auto original = parameters.values;
+    ngx_hooks::EvaluateCall call{.list = no_list ? nullptr : gpu.list.Get(), .handle = handle, .parameters = &parameters};
+    bridge.BeforeEvaluate(&call);
+    const bool dispatched = enabled && !no_list;
+    Check(routing.calls == before + unsigned(dispatched) && (!dispatched || routing.enabled),
+          "disabled or list-less native call entered replacement routing");
+    Check(call.native_nr_controls.has_value() == enabled && routing.overrides == overrides + unsigned(enabled),
+          "disabled native state received parameter overrides");
+    Check(call.skip_original == (enabled && !no_list), "disabled or list-less native call skipped its original evaluate");
+    bridge.AfterEvaluate(ngx_hooks::NgxApi::D3D12, call.list, handle, &parameters, NVSDK_NGX_Result_Success, !call.skip_original);
+    Check(parameters.values == original, "native state dispatch changed the game's Enabled parameter");
+  }
+  Check(routing.after == 2u, "disabled native state entered the enabled After path");
+  bridge.BeforeRelease(handle);
+  std::cout << "PASS native bridge dispatch: signed/unsigned Enabled, enabled-only routing and original passthrough\n";
 }
 
 void Pixels(Gpu& gpu) {
@@ -666,18 +707,16 @@ void Pixels(Gpu& gpu) {
     Check(pipeline.RecordUav(gpu.list.Get(), large_target, inputs, {}, {.image = {plan.width, plan.height}, .foveation = plan.grid}).nr_applied
         && !runtime.last.control_mask.resource && runtime.last.depth.resource && runtime.last.ui.resource, "unsupported warped mask blocked NR or left a stale binding");
     gpu.Submit();
-    Check(!input_logs.empty() && input_logs.back().find("ControlMask=unsupported-format") != std::string::npos,
-          "unsupported FOV mask reason missing from input report");
+    inputs.ui = {}; inputs.ui_alpha = {unsupported_mask.Get(), aux_region};
+    Check(pipeline.RecordUav(gpu.list.Get(), large_target, inputs, {}, {.image = {plan.width, plan.height}, .foveation = plan.grid}).nr_applied
+        && !runtime.last.ui.resource && !runtime.last.ui_alpha.resource && !runtime.last.ui_correction
+        && runtime.last.backbuffer.resource, "failed HUD remapping did not disable UI correction");
+    gpu.Submit();
     // A subsequent frame with missing resources clears every binding instead of reusing last frame's game inputs.
     inputs = {}; inputs.native_nr = true;
     Check(pipeline.RecordUav(gpu.list.Get(), large_target, inputs, {}, {.image = {plan.width, plan.height}, .foveation = plan.grid}).nr_applied, "missing optional resources blocked NR");
     Check(!runtime.last.depth.resource && !runtime.last.control_mask.resource && !runtime.last.backbuffer.resource
         && !runtime.last.ui.resource && !runtime.last.ui_alpha.resource && !runtime.last.ui_correction, "missing native resources left stale bindings"); gpu.Submit();
-    Check(input_logs.back().find("Motion=missing -> zero-motion") != std::string::npos, "zero-motion fallback missing from input report");
-    const auto log_count = input_logs.size();
-    Check(pipeline.RecordUav(gpu.list.Get(), large_target, inputs, {}, {.image = {plan.width, plan.height}, .foveation = plan.grid}).nr_applied,
-          "repeated native frame failed"); gpu.Submit();
-    Check(input_logs.size() == log_count, "unchanged native inputs logged every frame");
     pipeline.ReleaseIntermediates(); timeline.Flush(std::chrono::milliseconds(0));
   }
   session.OnDeviceDestroyed();
@@ -685,11 +724,5 @@ void Pixels(Gpu& gpu) {
 }
 }
 int main() { try {
-  nr::SetLogSink([](nr::LogLevel, std::string_view message, void*) {
-    if (message.starts_with("Native NR inputs:")) input_logs.emplace_back(message);
-    if (message.starts_with("Native NR frame:")) frame_logs.emplace_back(message);
-    if (message.starts_with("Native NR gap:")) gap_logs.emplace_back(message);
-    if (message.starts_with("Native NR submit:")) submit_logs.emplace_back(message);
-  }, nullptr, nr::LogLevel::TRACE);
-  NativeModes(); ParameterViews(); ViewportLifetime(); PresetRestoreRetry(); FrameReservation(); Gpu gpu; CaptureAndPolicy(gpu); NativeFallbackAndOwnership(gpu); Pixels(gpu); std::cout << "PASS native NR replacement regression\n"; return 0; }
+  NativeModes(); ParameterViews(); ViewportLifetime(); PresetRestoreRetry(); FrameReservation(); Gpu gpu; CaptureAndPolicy(gpu); NativeRoutingAndOwnership(gpu); NativeBridgeDispatch(gpu); Pixels(gpu); std::cout << "PASS native NR replacement regression\n"; return 0; }
   catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; } }

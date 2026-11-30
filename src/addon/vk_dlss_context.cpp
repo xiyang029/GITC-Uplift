@@ -600,7 +600,7 @@ sources::PipelineResult VkDlssContext::RunPresent(TriggerPoint point, vk::Usage 
   if (const nr::SkipReason motion_skip = CheckMotion(Stage::PRESENT, motion_shape); motion_skip != nr::SkipReason::NONE) return SkipPresent(motion_skip, group);
   const sources::VkPresentTarget target = {
       .image = present_frame_.back_buffer.image,
-      .layout = LayoutOf(usage),
+      .layout = present_frame_.hudless ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : LayoutOf(usage),
       .size = present_frame_.back_buffer.size,
       .copy_format = copy_format_,
       .image_format = vk::VkFormatOf(present_frame_.back_buffer.format),
@@ -619,6 +619,7 @@ sources::PipelineResult VkDlssContext::RunPresent(TriggerPoint point, vk::Usage 
       .dlss_motion_age = dlss_motion_age,
       .motion_enabled = settings_.motion_vectors || settings_.launchpad_motion,
   };
+  if (present_frame_.hudless != present_hudless_) OwePresentReset();
   const sources::PipelineResult result =
       pipeline_->RecordPresent(buffer, target, controls_, present_reset_owed_, present_layout_, {.slice = slices_[group], .set = group});
   if (result.reason == nr::SkipReason::CREATE_FAILED && !present_create_failure_) {
@@ -645,6 +646,7 @@ sources::PipelineResult VkDlssContext::RunPresent(TriggerPoint point, vk::Usage 
   NoteResult(Stage::PRESENT, group, result, RecordingStatus::Scale::UNIT);
   present_reset_owed_ = (present_reset_owed_ && !result.nr_applied);
   if (result.nr_applied) {
+    present_hudless_ = present_frame_.hudless;
     trigger_used_ = point;
     if (point != logged_trigger_) {
       logged_trigger_ = point;

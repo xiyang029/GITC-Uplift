@@ -47,10 +47,10 @@ class HudComposerVk {
     VkFormat opacity_format = VK_FORMAT_UNDEFINED;
     VkImageLayout opacity_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     bool opacity_from_ui_colour = false;
+    VkImageLayout back_buffer_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;  // EndAndClose enters from and restores this layout.
   };
   struct Begun {
     VkImage image = VK_NULL_HANDLE;  // N, in VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
-    VkFormat format = VK_FORMAT_UNDEFINED;
     const NVSDK_NGX_Resource_VK* ngx = nullptr;  // N as DLSS-G is given it, alive with Owner()
   };
   // Nullopt, submitting nothing, when the format has no pass, fewer than SUBMISSIONS ring slots are free (never waited for), no N is free,
@@ -62,7 +62,6 @@ class HudComposerVk {
   void Retire(uint64_t present_number);
   // No longer wanted: the ring retires as on a size change.
   void Release(uint64_t present_number);
-  [[nodiscard]] size_t RetiringCount() const { return retiring_.size(); }
   void Destroy();
 
  private:
@@ -114,9 +113,7 @@ class HudComposerVk {
   std::array<VkPipeline, 3> pipelines_ = {};  // rgba8, rgb10a2, rgba16f storage
   std::unique_ptr<Ring> ring_;
   std::vector<std::unique_ptr<Ring>> retiring_;
-  bool allocation_failed_ = false;
-  VkFormat failed_format_ = VK_FORMAT_UNDEFINED;
-  VkExtent2D failed_size_ = {};
+  bool allocation_warned_ = false;  // diagnostics only; failed allocations never block retries
   Inputs frame_;
   uint32_t slot_ = 0u;
   uint32_t next_slot_ = 0u;

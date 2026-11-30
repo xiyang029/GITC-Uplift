@@ -390,7 +390,8 @@ void HelperFront::Present(HelperDevice& entry, const HelperFrame& frame, Microso
   client::RemoteNr& remote = *remote_;
   // A Vulkan, OpenGL or Direct3D 12 device's host, on the effect runtime's queue (none for every other API); OpenGL's is valid only while the
   // present is on the runtime's own context.
-  Hosts hosts = HostsOf(entry, device, frame.queue, frame.present_queue, frame.outer_vulkan_host);
+  vk::GameHost* const vulkan_host = frame.outer_vulkan_host ? frame.outer_vulkan_host : frame.present_vulkan_host;
+  Hosts hosts = HostsOf(entry, device, frame.queue, frame.present_queue, vulkan_host);
 
   // The FRAME: what crosses every present.
   const bool early = frame.early_marker.Rendered() && frame.early_marker.technique == frame.marker;
@@ -442,7 +443,7 @@ void HelperFront::Present(HelperDevice& entry, const HelperFrame& frame, Microso
   // (NGX loading) leaves `entry.running` stale for one present: the block the helper hands out then finds nothing to map it into,
   // and Describe's `block_mapped` makes the helper hand one out again.
   if (entry.vulkan) {
-    wire.target = entry.vulkan->Describe(*hosts.Vulkan(), frame.outer_vulkan_host ? frame.outer_vulkan_image : VulkanImageInfo(device, frame.back_buffer), settings.enabled, entry.running);
+    wire.target = entry.vulkan->Describe(*hosts.Vulkan(), vulkan_host ? frame.outer_vulkan_image : VulkanImageInfo(device, frame.back_buffer), settings.enabled, entry.running);
   } else if (entry.gl) {
     // FB0 describes the target at the present event (the Session's size and shared format); the technique's intermediate has FB0's size and format family
     // MSAA is refused only when NR would run at PRESENT (no marker): `at_present`.
@@ -466,7 +467,7 @@ void HelperFront::Present(HelperDevice& entry, const HelperFrame& frame, Microso
   const api::resource motion = (early && entry.SharesImages() && frame.early_marker.motion.handle ? device->get_resource_from_view(frame.early_marker.motion) : api::resource{});
   const auto run_present = [&] {
     RunClient(entry, device, frame.queue, point, frame.back_buffer.handle, motion.handle, /*at_present=*/true,
-              frame.outer_vulkan_host, frame.outer_vulkan_host ? &frame.outer_vulkan_image : nullptr);
+              vulkan_host, vulkan_host ? &frame.outer_vulkan_image : nullptr);
   };
   const bool combine = point != TriggerPoint::NONE && (entry.d3d11 || entry.d3d12) && entry.Kind() == ipc::Transport::FENCED;
   std::optional<ipc::Reply> reply = remote.Present(settings.enabled, wire, settings_text_, HELPER_LOG, combine);

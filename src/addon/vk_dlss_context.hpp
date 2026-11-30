@@ -71,6 +71,7 @@ struct VkPresentFrame {
   vk::ImageInfo back_buffer;
   color::ColorSpace color_space = color::ColorSpace::UNKNOWN;
   bool marker_expected = false;  // effects are on and an enabled Uplift technique exists (FrameTrigger::OnPresent)
+  bool hudless = false;  // the composer's N rather than the presented image
 };
 
 // What one native Present recording needs from the add-on's queues, kept ReShade-free here.
@@ -140,6 +141,11 @@ class VkDlssContext {
   void EndFrame() { trigger_.EndFrame(); }
   // BeginFrame readied a native Present recording that RunPresent has not made yet.
   [[nodiscard]] bool FrameReady() const { return frame_ready_; }
+  // After BeginInnerFrame selected ordinary Present; the composer has validated this same-size target.
+  void UseHudlessPresentTarget(const vk::ImageInfo& target) {
+    present_frame_.back_buffer = target;
+    present_frame_.hudless = true;
+  }
   // HUD-less (design §5): a frame PrepareFrame armed and the same call did not record; nothing stays armed for a later point.
   void CancelFrame() noexcept {
     frame_ready_ = false;
@@ -372,6 +378,7 @@ class VkDlssContext {
   bool chain_passes_moved_ = false;   // this frame's chain moved a pass to another stage while its streams stayed (a reload, as a stream change's)
   std::optional<bool> before_reset_;  // this evaluate's Before upscaling group's reset, for the After DLSS group behind it
   bool present_reset_owed_ = false;   // a later Present group skipped a frame or the DLSS feature changed: the next successful Present recording starts afresh
+  bool present_hudless_ = false;  // last successfully submitted Present target
   // The DLSS-stage recordings of a split and the queues they went to (VkStageWork), the effect
   // queue (BeginFrame's), and the other queue that keeps a later group off Present (logged once per change).
   VkStageWork stage_work_;

@@ -471,7 +471,6 @@ class NrPipeline final : private nr::PassResolver {
   // (nr_pipeline.cpp) does the logging; these are its one-shot gates.
   bool dlss_present_motion_warned_ = false;
   bool native_input_warned_ = false;
-  std::optional<nr::NativeInputReport> native_input_report_;
   bool launchpad_motion_warned_ = false;
   MotionCopies motion_copies_;
   DepthCopies depth_copies_;

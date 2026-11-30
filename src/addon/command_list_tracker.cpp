@@ -1,9 +1,6 @@
 #include "addon/command_list_tracker.hpp"
 
-#include <algorithm>
 #include <atomic>
-#include <format>
-#include <string>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -12,7 +9,6 @@
 #include <utility>
 
 #include "addon/uplift_catch.hpp"
-#include "nr/log.hpp"
 
 namespace uplift::addon {
 namespace {
@@ -113,30 +109,6 @@ void OnExecuteSecondaryCommandList(api::command_list* cmd_list, api::command_lis
     }
   }
   UPLIFT_CATCH("execute_secondary_command_list", )
-}
-
-// Records explicit barriers observed by ReShade, so the native DLSS-NR probe can correlate them
-// with the exact resource pointers it received. This is evidence, not a claim about current state.
-void OnBarrier(api::command_list* cmd_list, uint32_t count, const api::resource* resources,
-               const api::resource_usage* old_states, const api::resource_usage* new_states) {
-  if (cmd_list == nullptr || count == 0u || resources == nullptr) return;
-  try {
-    ListState* const state = FindListState(cmd_list);
-    if (state == nullptr || state->device == nullptr || state->device->get_api() != api::device_api::d3d12) return;
-    for (uint32_t i = 0u; i < count; ++i) {
-      const uint64_t resource = resources[i].handle;
-      if (resource == 0u) continue;
-      BarrierTraceRecord& record = state->barrier_trace[state->barrier_trace_next];
-      record.resource = resource;
-      record.ordinal = ++state->barrier_trace_total;
-      record.before = (old_states != nullptr ? static_cast<uint32_t>(old_states[i]) : UINT32_MAX);
-      record.after = (new_states != nullptr ? static_cast<uint32_t>(new_states[i]) : UINT32_MAX);
-      state->barrier_trace_next = (state->barrier_trace_next + 1u) % static_cast<uint32_t>(state->barrier_trace.size());
-      state->barrier_trace_count = std::min<uint32_t>(state->barrier_trace_count + 1u,
-                                                       static_cast<uint32_t>(state->barrier_trace.size()));
-    }
-  }
-  UPLIFT_CATCH("d3d12_barrier_trace", )
 }
 
 // Replay heaps, root signature, pipeline, tables and constants through ReShade; restore root descriptors natively.
@@ -257,123 +229,12 @@ uint64_t TrackingEpoch() {
   return (g_tracking.load(std::memory_order_acquire) ? g_epoch.load(std::memory_order_relaxed) : 0u);
 }
 
-void ResetBarrierTrace(ListState* state) {
-  if (state == nullptr) return;
-  state->barrier_trace_next = 0u;
-  state->barrier_trace_count = 0u;
-  state->barrier_trace_total = 0u;
-}
-
-void LogNativeNrBarrierTrace(ID3D12GraphicsCommandList* list, ID3D12Resource* color, ID3D12Resource* output,
-                             ID3D12Resource* depth, ID3D12Resource* motion, std::string_view phase) {
-  ListState* const state = FindListState(list);
-  const auto ptr = [](ID3D12Resource* resource) { return reinterpret_cast<uint64_t>(resource); };
-  if (state == nullptr) {
-    nr::Logf(nr::LogLevel::INFO,
-             "Native DLSS-NR barrier trace ({}): list {} is untracked; resource states remain unknown",
-             phase, static_cast<void*>(list));
-    return;
-  }
-  const std::array<std::pair<std::string_view, uint64_t>, 4> targets = {{
-      {"color", ptr(color)}, {"output", ptr(output)}, {"depth", ptr(depth)}, {"motion", ptr(motion)}}};
-  std::string matches;
-  const uint32_t start = (state->barrier_trace_count == state->barrier_trace.size() ? state->barrier_trace_next : 0u);
-  for (uint32_t n = 0u; n < state->barrier_trace_count; ++n) {
-    const BarrierTraceRecord& record = state->barrier_trace[(start + n) % static_cast<uint32_t>(state->barrier_trace.size())];
-    std::string names;
-    for (const auto& [name, resource] : targets) {
-      if (resource != 0u && resource == record.resource) {
-        if (!names.empty()) names.append("/");
-        names.append(name);
-      }
-    }
-    if (names.empty()) continue;
-    if (!matches.empty()) matches.append("; ");
-    matches.append(std::format("#{} {} resource {:#x} state {:#x}->{:#x}", record.ordinal, names,
-                               record.resource, record.before, record.after));
-  }
-  if (matches.empty()) matches = "no matching explicit barriers in the retained trace";
-  nr::Logf(nr::LogLevel::INFO,
-           "Native DLSS-NR barrier trace ({}): list {}, Color {} Output {} alias {}, Depth {}, Motion {}; retained {}/{} barrier records (total {}); {}; explicit barriers only—not a complete/current resource-state proof",
-           phase, static_cast<void*>(list), static_cast<void*>(color), static_cast<void*>(output),
-           (color != nullptr && color == output ? "yes" : "no"), static_cast<void*>(depth), static_cast<void*>(motion),
-           state->barrier_trace_count, state->barrier_trace.size(), state->barrier_trace_total, matches);
-}
-
-bool NativeNrInputsReady(const ListState* tracked, ngx_hooks::DlssFrame* frame, std::string* reason) {
-  const auto refuse = [reason](const char* why) {
-    if (reason != nullptr) *reason = why;
-    return false;
-  };
-  if (frame == nullptr || frame->color == nullptr || frame->output == nullptr) return refuse("Color or Output is missing");
-  if (ngx_hooks::NativeNrDisabled(*frame)) {
-    return refuse("native NR is disabled");
-  }
-  const auto valid_region = [](ID3D12Resource* image, nr::Rect* region) {
-    if (image == nullptr) return false;
-    const auto desc = image->GetDesc();
-    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1u || desc.SampleDesc.Count != 1u
-        || region->x >= desc.Width || region->y >= desc.Height) return false;
-    if (region->width == 0u) region->width = static_cast<uint32_t>(desc.Width - region->x);
-    if (region->height == 0u) region->height = desc.Height - region->y;
-    return uint64_t{region->x} + region->width <= desc.Width && uint64_t{region->y} + region->height <= desc.Height;
-  };
-  if (!valid_region(frame->color, &frame->color_region) || !valid_region(frame->output, &frame->output_region)) {
-    return refuse("Color or Output is not a valid single-sample 2D region");
-  }
-  // NR is same-resolution. Different atlas sizes/origins are fine; different active extents need a separate policy.
-  if (frame->color_region.width != frame->output_region.width || frame->color_region.height != frame->output_region.height) {
-    return refuse("Color and Output active extents differ");
-  }
-  const auto desc = frame->output->GetDesc();
-  if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0u) return refuse("Output lacks UAV capability");
-  if (tracked == nullptr) return refuse("command list is not tracked");
-  // The native evaluate call is the state contract boundary: its distinct Color input is
-  // shader-readable and Output is UAV. A same-resource Color/Output follows Output's UAV state;
-  // the preprocessing pass temporarily transitions that resource to compute-read and restores it.
-  // The ReShade barrier event does not see raw ID3D12GraphicsCommandList::ResourceBarrier calls,
-  // implicit promotions/decays, or barriers on other queues, so its trace cannot prove current state.
-  if ((frame->color->GetDesc().Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0u) {
-    return refuse("Color denies shader-resource access");
-  }
-  if (!frame->native_nr) frame->native_nr.emplace();
-  auto& native = *frame->native_nr;
-  native.color_state = (frame->color == frame->output ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-                                                       : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  const auto optional = [&](nr::BoundResource input, size_t index) {
-    using Status = nr::NativeInputStatus;
-    const auto drop = [&](Status status) { native.input_status[index] = status; return nr::BoundResource{}; };
-    if (input.resource == nullptr) return drop(Status::MISSING);
-    if (!valid_region(input.resource, &input.rect)) return drop(Status::INVALID_REGION);
-    if (input.resource == frame->output && input.resource != frame->color) return drop(Status::OUTPUT_ALIAS);
-    if ((input.resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0u) return drop(Status::SRV_DENIED);
-    // Inputs supplied to native DLSS-NR follow the NGX shader-read contract. Do not infer a
-    // resource state from flags or the incomplete barrier trace; these reads do not transition them.
-    native.input_status[index] = Status::READY;
-    return input;
-  };
-  const auto depth = optional({frame->depth, frame->depth_region}, 0u);
-  frame->depth = depth.resource; frame->depth_region = depth.rect;
-  const auto motion = optional({frame->motion_vectors, frame->motion_region}, 1u);
-  frame->motion_vectors = motion.resource; frame->motion_region = motion.rect;
-  native.control_mask = optional(native.control_mask, 2u);
-  native.backbuffer = optional(native.backbuffer, 3u);
-  native.ui = optional(native.ui, 4u);
-  native.ui_alpha = optional(native.ui_alpha, 5u);
-  if (native.backbuffer.resource == nullptr || (native.ui.resource == nullptr && native.ui_alpha.resource == nullptr)) native.ui_correction = false;
-  if (reason != nullptr) reason->clear();
-  return true;
-}
-
 void RegisterTrackingEvents() {
   reshade::register_event<reshade::addon_event::bind_pipeline>(OnBindPipeline);
   reshade::register_event<reshade::addon_event::bind_descriptor_tables>(OnBindDescriptorTables);
   reshade::register_event<reshade::addon_event::push_constants>(OnPushConstants);
   reshade::register_event<reshade::addon_event::push_descriptors>(OnPushDescriptors);
   reshade::register_event<reshade::addon_event::execute_secondary_command_list>(OnExecuteSecondaryCommandList);
-  // Keep this diagnostic event registered even when compute-state tracking is off: it observes
-  // explicit barriers for the native-NR replacement investigation without changing command lists.
-  reshade::register_event<reshade::addon_event::barrier>(OnBarrier);
 }
 
 ID3D12GraphicsCommandList* ReshadeDlssFrameHost::NativeList() {

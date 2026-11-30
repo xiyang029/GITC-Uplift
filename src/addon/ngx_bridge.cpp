@@ -19,10 +19,6 @@
 
 namespace uplift::addon {
 
-// Diagnostic entry point implemented beside the command-list state tracker. Kept forward-declared
-// here so the NGX core target does not depend on ReShade/ImGui headers.
-void LogNativeNrBarrierTrace(ID3D12GraphicsCommandList* list, ID3D12Resource* color, ID3D12Resource* output,
-                             ID3D12Resource* depth, ID3D12Resource* motion, std::string_view phase);
 namespace {
 
 // HUD-less (design §6): DLSS-G's images in its evaluate block. UI alpha is read before UI colour, as the tags are.
@@ -30,10 +26,6 @@ constexpr const char* DLSSG_BACKBUFFER_KEY = NVSDK_NGX_DLSSG_Parameter_Backbuffe
 constexpr const char* DLSSG_HUDLESS_KEY = NVSDK_NGX_DLSSG_Parameter_HUDLess;
 constexpr const char* DLSSG_UI_ALPHA_KEY = NVSDK_NGX_DLSSG_Parameter_UIAlpha;
 constexpr const char* DLSSG_UI_KEY = NVSDK_NGX_DLSSG_Parameter_UI;
-// Images are keyed by their native handle alone: ID3D12Resource addresses and NVIDIA's non-dispatchable Vulkan handles are unique
-// within the process, and DLSS-G's own command list need not be one Uplift tracks.
-constexpr uint64_t ANY_DEVICE = 0u;
-
 // A DLSS-G image's native handle: the ID3D12Resource*, or the VkImage of the block's NVSDK_NGX_Resource_VK. 0 when absent or null.
 uint64_t DlssgImage(ngx_hooks::NgxApi api, const NVSDK_NGX_Parameter& block, const char* key) {
   if (api == ngx_hooks::NgxApi::D3D12) {
@@ -194,7 +186,7 @@ void NgxBridge::DecideHudless(ngx_hooks::EvaluateCall* call) {
   if (back_buffer == 0u) return;
   const uint64_t ui_alpha = DlssgImage(call->api, block, DLSSG_UI_ALPHA_KEY);
   const uint64_t opacity = (ui_alpha != 0u ? ui_alpha : DlssgImage(call->api, block, DLSSG_UI_KEY));
-  FgDecision decision = fg_input_->Decide({.device = ANY_DEVICE, .image = back_buffer}, DlssgImage(call->api, block, DLSSG_HUDLESS_KEY), opacity,
+  FgDecision decision = fg_input_->Decide(back_buffer, DlssgImage(call->api, block, DLSSG_HUDLESS_KEY), opacity,
                                          hide_hudless_.load(std::memory_order_relaxed), now);
   call->hudless_action = static_cast<uint8_t>(decision.action);
   // INFO on each change of that state, from actual evaluates (design §9).
@@ -234,18 +226,14 @@ void NgxBridge::BeforeEvaluate(ngx_hooks::EvaluateCall* call) {
     if (const std::optional<ngx_hooks::FeatureRecord> native_nr = registry_.Find(call->handle);
         native_nr && ngx_hooks::KindOf(native_nr->feature) == ngx_hooks::FeatureKind::NEURAL_RENDERING) {
       if (call->parameters != nullptr) {
-        ProbeNativeNr(call, *native_nr);
         const auto frame = ngx_hooks::CaptureNativeNrFrame(*call->parameters, call->handle, *native_nr);
         if (ngx_hooks::NativeNrEnabled(frame)) {
           call->native_nr_controls = routing_.NativeNrParameterOverrides();
-          if (call->list != nullptr && routing_.BeforeNativeNrEvaluate(call->list, frame, native_nr->device)) {
+          if (call->list != nullptr && routing_.BeforeNativeNrEvaluate(call->list, frame)) {
             call->skip_original = true;
             return;
           }
-          if (call->list == nullptr) routing_.NoteNativeNrHookBypass(native_nr->device, native_nr->serial, nullptr, "no command list");
         }
-      } else {
-        routing_.NoteNativeNrHookBypass(native_nr->device, native_nr->serial, call->list, "no parameters");
       }
     }
   }
@@ -292,35 +280,6 @@ void NgxBridge::BeforeEvaluate(ngx_hooks::EvaluateCall* call) {
     return;
   }
   call->color = routing_.BeforeMainEvaluate(device, call->list, ngx_hooks::CaptureDlssFrame(*call->parameters, call->handle, *record));
-}
-
-void NgxBridge::ProbeNativeNr(ngx_hooks::EvaluateCall* call, const ngx_hooks::FeatureRecord& record) {
-  if (native_nr_probe_logged_.exchange(true, std::memory_order_relaxed)) return;
-  const NVSDK_NGX_Parameter& p = *call->parameters;
-  const auto resource = [&p](const char* key) {
-    ID3D12Resource* const value = ngx_hooks::ReadResource(p, key);
-    if (value == nullptr) return std::string("none");
-    const D3D12_RESOURCE_DESC desc = value->GetDesc();
-    return std::format("{}x{} fmt {} flags {:#x} ptr {}", desc.Width, desc.Height, static_cast<uint32_t>(desc.Format),
-                       static_cast<uint32_t>(desc.Flags), static_cast<const void*>(value));
-  };
-  const auto number = [&p](const char* key) { return ngx_hooks::ReadUint(p, key).value_or(UINT32_MAX); };
-  const auto integer = [&p](const char* key) { return ngx_hooks::ReadInt(p, key).value_or(INT32_MIN); };
-  const auto scalar = [&p](const char* key) { return ngx_hooks::ReadFloat(p, key).value_or(-9999.f); };
-  nr::Logf(nr::LogLevel::INFO,
-           "Native DLSS-NR evaluate probe (pre-override): handle {}, serial {}, device {}, list {}, declared {}x{}, input [size/format/flags/resource {}], output [size/format/flags/resource {}], depth {}, motion {}, control mask {}, backbuffer {}, UI {}, UI alpha {}; preset {}, enabled {}, UI correction {}, reset {}, depth inverted {}, style {}, intensity {}, local tone {}, local structure {}, skin structure {}, motion scale {}x{} (missing unsigned/signed values are max/min, missing floats=-9999)",
-           static_cast<const void*>(call->handle), record.serial, record.device, static_cast<const void*>(call->list),
-           number(nr::keys::WIDTH), number(nr::keys::HEIGHT), resource(nr::keys::COLOR.resource), resource(nr::keys::OUTPUT.resource),
-           resource(nr::keys::DEPTH.resource), resource(nr::keys::MVEC.resource), resource(nr::keys::CONTROL_MASK.resource),
-           resource(nr::keys::BACKBUFFER.resource), resource(nr::keys::UI.resource), resource(nr::keys::UI_ALPHA.resource),
-           number(nr::keys::PRESET), integer(nr::keys::ENABLED), integer(nr::keys::UI_CORRECTION), integer(nr::keys::RESET),
-           integer(nr::keys::DEPTH_INVERTED), number(nr::keys::STYLE), scalar(nr::keys::INTENSITY), scalar(nr::keys::LOCAL_TONE),
-           scalar(nr::keys::LOCAL_STRUCTURE), scalar(nr::keys::SKIN_STRUCTURE), scalar(nr::keys::MVEC_SCALE_X),
-           scalar(nr::keys::MVEC_SCALE_Y));
-  LogNativeNrBarrierTrace(call->list, ngx_hooks::ReadResource(p, nr::keys::COLOR.resource),
-                          ngx_hooks::ReadResource(p, nr::keys::OUTPUT.resource),
-                          ngx_hooks::ReadResource(p, nr::keys::DEPTH.resource),
-                          ngx_hooks::ReadResource(p, nr::keys::MVEC.resource), "before native evaluate");
 }
 
 void NgxBridge::OnColorSwapRejected(ngx_hooks::NgxApi api, ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* /*handle*/) {

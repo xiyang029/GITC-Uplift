@@ -113,7 +113,8 @@ DlssFrame CaptureNativeNrFrame(const NVSDK_NGX_Parameter& parameters, const NVSD
           .ui = bound(nr::keys::UI), .ui_alpha = bound(nr::keys::UI_ALPHA),
           .depth_inverted = flag(nr::keys::DEPTH_INVERTED),
           .ui_correction = flag(nr::keys::UI_CORRECTION).value_or(false),
-          .enabled = flag(nr::keys::ENABLED).value_or(true)},
+          .enabled = flag(nr::keys::ENABLED).value_or(true),
+          .color_state = color == output ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE},
   };
   if (frame.render.Empty()) frame.render = {frame.color_region.width, frame.color_region.height};
   return frame;

@@ -62,6 +62,7 @@ struct TargetInfo {
   // its shared copy only while NR is not OFF, so the Session decides to load from these; NR runs from the next frame.
   nr::Size size;
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  bool hudless = false;  // NR's target is the composer's HUD-less N rather than the presented image
 };
 
 struct ContextStatus {
@@ -203,15 +204,11 @@ class DeviceContext {
   // add-on's lock. Records NR after DLSS when that is the chosen placement; otherwise notes the evaluate.
   sources::PipelineResult OnDlssEvaluate(const ngx_hooks::DlssFrame& frame, sources::DlssFrameHost& host,
                                          std::chrono::steady_clock::time_point now);
-  // A live handle reserves the game-list route, not ownership of any particular frame.
+  // An enabled primary native call reserves the game-list route for its Present interval.
   [[nodiscard]] bool IsNativeNrPresentCandidate(const ngx_hooks::DlssFrame& frame) const;
-  void NoteNativeNrSite() { native_nr_frame_.deferred_to_native = true; }
+  void NoteNativeNrSite() { native_nr_frame_.native_site = true; }
   void MarkNativeNrPassthrough(const ngx_hooks::DlssFrame& frame);
   void CloseNativeNrFrame();
-  // Called only for Replace mode, including an unsuccessful request at the game's disabled NR call site.
-  void NoteNativeNrReplacement(const ngx_hooks::DlssFrame& frame, NativeNrPath path, const sources::PipelineResult& result,
-                               std::string_view bypass = {}, ID3D12GraphicsCommandList* list = nullptr) noexcept;
-  void NoteNativeNrHookBypass(uint64_t serial, ID3D12GraphicsCommandList* list, std::string_view reason);
   sources::PipelineResult OnNativeNrEvaluate(const ngx_hooks::DlssFrame& frame, sources::DlssFrameHost& host,
                                              std::chrono::steady_clock::time_point now, NativeNrPath path);
   // Before the hooked evaluate of this device's main handle, under the add-on's lock.
@@ -318,6 +315,11 @@ class DeviceContext {
   // BeginFrame readied a Present-path recording that Run has not made yet. The D3D11 bridge starts its fence
   // hand-off only then.
   [[nodiscard]] bool FrameReady() const { return frame_ready_; }
+  // After BeginFrame selected ordinary Present: replace its validated, same-size target without changing the trigger or Source.
+  void UseHudlessPresentTarget(ID3D12Resource* target) {
+    frame_target_.resource = target;
+    frame_hudless_ = true;
+  }
   [[nodiscard]] bool PresentFoveated() const { return present_layout_.foveation.active(); }
   [[nodiscard]] nr::SkipReason PresentWorkSkip() const;
   // HUD-less (design §5): a frame BeginFrame armed and the same call did not record. Nothing stays armed for a later point
@@ -363,7 +365,7 @@ class DeviceContext {
   // OnDlssEvaluate's opening, shared with DecideAfterEvaluate: the removal check (false, with the status reset, after a removal), the core hold's
   // resume, DLSS seen, the cadence and the present-starvation catch-up.
   bool NoteMainEvaluate(const ngx_hooks::DlssFrame& frame, std::chrono::steady_clock::time_point now);
-  bool DeferOrdinaryNr(std::chrono::steady_clock::time_point now);
+  bool PrepareOrdinaryNr();
   void NoteDlssFeature(uint64_t serial);
   // The recordings of both DLSS placements on `host`'s list, with the status they set: shared by the Direct3D 12 paths (OnDlssEvaluate,
   // BeforeDlssEvaluate) and the Direct3D 11 bridge's (RecordBridgedStage). Split chain: After DLSS records stage group `group` (Before upscaling is always
@@ -424,6 +426,7 @@ class DeviceContext {
   ID3D12CommandQueue* other_dlss_queue_ = nullptr;
   // A later Present group skipped a frame (no slices run, or group 0's intensity is 0): its next recording restarts its history.
   bool present_reset_owed_ = false;
+  bool frame_hudless_ = false, present_hudless_ = false;  // selected target, last successfully recorded target
   std::optional<bool> before_reset_;  // this evaluate's Before upscaling group's reset, for the After DLSS group behind it
   std::string blocked_reason_;
   std::string dlss_unavailable_reason_;
@@ -469,60 +472,10 @@ class DeviceContext {
   bool dlss_paused_ = false;  // no evaluate for DLSS_IDLE_MINIMUM, at any placement (Status's DLSS_PAUSED)
   bool dlss_latch_tripped_ = false;
   bool logged_after_dlss_ = false;  // "NR trigger: after DLSS" was logged in this activation
-  bool native_nr_previous_frame_ = false;
   NativeNrFrame native_nr_frame_;
   nr::Size native_nr_present_size_;
-  struct NativeNrTrace {
-    enum class Present : uint8_t { NOT_ARMED, NOT_READY, NOT_RUN, SKIPPED, APPLIED };
-    uint64_t frame = 0u;
-    uint64_t serial = 0u;
-    uint32_t calls = 0u;
-    uint32_t hook_bypasses = 0u;
-    uint64_t hook_serial = 0u;
-    std::string_view hook_reason;  // literal
-    const void* hook_list = nullptr;
-    const void* first_list = nullptr;
-    const void* first_output = nullptr;
-    const void* last_list = nullptr;
-    const void* last_output = nullptr;
-    const void* present_target = nullptr;
-    ID3D12CommandQueue* present_queue = nullptr;
-    NativeNrPath path = NativeNrPath::REPLACE;
-    bool uplift = false;
-    bool game = false;
-    bool game_reset_hint = false;
-    bool uplift_reset = false;
-    bool present_reset = false;
-    Present present = Present::NOT_ARMED;
-    TriggerPoint trigger = TriggerPoint::NONE;
-    nr::SkipReason native_reason = nr::SkipReason::NONE;
-    nr::SkipReason present_reason = nr::SkipReason::NONE;
-    std::string bypass;
-
-    [[nodiscard]] bool ChangedFrom(const NativeNrTrace& previous) const;
-    [[nodiscard]] bool Gap() const { return calls == 0u && !game && present == Present::APPLIED; }
-  };
-  struct NativeNrRecording {
-    uint64_t token = 0u;
-    uint64_t cursor = 0u;
-    const void* list = nullptr;
-    const void* output = nullptr;
-    std::shared_ptr<nr::Timeline::SubmissionProof> proof;
-  };
-  void FinishNativeNrTrace(std::chrono::steady_clock::time_point now) noexcept;
-  void NoteNativeNrPresent(TriggerPoint point, const sources::PresentResult& result);
-  // Two successful recordings suffice to inspect the prior list both at a gap and again on recovery.
-  std::array<NativeNrRecording, 2> native_nr_recordings_;
-  NativeNrTrace native_nr_trace_;  // NGX observations between the previous and next real Present
-  std::optional<NativeNrTrace> native_nr_present_trace_;  // same image, after BeginFrame assigns its frame number
-  std::optional<NativeNrTrace> native_nr_last_trace_;
-  std::chrono::steady_clock::time_point native_nr_trace_window_{};
-  uint32_t native_nr_trace_lines_ = 0u;
-  uint32_t native_nr_trace_suppressed_ = 0u;
   std::optional<Placement> exclusive_chain_;
-  bool native_nr_reset_owed_ = true;
   std::optional<uint64_t> native_nr_feature_serial_;
-  std::optional<NativeNrPath> native_nr_path_;
   // A submit-only thread's tokens age out only after Timeline's own
   // AGED_SUBMISSION_TIME, so the descriptor ring can stay fully busy for a while by design on that
   // engine shape. Tracks how long nr::SkipReason::DESCRIPTORS_BUSY has been the After-DLSS result, back to back, so

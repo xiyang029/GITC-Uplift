@@ -31,6 +31,7 @@ class HudComposerD3D12 {
 
   struct Inputs {
     ID3D12Resource* back_buffer = nullptr;
+    D3D12_RESOURCE_STATES back_buffer_state = D3D12_RESOURCE_STATE_PRESENT;
     ID3D12Resource* hudless = nullptr;
     D3D12_RESOURCE_STATES hudless_state = D3D12_RESOURCE_STATE_COMMON;
     ID3D12Resource* opacity = nullptr;
@@ -40,7 +41,7 @@ class HudComposerD3D12 {
   // H -> N, N left in PRESENT for NR. Null, recording nothing, when the back buffer's format has no pass, no slot is free (its N
   // is still held, or its last submission has not finished) or an image could not be made: the frame is hidden.
   ID3D12Resource* Begin(ID3D12GraphicsCommandList* list, const Inputs& inputs, uint64_t present_number);
-  // After NR applied into N: F = raw copy of the back buffer, then the pass draws into the back buffer (left in PRESENT).
+  // After NR applied into N: copy F, compose into the back buffer, then restore back_buffer_state.
   void End(ID3D12GraphicsCommandList* list);
   // Always after Begin: N to N_REST_STATE.
   void Close(ID3D12GraphicsCommandList* list);
@@ -48,12 +49,10 @@ class HudComposerD3D12 {
   void Submitted(ID3D12CommandQueue* queue);
   // Keeps the current slot's N alive (FgInput's entry and the evaluate hold it).
   [[nodiscard]] std::shared_ptr<const void> Owner() const;
-  [[nodiscard]] ID3D12Resource* Current() const;
   // Frees retired rings whose presents have passed, whose work finished and whose N nobody holds.
   void Retire(uint64_t present_number);
   // No longer wanted (UICorrection left On, or DLSS-G stopped reading Uplift's output): the ring retires as on a size change.
   void Release(uint64_t present_number);
-  [[nodiscard]] size_t RetiringCount() const { return retiring_.size(); }
   void Destroy();
 
  private:
@@ -86,9 +85,7 @@ class HudComposerD3D12 {
   uint64_t fence_value_ = 0u;
   std::unique_ptr<Ring> ring_;
   std::vector<std::unique_ptr<Ring>> retiring_;
-  bool allocation_failed_ = false;  // until the size or format changes
-  uint32_t failed_width_ = 0u, failed_height_ = 0u;
-  DXGI_FORMAT failed_format_ = DXGI_FORMAT_UNKNOWN;
+  bool allocation_warned_ = false;  // diagnostics only; failed allocations never block retries
   // The frame in progress.
   Inputs frame_;
   uint32_t slot_ = 0u;

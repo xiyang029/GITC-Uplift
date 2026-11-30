@@ -42,7 +42,6 @@ TaggedImage Read(const sl::ResourceTag& tag) {
     image.width = resource.width;
     image.height = resource.height;
     image.format = resource.nativeFormat;
-    image.mips = resource.mipLevels;
     image.layers = resource.arrayLayers;
     image.samples = 1u;  // sl::Resource carries no sample count; Direct3D 12 asks the resource itself
     image.usage = resource.usage;
@@ -141,20 +140,20 @@ void HudTags::ClearLocked(bool invalidate_freshness) noexcept {
 TakeResult HudTags::Take() noexcept {
   const std::lock_guard lock(mutex_);
   TakeResult result;
+  uint32_t waiting = 0u;
   const Frame* only = nullptr;
   for (const Frame& frame : frames_) {
     if (frame.images[SLOT_HUDLESS].native == 0u) continue;
-    ++result.waiting;
+    ++waiting;
     only = &frame;
   }
-  counts_.frames_waiting_max = std::max<uint64_t>(counts_.frames_waiting_max, result.waiting);
-  if (result.waiting == 1u) {
+  counts_.frames_waiting_max = std::max<uint64_t>(counts_.frames_waiting_max, waiting);
+  if (waiting == 1u) {
     const bool alpha = (only->images[SLOT_ALPHA].native != 0u);
     result.frame = HudFrame{
         .hudless = only->images[SLOT_HUDLESS],
         .opacity = (alpha ? only->images[SLOT_ALPHA] : only->images[SLOT_COLOUR]),
         .opacity_is_ui_colour = (!alpha && only->images[SLOT_COLOUR].native != 0u),
-        .viewport = only->viewport,
     };
     result.reason = HudReason::USABLE;
     if (api_ == TagApi::D3D12) {
@@ -169,11 +168,16 @@ TakeResult HudTags::Take() noexcept {
         for (IUnknown* unknown : held) unknown->Release();
       });
     }
-  } else if (result.waiting > 1u) {
+  } else if (waiting > 1u) {
     result.reason = HudReason::MORE_THAN_ONE_FRAME;
   }
   ClearLocked(false);  // Consumption does not invalidate the last non-empty submission's arrival time.
   return result;
+}
+
+TakeResult HudTags::TakeForBeforeFg(bool inputs_only_correction, bool will_record) noexcept {
+  if (inputs_only_correction && !will_record) return {};
+  return Take();
 }
 
 void HudTags::Clear() noexcept {
