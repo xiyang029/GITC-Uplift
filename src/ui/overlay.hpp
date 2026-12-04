@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "text/before_fg_messages.hpp"
@@ -19,17 +20,37 @@ namespace uplift::ui {
 // What the panel shows besides the settings.
 struct OverlayView {
   std::string status_line;
+  // The DLSS / Reflex tab's live block: what the runtime actually holds, as opposed to the choice that asks for
+  // it (ui/status_text.hpp's FormatXLive). Empty lines are left out.
+  std::string dlss_live_line;       // the mode, its preset, and a driver override that wins over it
+  std::string rr_live_line;         // Ray Reconstruction's preset, when the game runs RR
+  std::string fg_live_line;         // the frame-generation model preset, and whether it landed live
+  std::string fg_hud_inputs_line;
+  std::string fg_hud_tags_line;
+  std::string fg_multiplier_line;   // the accepted count, or Dynamic MFG's ownership of it
+  std::string dynamic_mfg_line;     // in force, or which gate holds it back
+  std::string reflex_live_line;     // the mode and cap the driver accepted
+  std::string xmx_live_line;        // the XMX mode: XeFG generating, hooked, or why it cannot start
+  std::string frame_rate_line;      // FormatFrameRateLine: real and generated frames per second; empty until measured
+  // The game's DLSS sizes, for the live line's "1280x720 -> 2560x1440", and its quality mode.
+  nr::Size dlss_render;
+  nr::Size dlss_output;
+  std::string dlss_mode_name;
+  int dlss_preset_mode = -1;
   std::array<nr::RecordedModel, MAX_PASSES> pass_models{};
-  std::string details_backend, details_note;
-  bool hudless_on_card = false;  // the working card shows hudless_line too: NR changed what frame generation reads
-  std::string hudless_line;  // HUD-less (design §9): what DLSS-G's evaluate does with the game's HUD-less image; empty: nothing to say
+  std::string details_backend;
+  std::string details_note;  // v2.1.0 Details: chain note, else a Before FG unavailability reason
+  std::string chain_note;  // where a pass was rerouted and why
   void AddBeforeFgNote(const text::BeforeFgMessage& note) {
     if (details_note.empty() && note.Severity() == text::BeforeFgSeverity::UNAVAILABLE) details_note = note.Text();
   }
+  std::string mask_note;
   color::ColorSpace output_space = color::ColorSpace::UNKNOWN;
+  bool lumenite_motion = false;
+  bool hudless_on_card = false;  // the working card shows hudless_line too: NR changed what frame generation reads
+  std::string hudless_line;  // HUD-less (design §9): what DLSS-G's evaluate does with the game's HUD-less image; empty: nothing to say
   nr::Size output_size;
   nr::Size first_stage_input, first_stage_canvas;
-  bool lumenite_motion = false;
   struct Activity { uint64_t real = 0, reshade = 0, passes = 0; };
   std::optional<Activity> activity;
   bool legacy_runtime = false;
@@ -55,7 +76,10 @@ struct OverlayView {
     sources::MotionSource motion = sources::MotionSource::NONE;
     uint32_t planned = 0;
     std::string skip;
-
+    std::optional<double> gpu_ms;  // NR evaluation alone: the GPU window between the encode's end and the passes' end
+    // The whole NR chain for the same recording: copy/remap, encode and exposure meter, evaluation, compose/Look and
+    // decode. The panel shows this one; gpu_ms stays the evaluation alone (the TRACE line's "evaluate").
+    std::optional<double> gpu_total_ms;
   };
   std::array<StageRun, 4> stage_runs{};  // Pre-DLSS, After DLSS, Before FG, On Present. Only passes actually evaluated.
   [[nodiscard]] const char* RecordedStageName(uint32_t pass) const {
@@ -71,13 +95,12 @@ struct OverlayView {
     return StageLabel(SourcePick::PRESENT, settings.fg_present == Settings::FgPresent::BEFORE && before_fg_unavailable.empty());
   }
   std::string before_fg_unavailable;
-  std::string frame_generation_line;     // FormatFrameGenerationLine; empty before a context exists and in 32-bit games
-  bool frame_generation_active = false;  // the working card shows frame_generation_line only when this is set
+  std::string frame_generation_value;    // FormatFrameGenerationValue; empty before a context exists and in 32-bit games
+  bool frame_generation_active = false;  // frame generation is running: the FG tab reads it to offer Present's placements
   bool dlss_latched = false;              // DlssPlacementBlocked: the device-removal latch is set (or, in a Vulkan game, VulkanNativeNr = 0)
   std::string ui_correction_note;  // why UI correction does nothing on this placement
   std::string keep_faces_unavailable;  // Keep faces: non-empty greys its rows, and says why (ui::KeepFacesUnavailable)
   StatusCard card;  // replaces the message line at the top
-  std::string mask_note;       // "NR mask: UPLIFT_MASK (1920x1080)", or why not
   std::string frame_generation_warning;  // shown under Pass count when it applies; empty otherwise
   // Why no DLSS placement can run this session (bridged, hooks, ReShade version, the
   // latch); empty when they can. Greys Game state after NR (the NR stage and Motion vectors toggles read it through Setup).
@@ -111,47 +134,90 @@ struct OverlayView {
 
 // Panel state kept across frames.
 struct OverlayState {
-  DragState drag;
-  bool language_changed = false;
+  NumericEdit numeric_edit;
   OverlayView::Activity activity_start{}, activity_delta{};
   std::chrono::steady_clock::time_point activity_since{};
   double activity_seconds = 0.0;
   Settings::FgPresent activity_mode = Settings::FgPresent::OFF;
-  bool capturing_key = false;
-  // Set on the frame a new hotkey is captured. That key press is still "pressed" in the same
-  // frame's input snapshot, so the hotkey handler must skip it once instead of toggling Enable.
+  bool defaults_view = false;  // Session-only Mine / Built-in comparison.
+  std::string_view capturing_hotkey;  // the schema key of the only row listening for a press
+  bool hotkey_conflict = false;
+  // The captured press is still in this frame's input snapshot, so the hotkey handler skips it once.
   bool key_captured_this_frame = false;
-  // 1.1.0: when DrawOverlay last showed the capture; a capture not shown for a moment (the overlay closed, another tab) ends (ExpireKeyCapture).
+  bool text_input_this_frame = false;
+  // 1.1.0: when the panel last showed the capture; a capture not shown for a moment (the panel closed, another tab) ends (ExpireKeyCapture).
   std::chrono::steady_clock::time_point capture_seen;
-  bool defaults_view = false;   // session only; the add-on keeps it when the overlay closes
   std::string_view enable_warning_key;  // requested checkbox confirmation; ImGui owns the open modal
   bool confirm_present_stage = false;  // The diagram changes both Source and FG placement when the warning is accepted.
-  bool confirm_restore = false;  // the first click of Restore all defaults
-  bool retry_now = false;        // the add-on calls DeviceContext::RetryNow after DrawOverlay and clears it
-  // An APPLY_ON_RELEASE slider being held: the value it shows. The setting keeps the applied one until release.
-  std::optional<int> pending_release;
-  std::string_view pending_key;  // the held row's key (schema keys are static)
+  bool confirm_restore = false;  // requested Restore all defaults modal, cleared on dismissal
+  bool retry_now = false;        // the add-on calls DeviceContext::RetryNow after drawing the panel and clears it
   // The Setup highlights' settle, for the device they belong to (a change of device starts it afresh).
   SetupSettle setup_settle;
   const void* setup_device = nullptr;
+
+  // The panel's own state (2026-11-23). Session-only: nothing here is persisted, and ReShade's own close resets it.
+  int panel_tab = 1;         // 0 General, 1 Look, 2 Layers, 3 Fixes, 4 DLSS / Reflex, 5 Advanced
+  bool panel_open = false;   // set by the panel hotkey, cleared by the cross, Escape or ReShade's own panel opening
+  // True while ReShade's own settings window is up (reshade_open_overlay). The two windows exclude each other: this
+  // panel is not drawn while it is true, and neither opening nor closing ReShade's window ever opens this one -- only
+  // the panel hotkey does.
+  bool reshade_overlay_open = false;
+  bool panel_drew = false;   // set by DrawOverlayWindow when the window actually drew; input is blocked only then
+  float panel_x = 0.f;       // where the window was last dragged
+  float panel_y = 0.f;
+  bool panel_position_set = false;  // keeps a dragged off-screen coordinate distinct from the initial position
+  // The panel's transitions, all of them session-only: negative means "start it on the next draw".
+  double panel_intro_started = -1.0;          // when the panel appeared, for the opening slide and fade
+  double panel_tab_transition_started = -1.0;  // when the shown tab changed; negative means no transition in flight
+  int panel_animation_tab = -1;                // the tab the last draw showed, to notice a change made by any input
+  // Last row inspected in this tab. Retained through row gaps and while using the right pane.
+  std::string panel_focus = "Source";
+  std::string panel_hovered_row;
+  uint32_t panel_nav_choice = 0;
 };
 
 // Resolves Setup from `facts` (the shown device's), settles its highlights in `state` and, for a working card, builds the card's rows. Sets
 // `view->setup` and `view->live`; `view->card` must be set already. `device`: the shown device's identity. `facts`' views must outlive the draw.
 void FinishSetup(OverlayView* view, OverlayState* state, const void* device, const SetupFacts& facts, std::chrono::steady_clock::time_point now);
 
-bool DrawStagePicker(const OverlayView& view, Settings* settings, OverlayState* state);
+// Draws the standalone panel while OverlayState::panel_open is set. Returns true when `settings`
+// changed, so the caller can sanitise, save and apply.
+bool DrawOverlayWindow(const OverlayView& view, Settings* settings, OverlayState* state, void* window_handle);
 
-// Draws the Uplift panel inside the window ReShade opened for it, editing `settings`
-// in place. Returns true when a setting changed; the caller then sanitises, saves and applies.
-bool DrawOverlay(const OverlayView& view, Settings* settings, OverlayState* state);
+// Closes the standalone panel. Every path (the header's cross, Escape, the panel hotkey) goes through this, so a closed
+// panel preserves the session-only Mine / Built-in comparison; the cursor, intro and tab transition restart on opening.
+bool ClosePanel(Settings* settings, OverlayState* state);  // true if a pending numeric edit was applied
+
+// Opens the standalone panel from the state ClosePanel leaves, so the opening slide and fade replay and the tab it opens
+// on arrives without a tab transition, whichever path closed it last. The add-on's hotkey uses this; ReShade's own
+// reshade_open_overlay handler resets the panel too, so an open never depends on how the previous one ended.
+void OpenPanel(OverlayState* state);
 
 // 1.1.0: a hotkey capture the overlay has not shown for a moment (Esc closed ReShade's overlay, or another tab is open) ends, keeping the old hotkey, so
 // the hotkey (which a capture holds off) works again. Called at each present.
 inline void ExpireKeyCapture(OverlayState* state, std::chrono::steady_clock::time_point now) {
-  if (state->capturing_key && now - state->capture_seen > std::chrono::milliseconds(250)) {
-    state->capturing_key = false;
-  }
+  if (now - state->capture_seen <= std::chrono::milliseconds(250)) return;
+  state->capturing_hotkey = {};
+}
+
+struct HotkeyInput {
+  bool capture_owns_press;
+  bool text_owns_press;
+};
+
+inline HotkeyInput ConsumeHotkeyInput(OverlayState* state) {
+  return {std::exchange(state->key_captured_this_frame, false) || !state->capturing_hotkey.empty(),
+          std::exchange(state->text_input_this_frame, false)};
+}
+
+inline void ClearPanelInput(OverlayState* state) {
+  state->numeric_edit.Cancel();
+  state->capturing_hotkey = {};
+  state->hotkey_conflict = false;
+  state->key_captured_this_frame = false;
+  state->text_input_this_frame = false;
+  state->panel_drew = false;
+  state->reshade_overlay_open = false;
 }
 
 }  // namespace uplift::ui

@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 
+#include "addon/native_nr_frame.hpp"
 #include "addon/chain_plan.hpp"
 #include "addon/frame_config.hpp"
 #include "addon/frame_trigger.hpp"
@@ -32,6 +33,7 @@
 #include "nr/types.hpp"
 #include "sources/after_dlss_source.hpp"
 #include "sources/pre_sr_source.hpp"
+#include "sources/present_dlss_producer.hpp"
 #include "sources/present_source.hpp"
 #include "sources/work_size.hpp"
 #include "state/compute_shadow.hpp"
@@ -60,6 +62,7 @@ struct TargetInfo {
   // its shared copy only while NR is not OFF, so the Session decides to load from these; NR runs from the next frame.
   nr::Size size;
   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+  bool hudless = false;  // NR's target is the composer's HUD-less N rather than the presented image
 };
 
 struct ContextStatus {
@@ -77,9 +80,8 @@ struct ContextStatus {
   std::string placement_line;  // FormatPlacementLine
   ngx_hooks::FrameGenState frame_generation;
   bool dlss_seen = false;           // a main-handle evaluate reached this context
-  bool dlss_latch_tripped = false;  // removed within DLSS_LATCH_WINDOW of a game-list recording
   nr::Size work;                    // the settled work image of the chosen placement
-  nr::Size canvas;                  // NR's network size: `work`, or the floor canvas it is padded into
+  nr::Size canvas;                  // model size, including pre-SR padding
   std::string work_line;            // "Working at 1920x1080 of 3840x2160 (Edge-aware)"; empty before a frame
   std::string exposure_line;        // "Input exposure: the game's" (sources::ExposureLine); empty unless NR ran on the latest frame and used one
   sources::MotionSource motion_source = sources::MotionSource::NONE;  // the latest recording's
@@ -119,7 +121,6 @@ struct ContextStatus {
     nr::SkipReason skip_reason = nr::SkipReason::NONE;
     sources::MotionSource motion_source = sources::MotionSource::NONE;
     nr::Size work;
-    nr::Size canvas;
   };
   std::array<Group, STAGE_COUNT> groups = {};
   uint32_t group_count = 0u;
@@ -198,11 +199,19 @@ class DeviceContext {
   // Returns the recording's result; an empty one when nothing ran.
   sources::PresentResult Run(FrameHost* host, D3D12_RESOURCE_STATES entry_state, TriggerPoint point,
                              ID3D12Resource* motion = nullptr, bool motion_is_dlss = false, float dlss_scale_x = 1.f,
-                             float dlss_scale_y = 1.f, nr::Rect dlss_motion_region = {});
+                             float dlss_scale_y = 1.f, nr::Rect dlss_motion_region = {}, uint64_t dlss_motion_age = 0u,
+                             ID3D12Resource* shared_mask = nullptr);
   // After the hooked evaluate of this device's main handle returned, under the
   // add-on's lock. Records NR after DLSS when that is the chosen placement; otherwise notes the evaluate.
   sources::PipelineResult OnDlssEvaluate(const ngx_hooks::DlssFrame& frame, sources::DlssFrameHost& host,
                                          std::chrono::steady_clock::time_point now);
+  // An enabled primary native call reserves the game-list route for its Present interval.
+  [[nodiscard]] bool IsNativeNrPresentCandidate(const ngx_hooks::DlssFrame& frame) const;
+  void NoteNativeNrSite() { native_nr_frame_.native_site = true; }
+  void MarkNativeNrPassthrough(const ngx_hooks::DlssFrame& frame);
+  void CloseNativeNrFrame();
+  sources::PipelineResult OnNativeNrEvaluate(const ngx_hooks::DlssFrame& frame, sources::DlssFrameHost& host,
+                                             std::chrono::steady_clock::time_point now, NativeNrPath path);
   // Before the hooked evaluate of this device's main handle, under the add-on's lock.
   // Records NR before upscaling when that is the chosen placement, and returns the texture DLSS must read
   // as Color for this one call (null: the game's own).
@@ -218,7 +227,7 @@ class DeviceContext {
   // state); NONE otherwise, with the status as BeforeDlssEvaluate leaves it. Only for a context made with ContextOptions::dlss_stages.
   BridgedDlssDecision DecideBeforeEvaluate(const ngx_hooks::DlssFrame& frame, nr::Size render_region, std::chrono::steady_clock::time_point now);
   // After the original evaluate: OnDlssEvaluate's bookkeeping (DLSS seen, the cadence, the present-starvation catch-up), then AFTER_DLSS when NR runs after
-  // DLSS for this evaluate (the work size settled on `output_region` first, the NR floor, Intensity above 0), PRESENT_MOTION when Source = Present wants
+  // DLSS for this evaluate (the work size settled on `output_region` first, Intensity above 0), PRESENT_MOTION when Source = Present wants
   // DLSS's vectors (NR ACTIVE, the game passed vectors), else NONE. Split chain: `present_motion` too when a later group runs at Present.
   BridgedDlssDecision DecideAfterEvaluate(const ngx_hooks::DlssFrame& frame, nr::Size output_region, std::chrono::steady_clock::time_point now);
   // The decided AFTER_DLSS or BEFORE_UPSCALING on the private list `host` names, `frame` pointing at the bridge's shared copies; the status as OnDlssEvaluate
@@ -241,8 +250,6 @@ class DeviceContext {
   // submitted it): the status says NR was not applied, with `reason`, and the stage's next recording starts NR's history afresh, as
   // Direct3D 12's sources owe it for their own skips.
   void NoteBridgedSkip(BridgedDlssWork stage, nr::SkipReason reason);
-  // Whether the stage's next recording starts NR's history afresh. For the tests.
-  [[nodiscard]] bool StageResetOwed(BridgedDlssWork stage) const;
   // The game's own Direct3D 11 device was removed (`reason`): within DLSS_LATCH_WINDOW of NR running inside its frame the DLSS placements latch off
   // (LatchTripped), as a Direct3D 12 game's removal does. A bridged context's own private device never latches them: its removal gets Retry now.
   void NoteGameDeviceRemoved(HRESULT reason, std::chrono::steady_clock::time_point now);
@@ -256,10 +263,11 @@ class DeviceContext {
   void SubmitTokens(std::span<const uint64_t> tokens, ID3D12CommandQueue* queue, uint32_t thread_id,
                     std::chrono::steady_clock::time_point now);
   // A closed list whose Uplift work was first recorded with `first_token` was submitted again
-  // without a Reset. Thread-safe, like SubmitTokens.
-  void ResubmitTokens(uint64_t first_token, ID3D12CommandQueue* queue, uint32_t thread_id,
+  // without a Reset. Thread-safe.
+  void ResubmitTokens(std::span<const uint64_t> recordings, ID3D12CommandQueue* queue, uint32_t thread_id,
                       std::chrono::steady_clock::time_point now);
   void DropTokens(std::span<const uint64_t> tokens);
+  void ReleaseRecordings(std::span<const uint64_t> tokens) { timeline_->ReleaseRecordings(tokens); }
   // StampThread runs at reset, evaluate or present, and at execute_command_list only for a list reset after the thread's last token submission:
   // any other execute_command_list could precede the native ExecuteCommandLists of the batch its tokens were submitted in.
   // `later_call`: the stamp was made at an execute_command_list event for a list that proves a later ExecuteCommandLists call than the tokens'; the
@@ -278,7 +286,6 @@ class DeviceContext {
   // or OnDlssEvaluate sees a feature newer than `serial`, FeatureRegistry::LastSerial now), and the teardown then makes none. A bridged context (a private
   // device) never gets this call. Not after a removal or a teardown.
   void OnCoreShutdown(std::chrono::milliseconds cap, uint64_t upscaler_creates, uint64_t serial);
-  [[nodiscard]] bool CoreHeld() const { return core_hold_.Held(); }
   // The hold outlives this context. The add-on keeps the device's copy when destroy_command_queue ends the context, and a new
   // context on the same game device starts from it (before its first BeginFrame), so it never loads NR into a core the game shut down, or into an abandoned
   // runtime.
@@ -297,6 +304,7 @@ class DeviceContext {
   }
 
   [[nodiscard]] ContextStatus Status() const;
+  [[nodiscard]] const sources::NrGpuTiming& WatchNrTiming(std::chrono::steady_clock::time_point now, std::bitset<nr::SESSION_STAGES> stages);
   // NGX could not create NR's feature on this context's device (the Session's message, with NGX's result), until a load works again; empty otherwise.
   // A Vulkan bridge's context: the Vulkan route chain goes on to the helper. Never for an out-of-memory result, which the Session's own retry
   // and budget handle (another device would most likely be short of memory too).
@@ -308,6 +316,13 @@ class DeviceContext {
   // BeginFrame readied a Present-path recording that Run has not made yet. The D3D11 bridge starts its fence
   // hand-off only then.
   [[nodiscard]] bool FrameReady() const { return frame_ready_; }
+  // After BeginFrame selected ordinary Present: replace its validated, same-size target without changing the trigger or Source.
+  void UseHudlessPresentTarget(ID3D12Resource* target) {
+    frame_target_.resource = target;
+    frame_hudless_ = true;
+  }
+  [[nodiscard]] bool PresentFoveated() const { return present_layout_.foveation.active(); }
+  [[nodiscard]] nr::SkipReason PresentWorkSkip() const;
   // HUD-less (design §5): a frame BeginFrame armed and the same call did not record. Nothing stays armed for a later point
   // (begin-effects, a technique) to record into its target.
   void CancelFrame() noexcept {
@@ -337,7 +352,7 @@ class DeviceContext {
   // Split chain: the frame's chain from pass 1's placement, the stored "Runs at" and why each stage cannot run now, right after
   // ChoosePlacement (BeginFrame, and OnDlssEvaluate's present-starvation catch-up): logged once when it splits or changes, the Session's groups set, and a
   // set no group uses any more retired.
-  void UpdateChain();
+  void UpdateChain(std::optional<Placement> exclusive = std::nullopt);
   // The settled work layout for an output region of `output` at `stage`. Noted to the Session in every state, so a FAILED
   // session retries when it changes. Split chain: pass 1's group's stage at Setup's Resolution, a later group's at its stage's own.
   sources::WorkLayout SettleLayout(nr::Size output, Stage stage, std::chrono::steady_clock::time_point now);
@@ -351,10 +366,11 @@ class DeviceContext {
   // OnDlssEvaluate's opening, shared with DecideAfterEvaluate: the removal check (false, with the status reset, after a removal), the core hold's
   // resume, DLSS seen, the cadence and the present-starvation catch-up.
   bool NoteMainEvaluate(const ngx_hooks::DlssFrame& frame, std::chrono::steady_clock::time_point now);
+  bool PrepareOrdinaryNr();
   void NoteDlssFeature(uint64_t serial);
   // The recordings of both DLSS placements on `host`'s list, with the status they set: shared by the Direct3D 12 paths (OnDlssEvaluate,
   // BeforeDlssEvaluate) and the Direct3D 11 bridge's (RecordBridgedStage). Split chain: After DLSS records stage group `group` (Before upscaling is always
-  // group 0); `before_reset`, the game's reset as this evaluate's Before upscaling group already filtered it (ResetMerger passes one per window).
+  // group 0); `before_reset` is the filtered reset received by this evaluate's Before upscaling group.
   sources::PipelineResult RecordAfterDlss(const ngx_hooks::DlssFrame& frame, sources::DlssFrameHost& host, const sources::WorkLayout& layout,
                                           std::chrono::steady_clock::time_point now, uint32_t group, std::optional<bool> before_reset);
   sources::PipelineResult RecordBeforeUpscaling(const ngx_hooks::DlssFrame& frame, sources::DlssFrameHost& host, const sources::WorkLayout& layout,
@@ -382,9 +398,17 @@ class DeviceContext {
   StageBook<> stages_;
   sources::WorkLayout present_layout_;
   nr::Size work_size_;  // pass 1's group's, as SettleLayout last settled it
-  nr::Size canvas_size_;
   NVSDK_NGX_Feature main_feature_ = NVSDK_NGX_Feature_Reserved_Unknown;
   uint64_t dlss_feature_serial_ = 0u;
+  sources::PresentDlssProducer present_dlss_producer_;
+  uint64_t present_jitter_frame_ = 0u;
+  ngx_hooks::MotionJitterOffset present_jitter_offset_;  // reused if recording is retried in this frame
+  struct PresentCaptureTrace {
+    std::array<uint64_t, 5> decisions{};
+    uint64_t ambiguous = 0u, source_changes = 0u, game_resets = 0u;
+    std::string sample;
+    std::chrono::steady_clock::time_point since{};
+  } present_capture_trace_;
   FrameTrigger trigger_;
   ngx_hooks::FrameGenDetector frame_generation_;
   ngx_hooks::ResetMerger reset_merger_;
@@ -402,11 +426,14 @@ class DeviceContext {
   uint64_t last_dlss_token_ = 0u;     // the newest DLSS-stage recording's token, whatever the chain (marked when the chain splits)
   // A queue other than the current presents' that the game's DLSS-stage NR went to; while set, a later group never runs at Present.
   ID3D12CommandQueue* other_dlss_queue_ = nullptr;
-  bool present_reset_owed_ = false;   // a later Present group skipped a frame: its next recording restarts its history
+  // A later Present group skipped a frame (no slices run, or group 0's intensity is 0): its next recording restarts its history.
+  bool present_reset_owed_ = false;
+  bool frame_hudless_ = false, present_hudless_ = false;  // selected target, last successfully recorded target
   std::optional<bool> before_reset_;  // this evaluate's Before upscaling group's filtered reset, for the After DLSS group behind it
   std::string blocked_reason_;
   std::string dlss_unavailable_reason_;
   std::string output_message_;  // device removal, unsupported format or colour space
+  std::chrono::steady_clock::time_point last_rate_report_{};  // the panel's frame rate, logged beside the pipeline's own GPU timings
   sources::PresentTarget frame_target_;
   nr::Controls controls_;
   std::optional<color::Encoding> encoding_;
@@ -447,6 +474,10 @@ class DeviceContext {
   bool dlss_paused_ = false;  // no evaluate for DLSS_IDLE_MINIMUM, at any placement (Status's DLSS_PAUSED)
   bool dlss_latch_tripped_ = false;
   bool logged_after_dlss_ = false;  // "NR trigger: after DLSS" was logged in this activation
+  NativeNrFrame native_nr_frame_;
+  nr::Size native_nr_present_size_;
+  std::optional<Placement> exclusive_chain_;
+  std::optional<uint64_t> native_nr_feature_serial_;
   // A submit-only thread's tokens age out only after Timeline's own
   // AGED_SUBMISSION_TIME, so the descriptor ring can stay fully busy for a while by design on that
   // engine shape. Tracks how long nr::SkipReason::DESCRIPTORS_BUSY has been the After-DLSS result, back to back, so

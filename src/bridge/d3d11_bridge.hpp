@@ -62,6 +62,7 @@ struct BridgeTargets {
   float motion_scale_x = 1.f;
   float motion_scale_y = 1.f;
   nr::Rect motion_region;  // `motion`'s subrect (a ring slot's region, at (0, 0)); empty: the whole texture
+  uint64_t dlss_motion_age = 0u;  // Foveated grids accept only the current frame's vectors.
 };
 
 // Records NR on `list` and says whether it wrote targets.color: the copy back to D3D11 follows only then.
@@ -171,7 +172,8 @@ class D3D11Bridge final : public PrivateDeviceBridge {
   // `motion`: this frame's UPLIFT_MV (RG16F), copied with the back buffer; null without LaunchPad.
   // `dlss_motion` (NR at Present on a DLSS game): this frame's ring slot, when an evaluate copied one (CopyPresentMotion), is bound as
   // DLSS's vectors with its scale, ahead of Launchpad's (`motion` is then not copied).
-  bool Run(ID3D11Resource* back_buffer, ID3D11Resource* motion, const Recorder& record, bool dlss_motion = false);
+  bool Run(ID3D11Resource* back_buffer, ID3D11Resource* motion, const Recorder& record, bool dlss_motion = false,
+           uint64_t max_motion_age = sources::PRESENT_MOTION_MAX_AGE);
   // At the end of the effects: UPLIFT_MASK into the shared mask, for the next Run's targets.mask.
   MaskCopy CopyMask(ID3D11Resource* mask);
   void ReleaseMask();

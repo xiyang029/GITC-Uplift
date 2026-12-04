@@ -3,7 +3,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
-#include <cstddef>
+#include <array>
 #include <cstdint>
 #include <initializer_list>
 #include <optional>
@@ -13,6 +13,7 @@
 
 #include "color/encoding.hpp"
 #include "look/look_math.hpp"
+#include "nr/foveation.hpp"
 #include "nr/types.hpp"
 
 namespace uplift::color {
@@ -20,8 +21,9 @@ namespace uplift::color {
 // The `options` bits the encode and the decodes read (shaders/change_common.hlsli's OPTION_*).
 namespace shader_options {
 inline constexpr uint32_t PRIMARIES_MASK = 3u;    // bits 0-1: the SourcePrimaries index (Primaries; 0 = automatic)
-inline constexpr uint32_t NEAR_BLACK_GUARD = 4u;  // read by the change pass
-inline constexpr uint32_t CONSISTENT = 8u;        // read by the compose
+inline constexpr uint32_t NEAR_BLACK_GUARD = 4u;  // F16: read by the change pass
+inline constexpr uint32_t CONSISTENT = 8u;        // F15: read by the compose
+inline constexpr uint32_t FUSED_CHANGE = 32u;     // unscaled, no neighbouring or temporal change reads
 inline constexpr uint32_t MASK = 16u;             // set by RecordDecode/RecordComputeDecode when a mask is given
 }  // namespace shader_options
 
@@ -37,8 +39,9 @@ struct EncodePass {
   ID3D12Resource* exposure = nullptr;  // optional 1x1 exposure texture, NON_PIXEL_SHADER_RESOURCE
   float exposure_factor = 1.f;         // DLSS.Exposure.Scale ÷ DLSS.Pre.Exposure
   nr::Rect region;  // the part of `source` resampled to the image; all zero = width x height at (0, 0)
-  nr::Size canvas;  // the model texture: the image plus mirrored padding; empty = the image
-  uint32_t options = 0u;  // shader_options (the primaries, the near-black guard)
+  nr::Size canvas;  // the model texture, matching the image; empty = automatic
+  uint32_t options = 0u;  // Plan 5: shader_options (the primaries, the near-black guard)
+  nr::foveation::Grid foveation;
 };
 
 struct DecodePass {
@@ -61,6 +64,8 @@ struct DecodePass {
   float chroma_clamp = 0.f;                           // stops; 0 = off
   ID3D12Resource* mask = nullptr;                     // the mask copy, both shader-read states; null = none
   DXGI_FORMAT mask_view_format = DXGI_FORMAT_R8_UNORM;
+  nr::foveation::Grid foveation;
+  ID3D12Resource* model_input = nullptr;  // preserved A in fused mode; null recomputes it
 };
 
 // The After-DLSS decode: compute, into a region of a UAV target.
@@ -72,6 +77,8 @@ struct ComputeDecodePass {
   DXGI_FORMAT target_uav_format = DXGI_FORMAT_UNKNOWN;
   uint32_t origin_x = 0u;  // the region's top-left corner in the target
   uint32_t origin_y = 0u;
+  uint32_t target_width = 0u;  // the target's size: the mask covers it, not the region
+  uint32_t target_height = 0u;
   uint32_t width = 0u;
   uint32_t height = 0u;
   Encoding encoding = Encoding::SRGB;
@@ -87,6 +94,8 @@ struct ComputeDecodePass {
   float chroma_clamp = 0.f;                           // stops; 0 = off
   ID3D12Resource* mask = nullptr;                     // the mask copy, both shader-read states; null = none
   DXGI_FORMAT mask_view_format = DXGI_FORMAT_R8_UNORM;
+  nr::foveation::Grid foveation;
+  ID3D12Resource* model_input = nullptr;
 };
 
 // NR's change field at the work image size, from the model input recomputed exactly
@@ -106,12 +115,13 @@ struct MotionPass {
   nr::Rect region;                   // their region in `source`
   ID3D12Resource* target = nullptr;  // RG16F, UNORDERED_ACCESS
   nr::Size image;                    // the region resampled to this size, at the target's origin
-  nr::Size canvas;                   // the target's size: the image plus mirrored padding
+  nr::Size canvas;                   // the target's size, matching the image
   float scale_x = 1.f;               // multiplies the vectors into target pixels
   float scale_y = 1.f;
   float offset_x = 0.f;  // added in destination pixels, before any vertical flip
   float offset_y = 0.f;
-  bool flip_y = false;               // `source` is upside down against `target` (motion_cs.hlsl)
+  bool flip_y = false;               // 1.1.6: `source` is upside down against `target` (motion_cs.hlsl)
+  nr::foveation::Grid foveation;
 };
 
 // The exposure meter and governor, one thread group, before the encode.
@@ -122,7 +132,7 @@ struct MeterPass {
   Encoding encoding = Encoding::LINEAR_BT709;
   uint32_t primaries = 0u;           // the SourcePrimaries index (Primaries; 0 = automatic)
   float input_scale = 1.f;
-  ID3D12Resource* state = nullptr;   // 2x1 RGBA32F, UNORDERED_ACCESS: (2^E, E, the last anchor, set) at (0, 0)
+  ID3D12Resource* state = nullptr;   // 2x1 RGBA32F, UNORDERED_ACCESS: (final multiplier, independent meter EV, last anchor, set) at (0, 0)
   bool snap = false;
   bool smooth = true;
   float brighter_rate = 2.f;
@@ -132,7 +142,7 @@ struct MeterPass {
   bool probe = false;
   ID3D12Resource* game_exposure = nullptr;  // DLSS's ExposureTexture, NON_PIXEL_SHADER_RESOURCE, or null
   float game_exposure_factor = 1.f;
-  // Auto's Blend (with `probe`): the game's share of the state's multiplier, in stops (1 − AutoExposureBlend); 0 is the meter alone.
+  // Auto with a probe: game's share of the raw exposure target, in stops (1 - blend); 1 mirrors direct game exposure for fallback history.
   float game_weight = 0.f;
 };
 
@@ -166,6 +176,7 @@ struct StabilizePass {
   bool motion_mode = false;            // Stabilize = Motion
   bool reset = false;
   StabilizeMotion motion;
+  bool packed_history = false;
 };
 
 struct ShapePass {
@@ -179,6 +190,19 @@ struct ShapePass {
   look::Bands bands;
   look::ShapeSettings settings;
   bool sdr = false;
+  bool packed_history = false;
+};
+
+// The change field's own stabiliser (shaders/change_stabilize_cs.hlsl), after the shape: NR's output flickers where its input is still.
+struct ChangeStabilizePass {
+  ID3D12Resource* change = nullptr;    // this frame's C, NON_PIXEL_SHADER_RESOURCE
+  ID3D12Resource* previous = nullptr;  // last frame's stabilised C, NON_PIXEL_SHADER_RESOURCE
+  ID3D12Resource* current = nullptr;   // this frame's, UNORDERED_ACCESS, the image size
+  nr::Size image;
+  float rate = 1.f;                    // look::StabilizeRate
+  bool reset = false;
+  StabilizeMotion motion;              // reproject along the game's vectors; null resource: the static sample
+  bool flat_denoise = false;           // Present only: softly filter small spatial variations in the current change
 };
 
 // A pass's own strengths between NR passes.
@@ -220,7 +244,7 @@ class ColorPipeline {
  public:
   // Sized for Timeline's own AGED_SUBMISSION_TIME (250 ms) at up to 240 fps
   // on a submit-only thread (a common engine shape, e.g. Unreal Engine 5's D3D12 RHI), so the ring
-  // never starves NR into nr::SkipReason::DESCRIPTORS_BUSY there: 128 slots of 21 tables of 7 descriptors (Keep faces' ten included), about 600 KB.
+  // never starves NR into nr::SkipReason::DESCRIPTORS_BUSY there: 128 slots of 26 tables of 7 descriptors.
   static constexpr uint32_t RING_SLOTS = 128u;
 
   ColorPipeline() = default;
@@ -236,8 +260,15 @@ class ColorPipeline {
   bool RecordComputeDecode(ID3D12GraphicsCommandList* list, uint32_t slot, const ComputeDecodePass& pass);
   // False (logged, nothing recorded) when slot is out of range. Also used for the change field.
   bool RecordChange(ID3D12GraphicsCommandList* list, uint32_t slot, const ChangePass& pass);
+  bool RecordDepth(ID3D12GraphicsCommandList* list, uint32_t slot, ID3D12Resource* source, DXGI_FORMAT view_format,
+                   nr::Rect region, ID3D12Resource* target);
   bool RecordMotion(ID3D12GraphicsCommandList* list, uint32_t slot, const MotionPass& pass);
-  // Each: false (logged, nothing recorded) when slot is out of range.
+  // Native NR's optional inputs keep their stored values (including alpha), sampled at the warped colour positions.
+  // Each input has its own descriptor table in the recording slot. Point sampling preserves mask/depth discontinuities.
+  bool RecordNativeInput(ID3D12GraphicsCommandList* list, uint32_t slot, uint32_t input, nr::BoundResource source,
+                         DXGI_FORMAT source_format, ID3D12Resource* target, DXGI_FORMAT target_format, nr::Size size,
+                         const nr::foveation::Grid& foveation, bool bilinear = false);
+  // Plan 5. Each: false (logged, nothing recorded) when slot is out of range.
   bool RecordMeter(ID3D12GraphicsCommandList* list, uint32_t slot, const MeterPass& pass);
   // One dispatch per level, with UAV barriers on both atlases between them.
   bool RecordPyramid(ID3D12GraphicsCommandList* list, uint32_t slot, const PyramidPass& pass);
@@ -245,6 +276,7 @@ class ColorPipeline {
   bool RecordStabilize(ID3D12GraphicsCommandList* list, uint32_t slot, const StabilizePass& pass);
   bool RecordDetail(ID3D12GraphicsCommandList* list, uint32_t slot, const StabilizePass& pass);
   bool RecordShape(ID3D12GraphicsCommandList* list, uint32_t slot, const ShapePass& pass);
+  bool RecordChangeStabilize(ID3D12GraphicsCommandList* list, uint32_t slot, const ChangeStabilizePass& pass);
   bool RecordResolve(ID3D12GraphicsCommandList* list, uint32_t slot, const ResolveStrengthsPass& pass);
   // Keep faces: the pyramid of the pass's weighted change (one dispatch per level, a UAV barrier on the atlas between them), the combine, and Show the face
   // mask's tint of the mask (NON_PIXEL_SHADER_RESOURCE) into the target (UNORDERED_ACCESS) at `size`. Each: false (logged, nothing recorded) when slot is out
@@ -264,33 +296,37 @@ class ColorPipeline {
   [[nodiscard]] bool FacesReady() const { return faces_pipeline_ != nullptr; }
 
  private:
-  [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE CpuDescriptor(uint32_t index) const;
-  [[nodiscard]] D3D12_GPU_DESCRIPTOR_HANDLE GpuDescriptor(uint32_t index) const;
-  void WriteShaderResource(uint32_t index, ID3D12Resource* resource, DXGI_FORMAT format);
-  void WriteUnorderedAccess(uint32_t index, ID3D12Resource* resource, DXGI_FORMAT format);
   struct View {
     ID3D12Resource* resource = nullptr;
     DXGI_FORMAT format = DXGI_FORMAT_R16G16B16A16_FLOAT;  // also a null view's
   };
+  [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE CpuDescriptor(uint32_t index) const;
+  [[nodiscard]] D3D12_GPU_DESCRIPTOR_HANDLE GpuDescriptor(uint32_t index) const;
+  void WriteShaderResource(uint32_t index, ID3D12Resource* resource, DXGI_FORMAT format);
+  void WriteUnorderedAccess(uint32_t index, ID3D12Resource* resource, DXGI_FORMAT format);
   // The exposure SRV: the texture's own float format (typeless read as float), or a null R32_FLOAT view.
   [[nodiscard]] static View ExposureView(ID3D12Resource* exposure);
   // One pass's table: `shader_resources` into t0.., `unordered` into u0..; every other slot gets a null view.
   void WriteTable(uint32_t base, std::initializer_list<View> shader_resources, std::initializer_list<View> unordered);
   [[nodiscard]] bool SlotInRange(uint32_t slot, const char* pass) const;
   // `constants` into the root constants, then `pipeline` over width x height in 8x8 groups.
-  void DispatchCompute(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pipeline, std::span<const std::byte> constants,
+  void DispatchCompute(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pipeline, std::span<const uint32_t> constants,
                        uint32_t base, uint32_t width, uint32_t height);
 
   Microsoft::WRL::ComPtr<ID3D12Device> device_;
   Microsoft::WRL::ComPtr<ID3D12RootSignature> root_signature_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> encode_pipeline_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> compute_decode_pipeline_;
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> in_place_decode_pipeline_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> motion_pipeline_;
-  // The look, meter and resolve pipelines.
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> depth_pipeline_;
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> native_input_pipeline_;
+  // The look, meter and per-pass resolve pipelines.
   Microsoft::WRL::ComPtr<ID3D12PipelineState> meter_pipeline_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> pyramid_pipeline_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> stabilize_pipeline_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> shape_pipeline_;
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> change_stabilize_pipeline_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> resolve_pipeline_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> faces_pipeline_;  // Keep faces
   // A null entry records a format whose pipeline could not be built, so it is not retried every frame.

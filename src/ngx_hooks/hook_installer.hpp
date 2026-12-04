@@ -5,12 +5,12 @@
 #include <vulkan/vulkan.h>
 
 #include <atomic>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <shared_mutex>
-#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -20,21 +20,6 @@
 #include "nr/ngx.hpp"
 
 namespace uplift::ngx_hooks {
-
-// One value the create hook changed on the game's parameter block, with the game's own value to
-// put back (0 when the game never set it: NGX's default for every key Uplift overrides).
-struct SavedParameter {
-  enum class Type : uint8_t {
-    INT,
-    UINT,
-  };
-  const char* key = nullptr;
-  Type type = Type::INT;
-  int64_t value = 0;
-};
-
-// Writes the saved values back, last change first, with the type each was read with.
-void RestoreParameters(NVSDK_NGX_Parameter* parameters, std::span<const SavedParameter> saved);
 
 // One hooked CreateFeature call as the observer sees it.
 struct CreateCall {
@@ -46,8 +31,6 @@ struct CreateCall {
   // The outermost call's return address. MinHook enters the detour by a jump, so this is the code
   // that called the export: the game, an interposer, or a runtime Uplift loaded itself.
   const void* caller = nullptr;
-  std::vector<SavedParameter> saved;  // BeforeCreate records every value it changes here
-  bool override_rejected = false;     // the create failed with the overrides, so it ran again without them
   std::optional<CreateSnapshot> submitted;  // dimensions submitted for the final original-call attempt; other metadata is read after creation
 };
 
@@ -57,10 +40,20 @@ struct EvaluateCall {
   ID3D12GraphicsCommandList* list = nullptr;  // on Vulkan, the VkCommandBuffer; on Direct3D 11, the ID3D11DeviceContext
   const NVSDK_NGX_Handle* handle = nullptr;
   const NVSDK_NGX_Parameter* parameters = nullptr;
+  // Optional game-native DLSS-NR panel overrides. The detour applies only keys already present in the game's block and restores them after the original call.
+  std::optional<nr::Controls> native_nr_controls;
   // Set by BeforeEvaluate: what DLSS reads as Color for this call only. On Vulkan an NVSDK_NGX_Resource_VK* (nr::AsResource), which the
   // detour writes into the block as a void*, as the game sets its own. On Direct3D 11 an ID3D11Resource* (nr::AsResource), which the
   // detour writes into the block with the ID3D11Resource* overload, as NGX_D3D11_EVALUATE_DLSS_EXT does, and puts back after the original.
   ID3D12Resource* color = nullptr;
+  // The live preset swap (addon/dlss_swap.hpp): set by BeforeEvaluate to the handle the original evaluate must run with instead of the
+  // game's (Uplift's own SuperSampling feature with the panel's presets). Null evaluates `handle`; AfterEvaluate still sees `handle`.
+  const NVSDK_NGX_Handle* eval_handle = nullptr;
+  // The XMX mode (src/xmx/): BeforeEvaluate already produced this frame's output into the DLSS-G
+  // buffers, so the core's FrameGeneration evaluate must not run -- it would overwrite them, and hooked
+  // it produces nothing anyway. A skipped evaluate reports success: the frame exists. Set only for a
+  // frame XeFG really generated; a refusal leaves it false and the core runs its own generation.
+  bool skip_original = false;
   // HUD-less (design §6): what DLSS-G reads as DLSSG.HUDLess for this call only. 0 leaves it, 1 hides it (null), 2 uses `hudless`
   // (an ID3D12Resource*, or an NVSDK_NGX_Resource_VK* on Vulkan). `hudless_owner` keeps that image alive until the game's value is back.
   // Direct3D 12 and Vulkan only. The detour writes it with the type the game's value was read with and puts the game's back after the original.
@@ -75,8 +68,7 @@ struct EvaluateCall {
 class NgxObserver {
  public:
   virtual ~NgxObserver() = default;
-  // Before the original CreateFeature. May change `call->parameters`, recording each change in
-  // `call->saved`; the detour restores them after the create.
+  // Before the original CreateFeature. May change `call->parameters` (e.g. the preset swap's keys).
   virtual void BeforeCreate(CreateCall* call) = 0;
   // After the original CreateFeature, also when it failed (`handle` is then null).
   virtual void AfterCreate(const CreateCall& call, NVSDK_NGX_Handle* handle, NVSDK_NGX_Result result) = 0;
@@ -88,12 +80,17 @@ class NgxObserver {
   // had no readable Color for the detour to swap it into, so the swap did not happen. Same call, same
   // thread as BeforeEvaluate; may throw, caught and logged once like the others.
   virtual void OnColorSwapRejected(NgxApi /*api*/, ID3D12GraphicsCommandList* /*list*/, const NVSDK_NGX_Handle* /*handle*/) {}
-  // After the original EvaluateFeature or EvaluateFeature_C, once per outermost call.
+  // Once per outermost evaluate after temporary swaps have been restored. A detour-completed call has original_ran=false.
   virtual void AfterEvaluate(NgxApi api, ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle,
-                             const NVSDK_NGX_Parameter* parameters, NVSDK_NGX_Result result) = 0;
+                             const NVSDK_NGX_Parameter* parameters, NVSDK_NGX_Result result, bool original_ran) = 0;
   // Before the original ReleaseFeature.
   virtual void BeforeRelease(NVSDK_NGX_Handle* handle) = 0;
-  // Before the original NVSDK_NGX_VULKAN_Shutdown1 of an outermost call (Streamline's slShutdown, before the game destroys
+  // After the original GetCapabilityParameters of an outermost call, when it returned a block. The
+  // core caches the DLSS capability block, so this sees it once per copy in practice -- the render
+  // scale override (addon/dlss_ratio.hpp) plants its OptimalSettings callback there. Runs on the
+  // game's calling thread, with no lock held by the detour.
+  virtual void AfterCapabilityParameters(NgxApi /*api*/, NVSDK_NGX_Parameter* /*parameters*/) {}
+  // Batch 3 review I-1: before the original NVSDK_NGX_VULKAN_Shutdown1 of an outermost call (Streamline's slShutdown, before the game destroys
   // `device`, a VkDevice), with no lock held by the detour. `caller` is the call's return address (the game, an interposer, or a runtime Uplift
   // loaded itself). Every NGX call Uplift still has to make for `device` must happen here: after the original the core no longer serves it.
   // NVSDK_NGX_D3D12_Shutdown1 too (`api` D3D12, `device` the ID3D12Device the caller passed: ReShade's proxy, or the device itself).
@@ -104,6 +101,20 @@ class NgxObserver {
 
 // `_nvngx.dll` or `nvngx.dll`, in any case: the NGX core file names Uplift hooks.
 [[nodiscard]] bool IsNgxCoreFileName(std::wstring_view file_name);
+
+// The NGX core module copy that received the outermost hooked call on this thread (the swap feature's
+// creates and releases go through its own exports), or null outside one. One TLS read.
+[[nodiscard]] HMODULE CurrentNgxCore();
+
+// Uplift's own NGX feature calls, made from an observer callback of an outermost hooked call: they run
+// the same module copy's original (trampolined) entry point, so no detour sees them -- no observer, no
+// create-time overrides, no registry insert. The swap feature (addon/dlss_swap.hpp) creates and retires
+// through these. Vulkan uses CreateFeature (the command buffer names the device); a copy that exports
+// only CreateFeature1 cannot serve one (false, with Fail). `list` is the API's own command-list type
+// punned as ID3D12GraphicsCommandList* (a VkCommandBuffer, or the Direct3D 11 device context).
+NVSDK_NGX_Result OwnCreate(NgxApi api, ID3D12GraphicsCommandList* list, NVSDK_NGX_Feature feature,
+                           NVSDK_NGX_Parameter* parameters, NVSDK_NGX_Handle** out_handle);
+NVSDK_NGX_Result OwnRelease(NgxApi api, NVSDK_NGX_Handle* handle);
 
 struct HookedModule {
   std::wstring file_name;
@@ -132,7 +143,7 @@ struct HookedModule {
 // API), EvaluateFeature_C, Shutdown1 and Shutdown (optional, where exported); a Direct3D 11 entry point that cannot be hooked costs the Direct3D 11
 // placements only. A copy is hooked when it exports any API's create, evaluate and release. The detours are process-wide, so one installer runs
 // at a time. Uplift's module and every hooked module are pinned, so no detour, trampoline or notification
-// ever dangles.
+// ever dangles. GetCapabilityParameters is also hooked when exported by a supported API.
 class HookInstaller {
  public:
   static constexpr size_t MAX_MODULES = 8u;
@@ -157,7 +168,6 @@ class HookInstaller {
   void Shutdown();
 
   [[nodiscard]] bool Started() const;
-  [[nodiscard]] std::vector<HookedModule> Modules() const;
 
  private:
   struct Installed {

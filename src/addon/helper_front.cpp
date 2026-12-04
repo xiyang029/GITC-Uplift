@@ -114,8 +114,7 @@ uint64_t EventImage(const HelperDevice& device, api::effect_runtime* runtime, ui
 
 using host::ApiName;
 
-// ReShade's create_device event.
-constexpr uint32_t CREATE_DEVICE_EVENT = 96u;
+// Design §2.9: ReShade's create_device event.
 constexpr uint32_t D3D9EX_API_VERSION = 0x9100u;
 
 }  // namespace
@@ -391,14 +390,13 @@ void HelperFront::Present(HelperDevice& entry, const HelperFrame& frame, Microso
   client::RemoteNr& remote = *remote_;
   // A Vulkan, OpenGL or Direct3D 12 device's host, on the effect runtime's queue (none for every other API); OpenGL's is valid only while the
   // present is on the runtime's own context.
-  Hosts hosts = HostsOf(entry, device, frame.queue, frame.present_queue, frame.outer_vulkan_host);
+  vk::GameHost* const vulkan_host = frame.outer_vulkan_host ? frame.outer_vulkan_host : frame.present_vulkan_host;
+  Hosts hosts = HostsOf(entry, device, frame.queue, frame.present_queue, vulkan_host);
 
   // The FRAME: what crosses every present.
   const bool early = frame.early_marker.Rendered() && frame.early_marker.technique == frame.marker;
   ipc::Frame wire = {
       .settings_generation = settings_generation_,
-      .drag_bits = ipc::DragBits(frame.overlay->drag),
-      .defaults_view = (frame.overlay->defaults_view ? 1u : 0u),
       .marker_expected = (!early && frame.marker.handle != 0u ? 1u : 0u),
       .nr_allowed = (frame.nr_allowed ? 1u : 0u),
       .unreported_point = static_cast<uint32_t>(entry.unreported_point),
@@ -407,6 +405,7 @@ void HelperFront::Present(HelperDevice& entry, const HelperFrame& frame, Microso
   wire.early_motion_width = frame.early_marker.extent.width;
   wire.early_motion_height = frame.early_marker.extent.height;
   wire.drain_now = (frame.drain_now ? 1u : 0u);
+  wire.defaults_view = frame.defaults_view ? 1u : 0u;
   wire.uplift_mv_lumenite = (entry.uplift_mv_lumenite ? 1u : 0u);  // the helper's readouts name UPLIFT_MV's source
   // Without a running UPLIFT_MASK there is no mask to bind. Shared on Direct3D 9 (both transports) and on
   // Direct3D 10 and 11 with fences.
@@ -416,17 +415,15 @@ void HelperFront::Present(HelperDevice& entry, const HelperFrame& frame, Microso
         (settings.mask == ui::MaskMode::AUTO && frame.runtime != nullptr && frame.runtime->get_effects_state())
             ? frame.runtime->find_texture_variable(nullptr, uplift::text::UPLIFT_MASK_TEXTURE)
             : api::effect_texture_variable{0u};
-    const bool mask_declared = mask_variable.handle != 0u;
-    mask_running = mask_declared && MaskEffectRunning(frame.runtime, mask_variable);
+    mask_running = mask_variable.handle != 0u && MaskEffectRunning(frame.runtime, mask_variable);
     if (!mask_running) {
       entry.ReleaseMask(hosts.Pointers());
-      entry.mask_note = (settings.mask != ui::MaskMode::AUTO) ? ""
-                        : mask_declared                       ? "NR mask: the UPLIFT_MASK effect is off"
-                                                              : "NR mask: no effect writes UPLIFT_MASK";
+      entry.mask_note = settings.mask != ui::MaskMode::AUTO ? "NR mask: Off"
+          : mask_variable.handle != 0u ? "NR mask: the UPLIFT_MASK effect is off" : "NR mask: no effect writes UPLIFT_MASK";
     }
   } else {
-    entry.mask_note = (d3d10 ? "NR mask: not available on this Direct3D 10 device (no fences)"
-                             : "NR mask: not available on this Direct3D 11 device (no fences)");
+    entry.mask_note = d3d10 ? "NR mask: not available on this Direct3D 10 device (no fences)"
+                           : "NR mask: not available on this Direct3D 11 device (no fences)";
   }
   wire.mask_running = (mask_running ? 1u : 0u);
   if (frame.now - entry.last_memory_query >= MEMORY_PERIOD) {
@@ -452,7 +449,7 @@ void HelperFront::Present(HelperDevice& entry, const HelperFrame& frame, Microso
   // (NGX loading) leaves `entry.running` stale for one present: the block the helper hands out then finds nothing to map it into,
   // and Describe's `block_mapped` makes the helper hand one out again.
   if (entry.vulkan) {
-    wire.target = entry.vulkan->Describe(*hosts.Vulkan(), frame.outer_vulkan_host ? frame.outer_vulkan_image : VulkanImageInfo(device, frame.back_buffer), settings.enabled, entry.running);
+    wire.target = entry.vulkan->Describe(*hosts.Vulkan(), vulkan_host ? frame.outer_vulkan_image : VulkanImageInfo(device, frame.back_buffer), settings.enabled, entry.running);
   } else if (entry.gl) {
     // FB0 describes the target at the present event (the Session's size and shared format); the technique's intermediate has FB0's size and format family
     // MSAA is refused only when NR would run at PRESENT (no marker): `at_present`.
@@ -530,7 +527,7 @@ void HelperFront::Present(HelperDevice& entry, const HelperFrame& frame, Microso
   const TriggerPoint point = entry.trigger.OnPresent(frame.marker.handle != 0u, /*effects_on=*/false, early);
   const api::resource motion = (early && entry.SharesImages() && frame.early_marker.motion.handle ? device->get_resource_from_view(frame.early_marker.motion) : api::resource{});
   RunClient(entry, device, frame.queue, point, frame.back_buffer.handle, motion.handle, /*at_present=*/true,
-            frame.outer_vulkan_host, frame.outer_vulkan_host ? &frame.outer_vulkan_image : nullptr);
+            vulkan_host, vulkan_host ? &frame.outer_vulkan_image : nullptr);
 }
 
 void HelperFront::Technique(HelperDevice& device, api::effect_runtime* runtime, bool is_marker, uint64_t rtv, const ui::Settings& settings) {
@@ -754,10 +751,10 @@ void HelperFront::Overlay(api::device* game_device, const HelperDevice* device, 
     for (size_t i = 0; i < view->pass_models.size(); ++i) view->pass_models[i] = {static_cast<nr::RecordedNetwork>(status->models[i].network), status->models[i].style};
     view->output_size = {status->frame_width, status->frame_height};
     view->output_space = device->output_space;
+    view->mask_note = device->mask_note;
     view->lumenite_motion = device->uplift_mv_lumenite;
     view->legacy_runtime = status->legacy_runtime != 0u;
     view->ui_correction_note = std::string(ipc::TextOf(status->ui_correction_note));
-    view->mask_note = device->mask_note;
     view->intermediate_bytes = status->intermediate_bytes;
     if (status->has_runtime_bytes != 0u) {
       view->runtime_bytes = status->runtime_bytes;
@@ -825,6 +822,8 @@ void HelperFront::Overlay(api::device* game_device, const HelperDevice* device, 
   if (device->strikes.Exhausted() && !helper_problem.empty()) {
     facts.stopped = ui::PRIVATE_DEVICE_STOPPED_TWICE_REASON;  // the helper's second stop is a fixed cause
   }
+  facts.nr_vram_bytes = view->runtime_bytes.value_or(0u);
+  facts.uplift_vram_bytes = view->intermediate_bytes;
   facts.vram_bytes = view->runtime_bytes.value_or(0u) + view->intermediate_bytes;
   facts.passes_note = view->card.WorkingNote();
   ui::FinishSetup(view, state, game_device, facts, now);
@@ -869,11 +868,7 @@ void HelperFront::Quit() {
 }
 
 void RegisterCreateDeviceEvent(bool (*callback)(api::device_api device_api, uint32_t& api_version)) {
-  const auto register_event = reinterpret_cast<void (*)(reshade::addon_event, void*)>(
-      GetProcAddress(reshade::internal::get_reshade_module_handle(), "ReShadeRegisterEvent"));
-  if (register_event != nullptr) {
-    register_event(static_cast<reshade::addon_event>(CREATE_DEVICE_EVENT), reinterpret_cast<void*>(callback));
-  }
+  reshade::register_event<reshade::addon_event::create_device>(callback);
 }
 
 }  // namespace uplift::addon

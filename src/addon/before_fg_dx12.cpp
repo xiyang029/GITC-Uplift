@@ -66,10 +66,9 @@ std::string_view BeforeFgDx12::Attach(IDXGISwapChain* chain, IUnknown* queue, vo
   if (!inner) return "no ReShade swapchain observed during creation";
   ComPtr<BeforeFgDx12> route;
   route.Attach(new BeforeFgDx12());
-  route->creation_queue_ = std::move(native);
   route->inner_.store(inner);
   route->identity_ = chain;
-  route->queues_.push_back({route->creation_queue_});
+  route->queues_.push_back({std::move(native)});
   if (FAILED(chain->SetPrivateDataInterface(ROUTE_ID, route.Get()))) return "could not store route on swapchain";
   return {};
 }
@@ -104,7 +103,7 @@ struct CloseGuard {
 
 BeforeFgDx12::Result BeforeFgDx12::Record(IDXGISwapChain* chain, ID3D12Device* device, DeviceContext& context, const FrameSettings& settings,
                                            const FrameFacts& facts, color::ColorSpace space, std::chrono::steady_clock::time_point now,
-                                           const HudPresentD3D12* hud) {
+                                           const HudPresentD3D12* hud, TakeResult taken) {
   std::lock_guard lock(mutex_);
   if (retry_.exchange(false)) return {.reason = uplift::text::WAIT_SUCCESSFUL_PRESENT_LINE};
   if (space == UNSUPPORTED_OUTER_SPACE && settings.encoding == color::Encoding::AUTO) return {.reason = uplift::text::OUTER_COLOR_SPACE_LINE};
@@ -123,15 +122,14 @@ BeforeFgDx12::Result BeforeFgDx12::Record(IDXGISwapChain* chain, ID3D12Device* d
   if (!native || FAILED(native->GetDevice(IID_PPV_ARGS(&buffer_device))) || Native<ID3D12Device>(buffer_device.Get()).Get() != device) return {.reason = uplift::text::OUTER_IMAGE_DEVICE_LINE};
   if (!queue.ring) queue.ring = bridge::D3D12Side::OnGameQueue(queue.native.Get());
   // HUD-less (design §5): with use wanted the list is begun first, so the composer copies the game's HUD-less image into N before
-  // BeginFrame is given N. This Present's tags are taken either way, so none outlive it.
+  // BeginFrame is given N. The caller has already consumed this primary Present's tags, including on validation failures.
   ID3D12GraphicsCommandList* list = nullptr;
   HudBegun hud_begun;
   if (hud && hud->use_wanted) {
     list = (queue.ring ? queue.ring->BeginList() : nullptr);
     if (list) {
-      hud_begun = BeginHudD3D12(*hud, list, native.Get(), hud->input->Presents(), now);
-    } else if (hud->tags) {
-      static_cast<void>(hud->tags->Take());
+      hud_begun = BeginHudD3D12(*hud, list, native.Get(), hud->input->Presents(), now, std::move(taken));
+    } else {
       hud_begun.reason = HudReason::NO_FREE_IMAGE;
     }
   }
@@ -149,7 +147,8 @@ BeforeFgDx12::Result BeforeFgDx12::Record(IDXGISwapChain* chain, ID3D12Device* d
   };
   std::optional<CloseGuard> close;
   if (list) close.emplace(*queue.ring);
-  const auto trigger = context.BeginFrame(queue.native.Get(), settings, facts, {.resource = record_target, .color_space = space}, false, now);
+  const auto trigger = context.BeginFrame(queue.native.Get(), settings, facts,
+      {.resource = record_target, .color_space = space, .hudless = hud_begun.n != nullptr}, false, now);
   // HUD-less (design §5): every return after BeginFrame cancels the frame it armed, so no later point records into this target.
   if (trigger == TriggerPoint::NONE || context.NrState() != nr::SessionState::ACTIVE) {
     context.CancelFrame();

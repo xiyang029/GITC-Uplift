@@ -19,8 +19,10 @@ class BridgeDlssHost final : public sources::DlssFrameHost {
   bool StateKnown() override { return true; }
   void ReplayState(state::RestoreMode /*mode*/) override {}
   void AttachToken(uint64_t token) override { tokens.push_back(token); }
+  void HoldTiming(const std::shared_ptr<sources::NrTimingSlot>& slot) override { timing = slot; }
   ID3D12GraphicsCommandList* list = nullptr;
   std::vector<uint64_t> tokens;
+  std::shared_ptr<sources::NrTimingSlot> timing;
 };
 
 // One DLSS stage's recording on the private list: a fresh UPLIFT_MASK into NR's own copy (RecordNr's step), the frame NR reads moved onto the shared copies,
@@ -91,7 +93,7 @@ bool RecordNr(addon::DeviceContext& context, addon::TriggerPoint point, ID3D12Gr
   // Direct3D 11's ring slot carries DLSS's scale as values (1 for every other source).
   return context
       .Run(&host, D3D12_RESOURCE_STATE_COMMON, point, targets.motion, targets.motion_is_dlss, targets.motion_scale_x, targets.motion_scale_y,
-           targets.motion_region)
+           targets.motion_region, targets.dlss_motion_age)
       .nr_applied;
 }
 
@@ -122,8 +124,10 @@ DlssHandoff RunDlssStage(D3D11Bridge& bridge, addon::DeviceContext& context, add
       now);
   if (!host.tokens.empty()) {
     if (handoff.executed) {
+      if (host.timing) sources::NrGpuTiming::SetSubmissionQueue({&host.timing, 1u}, bridge.Queue());
       context.SubmitTokens(host.tokens, bridge.Queue(), GetCurrentThreadId(), now);  // after the native submit: stamped at once
       context.StampThread(GetCurrentThreadId());
+      context.ReleaseRecordings(host.tokens);
     } else {
       context.DropTokens(host.tokens);
     }

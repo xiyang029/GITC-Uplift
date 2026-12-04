@@ -16,6 +16,12 @@ elseif(UPLIFT_ARCH STREQUAL "x64" AND NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "UPLIFT_ARCH=x64 needs the x64 tools (vcvars64)")
 endif()
 
+# XMX publishes STL-backed model data to the release XeFG runtime. Keep its
+# container layout in Debug too, across all C++ objects that link together.
+if(MSVC AND UPLIFT_ARCH STREQUAL "x64")
+  add_compile_definitions("$<$<AND:$<CONFIG:Debug>,$<COMPILE_LANGUAGE:CXX>>:_ITERATOR_DEBUG_LEVEL=0>")
+endif()
+
 # The tests, their helpers (src/testing) and the experiment tools are built only where they exist: the public source tree is the
 # add-on alone, built by this same file.
 set(UPLIFT_WITH_TESTS OFF)
@@ -27,6 +33,15 @@ set(UPLIFT_RESHADE_INCLUDE "${CMAKE_SOURCE_DIR}/third_party/_deps/reshade/includ
 set(UPLIFT_IMGUI_INCLUDE "${CMAKE_SOURCE_DIR}/third_party/_deps/imgui" CACHE PATH "Dear ImGui headers matching the pinned ReShade tag")
 if(NOT EXISTS "${UPLIFT_RESHADE_INCLUDE}/reshade.hpp" OR NOT EXISTS "${UPLIFT_IMGUI_INCLUDE}/imgui.h")
   message(FATAL_ERROR "ReShade/ImGui headers not found; run tools\\fetch_deps.cmd")
+endif()
+
+# The Streamline SDK headers and the NVAPI headers the same pinned commit bundles: the FG hooks
+# (addon/sl_fg_hooks.cpp) and the Reflex override (addon/reflex_override.cpp) speak the sl:: and
+# NV_ structures the SDK ships, so no ABI is hand-copied. x64 only, like the code that uses them.
+set(UPLIFT_SL_INCLUDE "${CMAKE_SOURCE_DIR}/third_party/_deps/streamline/include" CACHE PATH "Streamline SDK headers (pinned commit)")
+set(UPLIFT_NVAPI_INCLUDE "${CMAKE_SOURCE_DIR}/third_party/_deps/streamline/external/nvapi" CACHE PATH "NVAPI headers the pinned Streamline commit bundles")
+if(NOT EXISTS "${UPLIFT_SL_INCLUDE}/sl_dlss_g.h" OR NOT EXISTS "${UPLIFT_NVAPI_INCLUDE}/nvapi.h")
+  message(FATAL_ERROR "Streamline/NVAPI headers not found; run tools\\fetch_deps.cmd")
 endif()
 
 # The Vulkan SDK's headers, for both halves. No Vulkan import library is linked; exports are resolved at run time and nothing from
@@ -44,6 +59,22 @@ set(UPLIFT_NR_MIN_LONG_SIDE 640 CACHE STRING "NR floor: the smallest longer side
 add_compile_definitions(UPLIFT_NR_MIN_SHORT_SIDE=${UPLIFT_NR_MIN_SHORT_SIDE} UPLIFT_NR_MIN_LONG_SIDE=${UPLIFT_NR_MIN_LONG_SIDE})
 # The C++ warning and conformance set; MinHook's C sources below keep their own warning level.
 add_compile_options(/utf-8 "$<$<COMPILE_LANGUAGE:CXX>:/W4;/permissive-;/Zc:__cplusplus;/EHsc;/external:W0>")
+
+# The panel owns a private ImGui context. The add-on's ReShade-facing sources
+# still use its function table, so they must not see this target's ImGui config.
+if(NOT EXISTS "${UPLIFT_IMGUI_INCLUDE}/imgui.cpp")
+  message(FATAL_ERROR "Dear ImGui sources not found; run tools\\fetch_deps.cmd")
+endif()
+add_library(uplift_panel STATIC
+  "${UPLIFT_IMGUI_INCLUDE}/imgui.cpp"
+  "${UPLIFT_IMGUI_INCLUDE}/imgui_draw.cpp"
+  "${UPLIFT_IMGUI_INCLUDE}/imgui_tables.cpp"
+  "${UPLIFT_IMGUI_INCLUDE}/imgui_widgets.cpp"
+  src/ui/overlay.cpp src/ui/panel_context.cpp src/ui/panel_font.cpp)
+target_include_directories(uplift_panel PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_include_directories(uplift_panel SYSTEM PRIVATE "${UPLIFT_IMGUI_INCLUDE}")
+target_compile_definitions(uplift_panel PRIVATE ImTextureID=ImU64 IMGUI_DISABLE_OBSOLETE_FUNCTIONS
+  IMGUI_USER_CONFIG="ui/private_imgui_config.hpp")
 
 # UPLIFT_BUILD_ID = "<version>+<git short hash>[-dirty]", written at every build (not at configure) by
 # cmake/build_id.cmake, so gitc-uplift.addon32 and gitc-uplift-helper64.exe built from one tree agree and halves from different
@@ -121,20 +152,58 @@ add_library(uplift_nr STATIC
   src/nr/real_host.cpp
   src/nr/vk_feature.cpp
   src/nr/vk_host.cpp
-  src/nr/session.cpp)
+  src/nr/session.cpp
+  src/nvfp4/NrFfnV2.cpp
+  src/nvfp4/NrSwin4.cpp
+  src/nvfp4/NrNet4.cpp
+  src/nvfp4/NrFp8.cpp
+  src/nvfp4/NrNvfp4.cpp)
 target_include_directories(uplift_nr PUBLIC "${CMAKE_SOURCE_DIR}/src")
+# The NVFP4 sources use their own short includes and NVIDIA's nvapi.h for the CUDA-on-D3D12 entry points.
+target_include_directories(uplift_nr PRIVATE "${CMAKE_SOURCE_DIR}/src/nvfp4")
+target_include_directories(uplift_nr SYSTEM PRIVATE "${UPLIFT_NVAPI_INCLUDE}")
 target_include_directories(uplift_nr SYSTEM PUBLIC "${UPLIFT_NGX_INCLUDE}")
 # nr::Snippet's Vulkan binding and VkHost/VkFeature name Vulkan's types. Headers only: nothing links a Vulkan library.
 target_include_directories(uplift_nr SYSTEM PUBLIC "${UPLIFT_VULKAN_INCLUDE}")
 target_compile_definitions(uplift_nr PUBLIC VK_NO_PROTOTYPES)
 target_link_libraries(uplift_nr PUBLIC d3d12 dxgi version)
 
+# The XMX mode (MFGAdaUnlock-RenoDx 1.8): XeFG's own context generates frames inside
+# nvngx_dlssg.dll's EvaluateFeature, and NGX keeps owning presentation. The ported model needs
+# Intel's XeSS headers, the ported DXIL programs (extracted at build time from the pinned
+# MFGUnlocker ASI, see tools/prepare_xemfg_inputs.py) and the six replacement shaders compiled
+# here by the same dxc as every other shader. Nothing Intel ships is committed or redistributed.
+set(UPLIFT_XESS_INCLUDE "${CMAKE_SOURCE_DIR}/third_party/_deps/xess/inc" CACHE PATH "Intel XeSS SDK include directory")
+if(NOT EXISTS "${UPLIFT_XESS_INCLUDE}/xess_fg/xefg_swapchain_d3d12.h")
+  message(FATAL_ERROR "XeSS SDK headers not found in ${UPLIFT_XESS_INCLUDE}; run tools\\fetch_deps.cmd")
+endif()
+set(UPLIFT_XMX_INPUTS "${CMAKE_BINARY_DIR}/xmx-inputs")
+set(UPLIFT_XMX_GENERATED "${CMAKE_BINARY_DIR}/xmx-generated")
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+set(UPLIFT_XMX_ASI "${CMAKE_SOURCE_DIR}/third_party/_deps/mfgunlocker/MFGUnlocker.dll")
+if(NOT EXISTS "${UPLIFT_XMX_ASI}")
+  message(FATAL_ERROR "the pinned MFGUnlocker ASI is missing at ${UPLIFT_XMX_ASI}; run tools\\fetch_deps.cmd")
+endif()
+add_custom_command(OUTPUT "${UPLIFT_XMX_INPUTS}/embedded_xess_shaders.rc" "${UPLIFT_XMX_INPUTS}/embedded_xefg_cuda.rc"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${UPLIFT_XMX_INPUTS}"
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/prepare_xemfg_inputs.py"
+          --asi "${UPLIFT_XMX_ASI}" --output "${UPLIFT_XMX_INPUTS}"
+  DEPENDS "${CMAKE_SOURCE_DIR}/tools/prepare_xemfg_inputs.py"
+  COMMENT "xmx inputs: the pinned ASI's programs, shaders and CUDA kernels"
+  VERBATIM)
+add_custom_command(OUTPUT "${UPLIFT_XMX_GENERATED}/embedded_xess_programs.rc"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${UPLIFT_XMX_GENERATED}"
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/generate_xess_programs.py"
+          --programs "${UPLIFT_XMX_INPUTS}" --output "${UPLIFT_XMX_GENERATED}"
+  DEPENDS "${CMAKE_SOURCE_DIR}/tools/generate_xess_programs.py" "${UPLIFT_XMX_INPUTS}/embedded_xess_shaders.rc"
+  COMMENT "xmx programs: RCDATA resources"
+  VERBATIM)
+
 add_library(uplift_ngx_hooks STATIC
   src/ngx_hooks/hook_installer.cpp
   src/ngx_hooks/ngx_parameters.cpp
   src/ngx_hooks/feature_registry.cpp
   src/ngx_hooks/dlss_capture.cpp
-  src/ngx_hooks/dlss_overrides.cpp
   src/ngx_hooks/frame_generation.cpp)
 target_link_libraries(uplift_ngx_hooks PUBLIC uplift_nr PRIVATE uplift_minhook uplift_minhook_once)
 
@@ -170,21 +239,27 @@ endif()
 set(UPLIFT_SHADER_OUTPUT "${CMAKE_BINARY_DIR}/generated/shaders")
 file(MAKE_DIRECTORY "${UPLIFT_SHADER_OUTPUT}")
 set(UPLIFT_SHADER_HEADERS)
-foreach(shader IN ITEMS "encode_cs|cs_6_0" "decode_vs|vs_6_0" "decode_ps|ps_6_0" "decode_cs|cs_6_0" "motion_cs|cs_6_0"
-                        "look_pyramid_cs|cs_6_0" "look_stabilize_cs|cs_6_0" "look_shape_cs|cs_6_0" "resolve_cs|cs_6_0"
-                        "meter_cs|cs_6_0" "faces_cs|cs_6_0" "hud_compose_ps|ps_6_0")
+foreach(shader IN ITEMS "encode_cs|cs_6_0" "decode_vs|vs_6_0" "decode_ps|ps_6_0" "decode_cs|cs_6_0" "decode_in_place_cs|cs_6_0" "motion_cs|cs_6_0" "depth_cs|cs_6_0" "native_input_cs|cs_6_0"
+                        "look_pyramid_cs|cs_6_0" "look_stabilize_cs|cs_6_0" "look_shape_cs|cs_6_0"
+                        "meter_cs|cs_6_0" "faces_cs|cs_6_0" "resolve_cs|cs_6_0" "change_stabilize_cs|cs_6_0"
+                        "hud_compose_ps|ps_6_0")
   string(REPLACE "|" ";" shader_parts "${shader}")
   list(GET shader_parts 0 shader_name)
   list(GET shader_parts 1 shader_profile)
   set(shader_header "${UPLIFT_SHADER_OUTPUT}/${shader_name}.h")
+  # Every shader's own source is its dependency; decode_in_place_cs is the only one that includes another shader file (decode_cs.hlsl).
+  set(shader_sources "${CMAKE_SOURCE_DIR}/shaders/${shader_name}.hlsl")
+  if(shader_name STREQUAL "decode_in_place_cs")
+    list(APPEND shader_sources "${CMAKE_SOURCE_DIR}/shaders/decode_cs.hlsl")
+  endif()
   add_custom_command(
     OUTPUT "${shader_header}"
     COMMAND "${UPLIFT_DXC}" -nologo -HV 2021 -T ${shader_profile} -E main -O3 -WX
             -Fh "${shader_header}" -Vn g_${shader_name} "${CMAKE_SOURCE_DIR}/shaders/${shader_name}.hlsl"
-    DEPENDS "${CMAKE_SOURCE_DIR}/shaders/${shader_name}.hlsl" "${CMAKE_SOURCE_DIR}/shaders/color_common.hlsli"
+    DEPENDS ${shader_sources} "${CMAKE_SOURCE_DIR}/shaders/color_common.hlsli"
             "${CMAKE_SOURCE_DIR}/shaders/change_common.hlsli" "${CMAKE_SOURCE_DIR}/shaders/decode_common.hlsli"
-            "${CMAKE_SOURCE_DIR}/shaders/look_common.hlsli" "${CMAKE_SOURCE_DIR}/shaders/vk_common.hlsli"
-            "${CMAKE_SOURCE_DIR}/src/color/shader_values.h"
+            "${CMAKE_SOURCE_DIR}/shaders/foveation.hlsli" "${CMAKE_SOURCE_DIR}/shaders/look_common.hlsli"
+            "${CMAKE_SOURCE_DIR}/shaders/vk_common.hlsli" "${CMAKE_SOURCE_DIR}/src/color/shader_values.h"
     COMMENT "dxc ${shader_name}.hlsl (${shader_profile})"
     VERBATIM)
   list(APPEND UPLIFT_SHADER_HEADERS "${shader_header}")
@@ -206,8 +281,8 @@ function(uplift_add_spirv name source)
     COMMAND "${UPLIFT_DXC_SPIRV}" ${UPLIFT_SPIRV_FLAGS} ${ARGN} -Fh "${header}" -Vn g_${name} "${CMAKE_SOURCE_DIR}/shaders/${source}.hlsl"
     DEPENDS "${CMAKE_SOURCE_DIR}/shaders/${source}.hlsl" "${CMAKE_SOURCE_DIR}/shaders/vk_common.hlsli"
             "${CMAKE_SOURCE_DIR}/shaders/color_common.hlsli" "${CMAKE_SOURCE_DIR}/shaders/change_common.hlsli"
-            "${CMAKE_SOURCE_DIR}/shaders/decode_common.hlsli" "${CMAKE_SOURCE_DIR}/shaders/look_common.hlsli"
-            "${CMAKE_SOURCE_DIR}/src/color/shader_values.h"
+            "${CMAKE_SOURCE_DIR}/shaders/decode_common.hlsli" "${CMAKE_SOURCE_DIR}/shaders/foveation.hlsli"
+            "${CMAKE_SOURCE_DIR}/shaders/look_common.hlsli" "${CMAKE_SOURCE_DIR}/src/color/shader_values.h"
     COMMENT "dxc (SPIR-V) ${name}"
     VERBATIM)
   set(UPLIFT_SHADER_HEADERS ${UPLIFT_SHADER_HEADERS} "${header}" PARENT_SCOPE)
@@ -219,11 +294,13 @@ uplift_add_spirv(motion_vk motion_cs)
 uplift_add_spirv(look_pyramid_vk look_pyramid_cs)
 uplift_add_spirv(look_stabilize_vk look_stabilize_cs)
 uplift_add_spirv(look_shape_vk look_shape_cs)
-# Each later pass's own Transfer/Colour strength, and the exposure meter (sampled for Before upscaling, one per output format for After DLSS).
 uplift_add_spirv(resolve_vk resolve_cs)
+# The exposure meter (sampled for Before upscaling, one per output format for After DLSS).
 uplift_add_spirv(meter_vk_sampled meter_cs)
 # Keep faces: the twin's recombination and the later passes' protection.
 uplift_add_spirv(faces_vk faces_cs)
+# The complete panel includes the change-field stabilizer on both rendering APIs.
+uplift_add_spirv(change_stabilize_vk change_stabilize_cs)
 # HUD-less: the Vulkan composer's pass, one per storage format it writes (BGRA8 back buffers go through rgba8 with the channels swapped).
 foreach(format IN ITEMS rgba8 rgb10a2 rgba16f)
   uplift_add_spirv(hud_compose_vk_${format} hud_compose_cs "-DUPLIFT_VK_TARGET_FORMAT=\"${format}\"")
@@ -236,7 +313,6 @@ endforeach()
 
 add_library(uplift_color STATIC
   src/color/encoding.cpp
-  src/color/reference.cpp
   src/color/color_pipeline.cpp
   src/color/vk_color_pipeline.cpp
   src/color/hud_composer_d3d12.cpp
@@ -248,6 +324,7 @@ target_link_libraries(uplift_color PUBLIC uplift_nr)
 add_library(uplift_sources STATIC
   src/sources/work_size.cpp
   src/sources/nr_pipeline.cpp
+  src/sources/nr_gpu_timing.cpp
   src/sources/present_source.cpp
   src/sources/after_dlss_source.cpp
   src/sources/pre_sr_source.cpp
@@ -285,6 +362,15 @@ add_library(uplift_addon_core STATIC
   src/addon/environment.cpp
   src/addon/swapchain_selector.cpp
   src/addon/dlss_settings.cpp
+  src/addon/dlss_swap.cpp
+  src/addon/dlss_ratio.cpp
+  src/addon/nvapi_ids.cpp
+  src/addon/fg_preset.cpp
+  src/addon/frame_rate.cpp
+  src/addon/sl_fg_hooks.cpp
+  src/addon/sl_nr_hooks.cpp
+  src/addon/reflex_override.cpp
+  src/addon/nvfp4_hook.cpp
   src/addon/reshade_version.cpp
   src/addon/ngx_bridge.cpp
   src/addon/d3d11_identity.cpp
@@ -293,7 +379,15 @@ add_library(uplift_addon_core STATIC
   src/addon/launchpad_link.cpp
   src/addon/nr_heartbeat.cpp
   src/addon/dred.cpp)
+# The official sl::/NV_ structures, for the two files that speak those ABIs (SlFgHooks and
+# ReflexOverride); /external:W0 keeps the SDK headers' own warnings out of the build.
+target_include_directories(uplift_addon_core SYSTEM PRIVATE "${UPLIFT_SL_INCLUDE}" "${UPLIFT_NVAPI_INCLUDE}")
 target_link_libraries(uplift_addon_core PUBLIC uplift_sources uplift_ui uplift_ngx_hooks uplift_state bcrypt)
+# The FG preset override hooks NvAPI's DRS reads with the shared MinHook (fg_preset.cpp); the FG
+# multiplier hooks (sl_fg_hooks.cpp) and the Reflex override (reflex_override.cpp) hook Streamline's
+# slGetFeatureFunction and NvAPI_D3D_SetSleepMode/Sleep the same way. sl_fg_hooks.cpp reads module file
+# versions (Dynamic MFG's release-stack allowlist), which needs version.lib.
+target_link_libraries(uplift_addon_core PRIVATE uplift_minhook uplift_minhook_once version)
 # The Vulkan side's log and pending marker (nr::Log, addon::WriteLatchMarker) come from here in the 64-bit half.
 target_link_libraries(uplift_vk PUBLIC uplift_addon_core)
 # Native Vulkan NR's device functions and completion (on nr::Timeline), the 64-bit half only. The native context of the DLSS
@@ -311,6 +405,33 @@ target_include_directories(uplift_vk PRIVATE "${UPLIFT_SHADER_OUTPUT}")  # the H
 # VkBridge (a Vulkan game device's NR, in-process), on src/vk/.
 # GlBridge (an OpenGL context's NR, in-process), on src/gl/.
 # The Direct3D 11 bridge's mid-frame DLSS hand-off and the Present ring (d3d11_dlss.cpp).
+# The XMX mode's own library: the ported model (shader/model catalog ports and the XeLL/XeFG
+# frame-count unlock), the generator that drives XeFG's context, and the hook on nvngx_dlssg.dll.
+# It links ReShade-free, like the other game-side halves.
+add_library(uplift_xmx STATIC
+  src/xmx/host.cpp
+  src/xmx/model.cpp
+  src/xmx/hook.cpp
+  src/xmx/vendor/runtime_payload.cpp
+  src/xmx/vendor/host_unlock.cpp
+  src/xmx/vendor/cuda/cuda_route.cpp)
+target_include_directories(uplift_xmx PUBLIC "${CMAKE_SOURCE_DIR}/src")
+target_include_directories(uplift_xmx SYSTEM PUBLIC "${UPLIFT_XESS_INCLUDE}/xess_fg" "${UPLIFT_XESS_INCLUDE}/xell"
+  "${UPLIFT_XMX_INPUTS}" "${UPLIFT_XMX_GENERATED}")
+# The generated payload headers include "runtime_payload.h" by bare name.
+target_include_directories(uplift_xmx PUBLIC "${CMAKE_SOURCE_DIR}/src/xmx/vendor")
+target_link_libraries(uplift_xmx PUBLIC uplift_nr PRIVATE uplift_minhook_once bcrypt d3d12 dxgi)
+# runtime_payload.cpp includes the two generated headers, so it must wait for the custom commands
+# above. The .rc files themselves live on the add-on target: a static library's resource members
+# carry no symbol and the linker drops them.
+set(UPLIFT_XMX_GENERATED_HEADERS
+  "${UPLIFT_XMX_GENERATED}/embedded_xess_programs.rc"
+  "${UPLIFT_XMX_INPUTS}/embedded_xess_shaders.rc"
+  "${UPLIFT_XMX_INPUTS}/embedded_xefg_cuda.rc")
+set_source_files_properties(src/xmx/vendor/runtime_payload.cpp src/xmx/vendor/cuda/cuda_route.cpp
+  PROPERTIES OBJECT_DEPENDS "${UPLIFT_XMX_GENERATED_HEADERS}")
+
+
 add_library(uplift_bridge STATIC
   src/bridge/bridge_sequence.cpp
   src/bridge/d3d12_side.cpp
@@ -347,18 +468,23 @@ add_library(uplift_addon SHARED
   src/addon/live_facts.cpp
   src/addon/log_bridge.cpp
   src/addon/reshade_config_store.cpp
+  src/addon/panel_renderer.cpp
   src/addon/command_list_tracker.cpp
   src/addon/swapchain_usage.cpp
   src/addon/reshade_vk_host.cpp
   src/addon/reshade_gl_host.cpp
   src/addon/reshade_d3d12_host.cpp
-  src/ui/overlay.cpp
-  src/ui/stage_picker.cpp)
+  # The XMX payload's RCDATA. A static library's resource members carry no symbol, so the linker
+  # would drop them; they live on the add-on itself, which is also where they are read from.
+  ${UPLIFT_XMX_GENERATED}/embedded_xess_programs.rc
+  ${UPLIFT_XMX_INPUTS}/embedded_xess_shaders.rc
+  ${UPLIFT_XMX_INPUTS}/embedded_xefg_cuda.rc)
 set_target_properties(uplift_addon PROPERTIES OUTPUT_NAME "gitc-uplift" SUFFIX ".addon64")
-target_include_directories(uplift_addon SYSTEM PRIVATE "${UPLIFT_RESHADE_INCLUDE}" "${UPLIFT_IMGUI_INCLUDE}")
+target_include_directories(uplift_addon SYSTEM PRIVATE "${UPLIFT_RESHADE_INCLUDE}" "${UPLIFT_IMGUI_INCLUDE}" "${UPLIFT_SL_INCLUDE}")
 target_include_directories(uplift_addon PRIVATE "${UPLIFT_GENERATED}")
 target_compile_definitions(uplift_addon PRIVATE ImTextureID=ImU64 IMGUI_DISABLE_OBSOLETE_FUNCTIONS UPLIFT_VERSION_TEXT="${PROJECT_VERSION}")
-target_link_libraries(uplift_addon PRIVATE uplift_addon_core uplift_bridge uplift_client uplift_vk uplift_gl d3d9)
+# The XMX mode rides in the 64-bit add-on: its hook and generator are D3D12-only, like the NGX hooks.
+target_link_libraries(uplift_addon PRIVATE uplift_addon_core uplift_bridge uplift_client uplift_vk uplift_gl uplift_xmx uplift_panel d3d9)
 add_dependencies(uplift_addon uplift_build_id)
 
 else()
@@ -420,17 +546,16 @@ add_library(uplift_addon32 SHARED
   src/addon/live_facts.cpp
   src/addon/log_bridge.cpp
   src/addon/reshade_config_store.cpp
+  src/addon/panel_renderer.cpp
   src/addon/swapchain_usage.cpp
   src/addon/reshade_vk_host.cpp
   src/addon/reshade_gl_host.cpp
-  src/addon/reshade_d3d12_host.cpp
-  src/ui/overlay.cpp
-  src/ui/stage_picker.cpp)
+  src/addon/reshade_d3d12_host.cpp)
 set_target_properties(uplift_addon32 PROPERTIES OUTPUT_NAME "gitc-uplift" SUFFIX ".addon32")
 target_include_directories(uplift_addon32 SYSTEM PRIVATE "${UPLIFT_RESHADE_INCLUDE}" "${UPLIFT_IMGUI_INCLUDE}")
 target_include_directories(uplift_addon32 PRIVATE "${UPLIFT_GENERATED}")
 target_compile_definitions(uplift_addon32 PRIVATE ImTextureID=ImU64 IMGUI_DISABLE_OBSOLETE_FUNCTIONS UPLIFT_VERSION_TEXT="${PROJECT_VERSION}")
-target_link_libraries(uplift_addon32 PRIVATE uplift_client uplift_vk uplift_gl delayimp)
+target_link_libraries(uplift_addon32 PRIVATE uplift_client uplift_vk uplift_gl uplift_panel delayimp)
 # D3D11CreateDevice, the only d3d11.dll import, runs for a Direct3D 10 game's relay alone. Delay-loaded, so a
 # Direct3D 9 game never maps d3d11.dll for Uplift's sake.
 target_link_options(uplift_addon32 PRIVATE /DELAYLOAD:d3d11.dll)
@@ -449,6 +574,38 @@ if(UPLIFT_ARCH STREQUAL "x64")
 # The 64-bit NR helper, DeviceContext on D3D12Side; no UI, no window (a WIN32 executable). The
 # test build swaps NVIDIA's runtime for testing::IdentityHost (UPLIFT_HELPER_IDENTITY_NR); it never ships.
 set(UPLIFT_HELPER_SOURCES src/helper/main.cpp src/helper/helper.cpp src/helper/transports.cpp)
+add_executable(uplift_deploy_features_regression EXCLUDE_FROM_ALL tools/deploy_features_regression.cpp)
+target_link_libraries(uplift_deploy_features_regression PRIVATE uplift_addon_core)
+add_executable(uplift_panel_smoke EXCLUDE_FROM_ALL tools/panel_smoke.cpp)
+target_link_libraries(uplift_panel_smoke PRIVATE uplift_panel uplift_addon_core)
+add_executable(uplift_nr_regression EXCLUDE_FROM_ALL tools/nr_regression.cpp src/color/reference.cpp)
+target_link_libraries(uplift_nr_regression PRIVATE uplift_sources)
+add_executable(uplift_vk_nr_regression EXCLUDE_FROM_ALL tools/vk_nr_regression.cpp src/color/reference.cpp)
+target_link_libraries(uplift_vk_nr_regression PRIVATE uplift_sources uplift_vk)
+add_executable(uplift_native_nr_regression EXCLUDE_FROM_ALL tools/native_nr_regression.cpp)
+target_include_directories(uplift_native_nr_regression SYSTEM PRIVATE "${UPLIFT_SL_INCLUDE}")
+target_compile_definitions(uplift_native_nr_regression PRIVATE VK_USE_PLATFORM_WIN32_KHR)
+target_link_libraries(uplift_native_nr_regression PRIVATE uplift_addon_core uplift_xmx uplift_minhook uplift_minhook_once version)
+add_executable(uplift_hud_present_regression EXCLUDE_FROM_ALL tools/hud_present_regression.cpp src/addon/before_fg_device.cpp)
+target_include_directories(uplift_hud_present_regression SYSTEM PRIVATE "${UPLIFT_SL_INCLUDE}" "${UPLIFT_RESHADE_INCLUDE}" "${UPLIFT_IMGUI_INCLUDE}")
+target_compile_definitions(uplift_hud_present_regression PRIVATE ImTextureID=ImU64 IMGUI_DISABLE_OBSOLETE_FUNCTIONS VK_USE_PLATFORM_WIN32_KHR)
+target_link_libraries(uplift_hud_present_regression PRIVATE uplift_addon_core)
+add_executable(uplift_fg_hud_inputs_regression EXCLUDE_FROM_ALL tools/fg_hud_inputs_regression.cpp)
+target_include_directories(uplift_fg_hud_inputs_regression SYSTEM PRIVATE "${UPLIFT_SL_INCLUDE}" "${UPLIFT_NVAPI_INCLUDE}")
+target_link_libraries(uplift_fg_hud_inputs_regression PRIVATE uplift_addon_core uplift_ipc uplift_minhook uplift_minhook_once version)
+add_executable(uplift_reflex_limiter_regression EXCLUDE_FROM_ALL tools/reflex_limiter_regression.cpp)
+target_include_directories(uplift_reflex_limiter_regression SYSTEM PRIVATE "${UPLIFT_NVAPI_INCLUDE}")
+target_link_libraries(uplift_reflex_limiter_regression PRIVATE uplift_addon_core uplift_minhook uplift_minhook_once d3d11 d3d12)
+add_executable(uplift_dlss_ratio_regression EXCLUDE_FROM_ALL tools/dlss_ratio_regression.cpp)
+target_link_libraries(uplift_dlss_ratio_regression PRIVATE uplift_addon_core)
+add_executable(uplift_dlss_swap_regression EXCLUDE_FROM_ALL tools/dlss_swap_regression.cpp)
+target_link_libraries(uplift_dlss_swap_regression PRIVATE uplift_addon_core)
+add_executable(uplift_nvfp4_scratch_regression EXCLUDE_FROM_ALL tools/nvfp4_scratch_regression.cpp)
+target_include_directories(uplift_nvfp4_scratch_regression SYSTEM PRIVATE "${UPLIFT_NVAPI_INCLUDE}")
+target_link_libraries(uplift_nvfp4_scratch_regression PRIVATE uplift_nr bcrypt)
+add_executable(uplift_nvfp4_failure_regression EXCLUDE_FROM_ALL tools/nvfp4_failure_regression.cpp)
+target_include_directories(uplift_nvfp4_failure_regression SYSTEM PRIVATE "${UPLIFT_NVAPI_INCLUDE}")
+target_link_libraries(uplift_nvfp4_failure_regression PRIVATE uplift_bridge bcrypt)
 add_executable(uplift_helper64 WIN32 ${UPLIFT_HELPER_SOURCES})
 set_target_properties(uplift_helper64 PROPERTIES OUTPUT_NAME "gitc-uplift-helper64")
 target_include_directories(uplift_helper64 PRIVATE "${UPLIFT_GENERATED}")

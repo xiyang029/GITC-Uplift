@@ -11,4 +11,9 @@ bool SwapchainSelector::OnPresent(const void* swapchain, std::chrono::steady_clo
   return true;
 }
 
+void SwapchainSelector::Forget(const void* swapchain) {
+  if (primary_ != swapchain) return;
+  primary_ = nullptr;
+}
+
 }  // namespace uplift::addon

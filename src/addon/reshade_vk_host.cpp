@@ -13,16 +13,6 @@ namespace {
 
 namespace api = reshade::api;
 
-// ReShade 6.8 added adapter_luid immediately after shader_group_handle_alignment; the pinned headers predate it.
-constexpr api::device_properties ADAPTER_LUID_PROPERTY = static_cast<api::device_properties>(9);
-
-template <class Properties>
-concept HasNamedAdapterLuid = requires { Properties::adapter_luid; };
-
-static_assert(static_cast<uint32_t>(api::device_properties::shader_group_handle_alignment) == 8u,
-              "Recheck the adapter-LUID property mapping against the updated ReShade headers.");
-static_assert(!HasNamedAdapterLuid<api::device_properties>,
-              "Replace the cast with api::device_properties::adapter_luid and remove this compatibility guard.");
 
 // vk::Usage is ReShade's api::resource_usage, numbered the same (reshade_api_resource.hpp).
 static_assert(static_cast<uint32_t>(vk::Usage::UNDEFINED) == static_cast<uint32_t>(api::resource_usage::undefined));
@@ -58,7 +48,7 @@ bool VulkanAdapterLuid(api::device* device, LUID* luid, std::string* error) {
     *error = uplift::text::NVIDIA_GPU_REQUIRED_LINE;
     return false;
   }
-  bool found = device->get_property(ADAPTER_LUID_PROPERTY, luid);
+  bool found = device->get_property(api::device_properties::adapter_luid, luid);
   if (!found) {
     Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
     Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
@@ -99,7 +89,14 @@ void ReshadeVkHost::Copy(VkImage source, VkImage destination) {
 }
 
 bool ReshadeVkHost::Signal(VkSemaphore timeline, uint64_t value) {
-  return queue_ != nullptr && queue_->signal(api::fence{ReshadeHandleOf(timeline)}, value);
+  if (queue_ == nullptr) return false;
+  // The contract (vk::GameHost::Signal) is "flush what was recorded, then signal": ReShade submits its immediate command list only when asked, and
+  // the consumer queue is already waiting, so a signal left in the pending list would deadlock the frame. The flush after the signal is what submits the
+  // signal itself when ReShade queues it with the queue's work (an empty submit when it submits on its own).
+  queue_->flush_immediate_command_list();
+  const bool queued = queue_->signal(api::fence{ReshadeHandleOf(timeline)}, value);
+  queue_->flush_immediate_command_list();
+  return queued;
 }
 
 bool ReshadeVkHost::Wait(VkSemaphore timeline, uint64_t value) {

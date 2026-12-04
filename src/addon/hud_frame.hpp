@@ -9,10 +9,6 @@ namespace uplift::addon {
 
 // HUD-less (design §3): can this Present's HUD-less image be used. Pure: the Present fills the facts.
 
-// Use starts only after this many usable Presents in a row (design §3, condition 2). Checked against the owner's
-// Witcher 3 trace before release.
-inline constexpr uint32_t HUD_SETTLE_PRESENTS = 8u;
-
 struct HudFrameFacts {
   uint32_t width = 0;
   uint32_t height = 0;
@@ -21,6 +17,7 @@ struct HudFrameFacts {
   bool early = false;               // ReShade sits before frame generation
   bool effects_on = false;          // frame_facts.effects_on, read before BeginFrame
   bool technique_expected = false;  // an Uplift technique is expected this frame
+  bool inputs_only = false;  // Tagged HUD inputs can be used without an FG consumer.
 };
 
 // USABLE when every condition holds, else the first that fails. `use_wanted`: UICorrection On.
@@ -32,13 +29,15 @@ struct HudFrameFacts {
 // Logs the three formats behind a FORMAT reason, once for each new set of them: the reason alone does not say which one NR cannot use.
 void NoteHudFormats(HudReason reason, const TakeResult& taken, const HudFrameFacts& back_buffer);
 
+inline constexpr uint32_t HUD_SETTLE_PRESENTS = 8u;
+
 class HudSettle {
  public:
-  // True once the last HUD_SETTLE_PRESENTS Presents, this one included, were all usable.
+  // Admit only after eight consecutive usable frames; any invalid frame starts the wait again.
   bool Admit(HudReason reason) noexcept;
 
  private:
-  uint32_t usable_ = 0;
+  uint32_t usable_ = 0u;
 };
 
 }  // namespace uplift::addon

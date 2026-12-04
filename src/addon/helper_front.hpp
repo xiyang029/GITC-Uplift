@@ -87,11 +87,11 @@ struct HelperDevice {
   uint64_t present_passes = 0u;
   bool game_facing = false;
   color::ColorSpace output_space = color::ColorSpace::UNKNOWN;
+  std::string mask_note;
   bool nr_returned_logged = false;  // "NR ran on the game's frame" was logged since the client last attached (Reset, helper exit)
   bool ex_checked = false;
   uint32_t ex_presents = 0u;  // present events of a 9Ex device, counted up to 2: the second proves the first real Present returned
   bool d3d9_ex = false;       // a Direct3D 9Ex device (KMT)
-  std::string mask_note;      // the overlay's "NR mask" line
   // Launchpad's technique and the Uplift technique are both enabled (Setup's Launchpad option); the host sets it at each present.
   bool launchpad_ready = false;
   bool lumenite_ready = false;      // the same for Lumenite's Kernel (Setup's Lumenite option)
@@ -192,7 +192,7 @@ struct HelperFrame {
   reshade::api::effect_technique marker = {0u};  // 0 when the Uplift technique is off
   RenderedMarker early_marker{};
   const ui::Settings* settings = nullptr;
-  const ui::OverlayState* overlay = nullptr;
+  bool defaults_view = false;
   bool nr_allowed = true;          // the host's NrClaim
   bool claimed_elsewhere = false;  // NR is on and the claim went to another device: Present returns after noting it
   bool drain_now = false;          // transitions (64-bit Vulkan): NR's owner moved away from the helper, which drains with no grace
@@ -200,6 +200,7 @@ struct HelperFrame {
   vk::GameHost* outer_vulkan_host = nullptr;
   vk::ImageInfo outer_vulkan_image;
   color::ColorSpace outer_color_space = color::ColorSpace::UNKNOWN;
+  vk::GameHost* present_vulkan_host = nullptr;  // Ordinary Present HUD target; does not select the Before FG route.
 };
 
 class HelperFront {
@@ -287,8 +288,8 @@ class HelperFront {
 // The overlay's Keep faces reason on the helper path: empty when no status is known yet, or when Keep faces can run.
 [[nodiscard]] std::string_view HelperKeepFacesUnavailable(const ipc::Status* status);
 
-// Registers `callback` raw for ReShade's create_device event (id 96, add-on API 11+; the pinned v6.0.0 headers stop at 92): a ReShade
-// without the event ignores the id (addon_manager.cpp:556-560), and CreateDevice is never called. Both hosts do it in AddonInit.
+// Registers `callback` raw for ReShade's create_device event (id 96, add-on API 11+; the pinned v6.8.0 headers declare it): a ReShade
+// older than the event ignores the id (addon_manager.cpp:556-560), and CreateDevice is never called. Both hosts do it in AddonInit.
 void RegisterCreateDeviceEvent(bool (*callback)(reshade::api::device_api device_api, uint32_t& api_version));
 
 }  // namespace uplift::addon

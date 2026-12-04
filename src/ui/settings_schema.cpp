@@ -1,9 +1,12 @@
 #include "ui/settings_schema.hpp"
 #include "nr/types.hpp"
+#include "nvfp4/NrNvfp4.h"
+#include "ui/settings.hpp"
 
 #include <algorithm>
 #include <array>
 #include <format>
+#include <iterator>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -12,14 +15,40 @@ namespace uplift::ui {
 namespace {
 
 constexpr std::array<std::string_view, 3> MODELS = {"Style A", "Style B", "Style C"};
-constexpr std::array<std::string_view, 3> NR_NETWORKS = {"Default", "A: Legacy", "B: Small FP8"};
-constexpr std::array<std::string_view, 3> PASS_NETWORKS = {"Same as pass 1", "A: Legacy", "B: Small FP8"};
+constexpr std::array<std::string_view, 8> NR_NETWORKS = {
+    "Default", "A: Legacy", "B: Small FP8", "NVFP4: Original", "NVFP4: 2x in one", "NVFP4: 3x in one",
+    "FP8: 2x in one", "FP8: 3x in one"};
+constexpr auto PASS_NETWORKS = [] {
+  auto choices = NR_NETWORKS;
+  choices[0] = "Same as pass 1";
+  return choices;
+}();
+namespace nvfp4 = DlssNr::Nvfp4;
+constexpr std::array<uint32_t, 8> NETWORK_PRESET_VALUES = {
+    0u, 1u, 2u, nvfp4::ModelANvfp4, nvfp4::ModelTwoDouble, nvfp4::ModelTwoTriple,
+    nvfp4::ModelFp8Double, nvfp4::ModelFp8Triple};
+static_assert(NR_NETWORKS.size() == NETWORK_PRESET_VALUES.size());
+
+double NetworkPresetIndex(uint32_t preset) {
+  const auto it = std::find(NETWORK_PRESET_VALUES.begin(), NETWORK_PRESET_VALUES.end(), preset);
+  return static_cast<double>(it == NETWORK_PRESET_VALUES.end() ? 0u : std::distance(NETWORK_PRESET_VALUES.begin(), it));
+}
+
+uint32_t NetworkPresetValue(double index) {
+  const size_t i = static_cast<size_t>(index);
+  return (i < NETWORK_PRESET_VALUES.size() ? NETWORK_PRESET_VALUES[i] : 0u);
+}
+
 constexpr std::array<std::string_view, 3> SOURCES = {"Auto", "After DLSS", "Present"};
 constexpr std::array<std::string_view, 5> MOTION_VECTORS = {"Auto", "DLSS", "Launchpad", "None", "Lumenite"};  // stored-index order (Setup shows Lumenite after Launchpad)
 constexpr std::array<std::string_view, 7> QUALITY_MODES = {"Game", "Performance", "Balanced", "Quality",
                                                            "Ultra Performance", "Ultra Quality", "DLAA"};
 constexpr std::array<std::string_view, 5> PRESETS = {"Game", "J", "K", "L", "M"};
 constexpr std::array<std::string_view, 3> AUTO_EXPOSURE = {"Game", "Off", "On"};
+constexpr std::array<std::string_view, 4> FG_PRESETS = {"Game", "A", "B", "C"};
+constexpr std::array<std::string_view, 6> FG_MULTIPLIERS = {"Game", "2x", "3x", "4x", "5x", "6x"};
+constexpr std::array<std::string_view, 4> REFLEX_MODES = {"Game", "On", "Boost", "Off"};
+constexpr std::array<std::string_view, 4> RR_PRESETS = {"Game", "D", "E", "F"};
 constexpr std::array<std::string_view, 6> ENCODINGS = {"Auto", "Linear BT.709", "sRGB", "BT.2100 PQ", "scRGB", "scRGB-nl"};
 constexpr std::array<std::string_view, 3> DEPTH_DIRECTIONS = {"Game", "Normal", "Inverted"};
 constexpr std::array<std::string_view, 2> STATE_RESTORE_MODES = {"Full", "Minimal"};
@@ -35,27 +64,40 @@ constexpr std::array<std::string_view, 3> FG_PRESENT_MODES = {"Off", NR_STAGE_NA
 constexpr std::array<std::string_view, 2> UPSAMPLING_MODES = {"Classic", "Edge-aware"};
 // Split chain: a pass's Runs at after its first choice, "Same as pass n-1" (PassStageChoices), in stored-index order.
 constexpr std::array<std::string_view, 3> PASS_STAGES = {NR_STAGE_NAMES[0], NR_STAGE_NAMES[1], NR_STAGE_NAMES[3]};
+constexpr std::array<std::string_view, 2> UI_CORRECTION_MODES = {"Off", "On"};
 constexpr std::array<std::string_view, 2> MASK_MODES = {"Auto (UPLIFT_MASK)", "Off"};
-constexpr std::array<std::string_view, 3> UI_CORRECTION_MODES = {"Auto", "Off", "On"};
 constexpr std::array<std::string_view, 3> STABILIZE_MODES = {"Off", "Static", "Motion"};
 constexpr std::array<std::string_view, 4> INPUT_EXPOSURES = {"Auto", "Game", "Metered", "Manual"};
-constexpr std::array<std::string_view, 2> AUTO_EXPOSURE_MODES = {"Blend", "Switch"};
 constexpr std::array<std::string_view, 2> ADAPT_MODES = {"Off", "Smooth"};
 constexpr std::array<std::string_view, 4> PRIMARIES = {"Auto", "BT.709", "BT.2020", "AP1 (ACEScg)"};
 constexpr std::array<std::string_view, 2> NEURAL_TRANSFERS = {"Bounded ratio", "Consistent"};
-constexpr std::array<std::string_view, 3> PEDESTAL_MODES = {"Off", "Auto", "Always"};
 
-// The printf formats of the FLOAT sliders that do not show two decimals.
-constexpr const char* GRACE_SLIDER_FORMAT = "%.1f";
-constexpr const char* RESOLUTION_SCALE_SLIDER_FORMAT = "%.0f %%";
-constexpr const char* AUTO_EXPOSURE_BLEND_SLIDER_FORMAT = "%.0f %%";
-constexpr const char* STABILIZE_MS_SLIDER_FORMAT = "%.0f ms";
+constexpr std::string_view FG_MULTIPLIER_TOOLTIP =
+    "The frame-generation multiplier, forced through the game's own DLSS-G options (Streamline games). Applies live at the game's next "
+    "frame-generation settings call -- toggle frame generation off/on to apply it immediately. Game keeps the game's choice. The override "
+    "never turns frame generation off: if the runtime refuses the count, the game's own request is restored.";
+
+constexpr std::string_view DYNAMIC_MFG_TOOLTIP =
+    "Hands multiplier selection to NVIDIA's Dynamic MFG (DLSS-G 4.5): the provider picks the per-scene multiplier and owns pacing. Needs "
+    "Direct3D 12 and the release-supported Streamline (2.14.1/2.14.16) with DLSS-G (310.9.1/310.9.16); otherwise it stays off and the "
+    "fixed multiplier above applies. Takes priority over the fixed multiplier while active.";
+
+constexpr std::string_view XMX_GENERATOR_TOOLTIP =
+    "XMX: Intel's XeFG generates the frames for DLSS-G, on every GPU, through the ported multi-frame model while NVIDIA's NGX keeps owning "
+    "presentation. It needs libxess_fg.dll 1.3.1.78 and libxell.dll beside the game's executable (the panel's Install/update files copies "
+    "them). Turning it on hooks the provider, so NVIDIA's own generation does not come back for the rest of the session: enable it in the "
+    "game folder you are testing, and disable it by deleting the key from ReShade.ini.";
+
+constexpr std::string_view REFLEX_MODE_TOOLTIP =
+    "NVIDIA Reflex, rewritten into the game's own latency calls: On is low latency, Boost also forces maximum GPU clocks, Off disables the "
+    "latency wait (frame generation keeps working). The game's own frame-rate limit is never relaxed. Game keeps the game's/driver's mode.";
+
 // AutoExposureBlend is stored 0..1 and shown as 0-100 %.
 constexpr double AUTO_EXPOSURE_BLEND_DISPLAY_SCALE = 100.0;
 
 using setting_flags::APPLY_ON_RELEASE;
 using setting_flags::BOOKKEEPING;
-using setting_flags::GREYED;
+
 using setting_flags::KEEP_FACES_HERE;
 using setting_flags::KEEP_FACES_OWN;
 using setting_flags::KEEP_FACES_ROW;
@@ -65,9 +107,9 @@ using setting_flags::NEXT_START;
 using setting_flags::NETWORK_PRESET;
 using setting_flags::PASS_STAGE;
 using setting_flags::PASS_SWITCH;
-using setting_flags::RESTARTS_HISTORY;
 using setting_flags::SLIDER_ALWAYS_CLAMP;
 using setting_flags::SLIDER_RANGE_ONLY;
+using setting_flags::COALESCE_DRAG;
 
 template <class Enum>
 double Index(Enum value) {
@@ -83,10 +125,20 @@ double Flag(bool value) {
   return (value ? 1.0 : 0.0);
 }
 
+void SetNativeNrMode(Settings& settings, NativeNrMode mode, double value) {
+  // The last true row in schema order still wins. False only clears its own mode.
+  if (value != 0.0) settings.native_nr_mode = mode;
+  else if (settings.native_nr_mode == mode) settings.native_nr_mode = NativeNrMode::OFF;
+}
+
 // The rows' `hidden` conditions: each is true while the choice that makes its row matter has not been made.
 
 bool StabilizeOff(const Settings& s) {
   return s.look.stabilize == look::StabilizeMode::OFF;
+}
+
+bool ChangeStabilizeOff(const Settings& s) {
+  return !s.look.stabilize_change;
 }
 
 // The Adaptation rows matter wherever the meter can be used: Metered, and Auto, which meters when the game's exposure is missing, broken or blended.
@@ -94,12 +146,12 @@ bool ExposureAdaptationHidden(const Settings& s) {
   return (s.input_exposure != color::InputExposure::AUTO && s.input_exposure != color::InputExposure::METERED);
 }
 
-bool AutoExposureModeHidden(const Settings& s) {
-  return s.input_exposure != color::InputExposure::AUTO;
+bool ExposureRatesHidden(const Settings& s) {
+  return ExposureAdaptationHidden(s) || s.exposure_adapt == ExposureAdapt::OFF;
 }
 
 bool AutoExposureBlendHidden(const Settings& s) {
-  return (s.input_exposure != color::InputExposure::AUTO || s.auto_exposure_mode != color::AutoExposureMode::BLEND);
+  return s.input_exposure != color::InputExposure::AUTO;
 }
 
 bool ResolutionScaleNotCustom(const Settings& s) {
@@ -133,7 +185,26 @@ bool BeforeFGMotionUnused(const Settings& s) {
 }
 
 constexpr std::string_view PRESET_TOOLTIP =
-    "The DLSS render preset for this quality mode (J-M). Applies when the game next creates its DLSS feature.";
+    "The DLSS render preset for this quality mode (J-M). Switches live in game: Uplift evaluates its own DLSS feature with the chosen "
+    "preset, and each switch briefly hitches while DLSS loads the model. Game keeps the game's choice.";
+
+constexpr std::string_view RENDER_SCALE_TOOLTIP =
+    "This quality mode's render size as a percent of the output (e.g. Ultra Performance at 40 instead of its 33). Applied by answering the "
+    "game's DLSS size queries, so it lands when the game next re-queries: a quality-mode flip or a resolution change, a restart if it never "
+    "does. Some games that never rebuild to the answer go black -- if the screen blacks, flip the quality mode once to recover. "
+    "100 keeps the game's own choice.";
+
+constexpr std::string_view FG_PRESET_TOOLTIP =
+    "The DLSS Frame Generation model preset (A/B/C; C is 310.9.16+'s lighter performance mode, older runtimes ignore it). Applied through the "
+    "game's driver-settings read, which also beats a NVIDIA App frame-generation override. The provider caches the model at its first FG feature, "
+    "so a change in a Streamline game is applied live: Uplift turns frame generation off for one frame, lets the provider drop the cached model, "
+    "and turns the game's own request back on -- expect a short hitch while the new model loads. In a game without Streamline, or with an add-on "
+    "that owns the FG pipeline (MFG-Unlocker and the like), a change needs a restart.";
+
+constexpr std::string_view RR_PRESET_TOOLTIP =
+    "The Ray Reconstruction render preset, applied to every quality mode: D is the transformer, E the latest transformer (a game using the DoF "
+    "guide needs it), F the RR2 default. Switches live in game, like the SR presets -- Uplift evaluates its own Ray Reconstruction feature with the "
+    "chosen preset. Game keeps the game's choice.";
 
 constexpr std::array<std::string_view, 2> LANGUAGES = {"English", "简体中文"};
 
@@ -143,6 +214,7 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .kind = SettingKind::CHOICE,
         .section = SettingSection::HIDDEN,
         .label = "Language",
+        .tooltip = "English / Simplified Chinese",
         .choices = LANGUAGES,
         .get = [](const Settings& s) { return Index(s.language); },
         .set = [](Settings& s, double v) { s.language = FromIndex<Language>(v); },
@@ -160,7 +232,7 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .key = "EnableKey",
         .kind = SettingKind::KEY,
         .section = SettingSection::HOTKEYS,
-        .label = "Enable hotkey",
+        .label = "NR hotkey",
         .tooltip = "Toggles Enable. Click, then press a key; right-click clears it.",
         .min = 0.0,
         .max = 255.0,
@@ -168,14 +240,35 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .set = [](Settings& s, double v) { s.enable_key = static_cast<uint32_t>(v); },
     },
     {
+        .key = "PanelKey",
+        .kind = SettingKind::KEY,
+        .section = SettingSection::HOTKEYS,
+        .label = "Panel hotkey",
+        .tooltip = "Opens this panel; ReShade's own panel keeps its own key. Click, then press a key; right-click clears it.",
+        .min = 0.0,
+        .max = 255.0,
+        .get = [](const Settings& s) { return static_cast<double>(s.panel_key); },
+        .set = [](Settings& s, double v) { s.panel_key = static_cast<uint32_t>(v); },
+    },
+    {
+        .key = "ReflexFpsCapKey",
+        .kind = SettingKind::KEY,
+        .section = SettingSection::HOTKEYS,
+        .label = "Reflex FPS cap hotkey",
+        .tooltip = "Toggles Uplift's Reflex FPS cap without changing the target FPS or Reflex mode.",
+        .min = 0.0,
+        .max = 255.0,
+        .get = [](const Settings& s) { return static_cast<double>(s.reflex_fps_cap_key); },
+        .set = [](Settings& s, double v) { s.reflex_fps_cap_key = static_cast<uint32_t>(v); },
+    },
+    {
         .key = "ResolutionMode",
         .kind = SettingKind::CHOICE,
         .section = SettingSection::PLACEMENT,
         .label = "Resolution",
         .tooltip = "The size NR works at. Smaller sizes cost less GPU time and video memory. Match game uses DLSS render size. "
-                   "Minimum " UPLIFT_NR_FLOOR_TEXT ".",
+                   "The minimum NR size is " UPLIFT_NR_FLOOR_TEXT ". Smaller inputs are mirror-padded before upscaling; other stages skip them.",
         .choices = RESOLUTION_MODES,
-        .flags = RESTARTS_HISTORY,
         .get = [](const Settings& s) { return Index(s.resolution_mode); },
         .set = [](Settings& s, double v) { s.resolution_mode = FromIndex<ResolutionMode>(v); },
     },
@@ -188,6 +281,7 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .min = 0.0,
         .max = 10.0,
         .ui_max = 1.0,
+        .flags = SLIDER_RANGE_ONLY,
         .get = [](const Settings& s) { return static_cast<double>(s.intensity); },
         .set = [](Settings& s, double v) { s.intensity = static_cast<float>(v); },
     },
@@ -196,9 +290,8 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .kind = SettingKind::CHOICE,
         .section = SettingSection::LOOK,
         .label = "Style",
-        .tooltip = "Processing style A/B/C (0/1/2), separate from the network preset in Setup. A change restarts NR's temporal history.",
+        .tooltip = "Processing style A/B/C (0/1/2), separate from pass 1's network preset. A change restarts NR's temporal history.",
         .choices = MODELS,
-        .flags = RESTARTS_HISTORY,
         .get = [](const Settings& s) { return static_cast<double>(s.style); },
         .set = [](Settings& s, double v) { s.style = static_cast<uint32_t>(v); },
     },
@@ -209,8 +302,9 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .label = "Structure",
         .tooltip = "Fine structure NR adds. A change restarts NR's temporal history.",
         .min = 0.0,
-        .max = 1.0,
-        .flags = RESTARTS_HISTORY,
+        .max = 10.0,
+        .ui_max = 2.0,
+        .flags = SLIDER_RANGE_ONLY | COALESCE_DRAG,
         .get = [](const Settings& s) { return static_cast<double>(s.local_structure); },
         .set = [](Settings& s, double v) { s.local_structure = static_cast<float>(v); },
     },
@@ -221,8 +315,9 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .label = "Local tone",
         .tooltip = "Local contrast NR adds. A change restarts NR's temporal history.",
         .min = 0.0,
-        .max = 1.0,
-        .flags = RESTARTS_HISTORY,
+        .max = 10.0,
+        .ui_max = 2.0,
+        .flags = SLIDER_RANGE_ONLY | COALESCE_DRAG,
         .get = [](const Settings& s) { return static_cast<double>(s.local_tone); },
         .set = [](Settings& s, double v) { s.local_tone = static_cast<float>(v); },
     },
@@ -232,7 +327,6 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .section = SettingSection::LOOK,
         .label = "Character mask",
         .tooltip = "Protects characters with NR's own mask. A change restarts NR's temporal history.",
-        .flags = RESTARTS_HISTORY,
         .get = [](const Settings& s) { return Flag(s.auto_mask); },
         .set = [](Settings& s, double v) { s.auto_mask = (v != 0.0); },
     },
@@ -243,9 +337,10 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .label = "Skin structure",
         .tooltip = "Structure on skin; -1 follows Structure. A change restarts NR's temporal history.",
         .min = 0.0,
-        .max = 1.0,
+        .max = 10.0,
         .special = static_cast<double>(SKIN_SAME_AS_STRUCTURE),
-        .flags = RESTARTS_HISTORY,
+        .ui_max = 2.0,
+        .flags = SLIDER_RANGE_ONLY | COALESCE_DRAG,
         .get = [](const Settings& s) { return static_cast<double>(s.skin_structure); },
         .set = [](Settings& s, double v) { s.skin_structure = static_cast<float>(v); },
     },
@@ -268,7 +363,7 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
                    "A change restarts the extra run's history.",
         .min = 0.0,
         .max = 1.0,
-        .flags = RESTARTS_HISTORY | KEEP_FACES_OWN,
+        .flags = KEEP_FACES_OWN | COALESCE_DRAG,
         .get = [](const Settings& s) { return static_cast<double>(s.face_protection); },
         .set = [](Settings& s, double v) { s.face_protection = static_cast<float>(v); },
         .hidden = KeepFacesOff,
@@ -290,9 +385,9 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
     {
         .key = "Mask",
         .kind = SettingKind::CHOICE,
-        .section = SettingSection::MASK,
+        .section = SettingSection::HUD,
         .label = "NR mask",
-        .tooltip = "Use the uplift mask shader to mask NR output.",
+        .tooltip = "Auto uses an enabled UpliftMask.fx effect to mask NR output. Off ignores the effect's mask.",
         .choices = MASK_MODES,
         .get = [](const Settings& s) { return Index(s.mask); },
         .set = [](Settings& s, double v) { s.mask = FromIndex<MaskMode>(v); },
@@ -300,25 +395,25 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
     {
         .key = "MaskBlendMode",
         .kind = SettingKind::UINT,
-        .section = SettingSection::PLACEMENT,
+        .section = SettingSection::LOOK,
         .label = "Native mask blend mode",
-        .tooltip = "Experimental NR 310.9.16 mask mode, 0 to 3 (default 1). May show little change.",
+        .tooltip = "Experimental DLSSNR.MaskBlendMode for NR 310.9.16: 0 to 3, default 1. Each value's visual effect depends on the model and inputs.",
         .min = 0.0,
         .max = 3.0,
-        .flags = RESTARTS_HISTORY,
+        .flags = COALESCE_DRAG,
         .get = [](const Settings& s) { return static_cast<double>(s.mask_blend_mode); },
         .set = [](Settings& s, double v) { s.mask_blend_mode = static_cast<uint32_t>(v); },
     },
     {
         .key = "UICorrection",
         .kind = SettingKind::CHOICE,
-        .section = SettingSection::MASK,
+        .section = SettingSection::HUD,
         .label = "UI correction",
-        .tooltip = "Before Framegen only. On: NR runs on the game's HUD-less image, so the HUD is not changed; needs a game that "
-                   "gives frame generation that image and the HUD's opacity. Auto, Off: it is hidden instead",
+        .tooltip = "On uses the game's HUD-less image and HUD opacity to preserve the HUD. Supports Before Framegen and Present with HUD inputs only "
+                   "when the game provides usable inputs. Off does not force UI correction.",
         .choices = UI_CORRECTION_MODES,
-        .get = [](const Settings& s) { return Index(s.ui_correction); },
-        .set = [](Settings& s, double v) { s.ui_correction = FromIndex<UiCorrection>(v); },
+        .get = [](const Settings& s) { return Flag(s.ui_correction == UiCorrection::ON); },
+        .set = [](Settings& s, double v) { s.ui_correction = (v != 0.0 ? UiCorrection::ON : UiCorrection::OFF); },
     },
     {
         .key = "ShapeResult",
@@ -481,6 +576,7 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
                    "suppression reaches. A change restarts the stabiliser.",
         .min = 0.25,
         .max = 10.0,
+        .flags = APPLY_ON_RELEASE,
         .get = [](const Settings& s) { return static_cast<double>(s.look.detail_radius); },
         .set = [](Settings& s, double v) { s.look.detail_radius = static_cast<float>(v); },
     },
@@ -518,7 +614,6 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .get = [](const Settings& s) { return static_cast<double>(s.look.stabilize_ms); },
         .set = [](Settings& s, double v) { s.look.stabilize_ms = static_cast<float>(v); },
         .hidden = StabilizeOff,
-        .slider_format = STABILIZE_MS_SLIDER_FORMAT,
     },
     {
         .key = "StabilizeDetail",
@@ -529,6 +624,29 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .get = [](const Settings& s) { return Flag(s.look.stabilize_detail); },
         .set = [](Settings& s, double v) { s.look.stabilize_detail = (v != 0.0); },
         .hidden = StabilizeOff,
+    },
+    {
+        .key = "StabilizeChange",
+        .kind = SettingKind::BOOL,
+        .section = SettingSection::LIMITS,
+        .label = "Stabilise NR's change",
+        .tooltip = "Smooths the change NR itself makes, along the motion vectors, so a residue the network is unsure of stops shimmering. Real edits "
+                   "still come through; the cost is a little lag on them.",
+        .get = [](const Settings& s) { return Flag(s.look.stabilize_change); },
+        .set = [](Settings& s, double v) { s.look.stabilize_change = (v != 0.0); },
+    },
+    {
+        .key = "StabilizeChangeMs",
+        .kind = SettingKind::UINT,
+        .section = SettingSection::LIMITS,
+        .label = "NR change time (ms)",
+        .tooltip = "Longer is steadier but slower to follow NR's real edits.",
+        .min = 16.0,
+        .max = 1000.0,
+        .flags = setting_flags::SLIDER,
+        .get = [](const Settings& s) { return static_cast<double>(s.look.stabilize_change_ms); },
+        .set = [](Settings& s, double v) { s.look.stabilize_change_ms = static_cast<uint32_t>(v); },
+        .hidden = ChangeStabilizeOff,
     },
     {
         .key = "Source",
@@ -547,7 +665,7 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .section = SettingSection::PLACEMENT,
         .label = "Before upscaling (pre-SR)",
         .tooltip = "NR works on the game's render-resolution image, and the game's DLSS upscales the result. With Ray Reconstruction, NR "
-                   "works on its input. Never below " UPLIFT_NR_FLOOR_TEXT ".",
+                   "works on its input. Source images below " UPLIFT_NR_FLOOR_TEXT " skip NR.",
         .get = [](const Settings& s) { return Flag(s.pre_upscale); },
         .set = [](Settings& s, double v) { s.pre_upscale = (v != 0.0); },
     },
@@ -555,15 +673,40 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .key = "ResolutionScale",
         .kind = SettingKind::FLOAT,
         .section = SettingSection::PLACEMENT,
-        .label = "Custom scale (%)",
-        .tooltip = "The work size for Resolution = Custom, in percent of the output. Applies when the slider is released.",
+        .label = "Custom scale",
+        .tooltip = "The work size for Resolution = Custom, in percent of the output's width. Applies when the slider is released.",
         .min = 25.0,
         .max = 100.0,
-        .flags = SLIDER_RANGE_ONLY | SLIDER_ALWAYS_CLAMP,  // a share of the output: 100 % at most
+        .flags = APPLY_ON_RELEASE | SLIDER_RANGE_ONLY | SLIDER_ALWAYS_CLAMP,  // a share of the output: 100 % at most
         .get = [](const Settings& s) { return static_cast<double>(s.resolution_scale); },
         .set = [](Settings& s, double v) { s.resolution_scale = static_cast<float>(v); },
         .hidden = ResolutionScaleNotCustom,
-        .slider_format = RESOLUTION_SCALE_SLIDER_FORMAT,
+    },
+    {
+        // Anamorphic (2026-10-29): Custom's two axes apart. The same pixel budget buys a smaller width and a
+        // near-native height, which is what a scene's vertical detail (edges, text) notices most.
+        .key = "ResolutionAsymmetric",
+        .kind = SettingKind::BOOL,
+        .section = SettingSection::PLACEMENT,
+        .label = "Separate scales per axis",
+        .tooltip = "Resolution = Custom scales width and height on their own axes. A smaller width with a height near 100 % costs "
+                   "as much as one uniform scale between them, but keeps vertical detail -- edges and text -- closer to native. "
+                   "Foveated edges can act beside it: its shares are carried onto whichever grid the axes land on.",
+        .get = [](const Settings& s) { return Flag(s.resolution_asymmetric); },
+        .set = [](Settings& s, double v) { s.resolution_asymmetric = (v != 0.0); },
+    },
+    {
+        .key = "ResolutionScaleY",
+        .kind = SettingKind::FLOAT,
+        .section = SettingSection::PLACEMENT,
+        .label = "Custom scale Y",
+        .tooltip = "The height's share of the output for Resolution = Custom while the scales are separate. At 100 the height stays native. "
+                   "Applies when the slider is released.",
+        .min = 25.0,
+        .max = 100.0,
+        .flags = APPLY_ON_RELEASE | SLIDER_RANGE_ONLY,
+        .get = [](const Settings& s) { return static_cast<double>(s.resolution_scale_y); },
+        .set = [](Settings& s, double v) { s.resolution_scale_y = static_cast<float>(v); },
     },
     {
         .key = "Upsampling",
@@ -582,10 +725,9 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .kind = SettingKind::CHOICE,
         .section = SettingSection::PLACEMENT,
         .label = "Resolution at After DLSS",
-        .tooltip = "The size NR works at for the passes at After DLSS. Setup's Resolution sets pass 1's stage. Lower it if these passes cost "
-                   "too much. A change restarts NR.",
+        .tooltip = "The size NR works at for the passes at After DLSS. Pass 1's Resolution, above, sets pass 1's stage. Lower it if these "
+                   "passes cost too much. A change restarts NR.",
         .choices = RESOLUTION_MODES,
-        .flags = RESTARTS_HISTORY,
         .get = [](const Settings& s) { return Index(s.resolution_mode_after_dlss); },
         .set = [](Settings& s, double v) { s.resolution_mode_after_dlss = FromIndex<ResolutionMode>(v); },
     },
@@ -593,25 +735,23 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .key = "ResolutionScaleAfterDlss",
         .kind = SettingKind::FLOAT,
         .section = SettingSection::PLACEMENT,
-        .label = "Custom scale at After DLSS (%)",
+        .label = "Custom scale at After DLSS",
         .tooltip = "The work size for Resolution at After DLSS = Custom, in percent of the output. Applies when the slider is released.",
         .min = 25.0,
         .max = 100.0,
-        .flags = SLIDER_RANGE_ONLY | SLIDER_ALWAYS_CLAMP,  // a share of the output: 100 % at most
+        .flags = APPLY_ON_RELEASE | SLIDER_RANGE_ONLY | SLIDER_ALWAYS_CLAMP,  // a share of the output: 100 % at most
         .get = [](const Settings& s) { return static_cast<double>(s.resolution_scale_after_dlss); },
         .set = [](Settings& s, double v) { s.resolution_scale_after_dlss = static_cast<float>(v); },
         .hidden = ResolutionScaleAfterDlssNotCustom,
-        .slider_format = RESOLUTION_SCALE_SLIDER_FORMAT,
     },
     {
         .key = "ResolutionPresent",
         .kind = SettingKind::CHOICE,
         .section = SettingSection::PLACEMENT,
         .label = "Resolution at Present",
-        .tooltip = "The size NR works at for the passes at Present. Setup's Resolution sets pass 1's stage. Lower it if these passes cost "
-                   "too much. A change restarts NR.",
+        .tooltip = "The size NR works at for the passes at Present. Pass 1's Resolution, above, sets pass 1's stage. Lower it if these "
+                   "passes cost too much. A change restarts NR.",
         .choices = RESOLUTION_MODES,
-        .flags = RESTARTS_HISTORY,
         .get = [](const Settings& s) { return Index(s.resolution_mode_present); },
         .set = [](Settings& s, double v) { s.resolution_mode_present = FromIndex<ResolutionMode>(v); },
     },
@@ -619,18 +759,109 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .key = "ResolutionScalePresent",
         .kind = SettingKind::FLOAT,
         .section = SettingSection::PLACEMENT,
-        .label = "Custom scale at Present (%)",
+        .label = "Custom scale at Present",
         .tooltip = "The work size for Resolution at Present = Custom, in percent of the output. Applies when the slider is released.",
         .min = 25.0,
         .max = 100.0,
-        .flags = SLIDER_RANGE_ONLY | SLIDER_ALWAYS_CLAMP,  // a share of the output: 100 % at most
+        .flags = APPLY_ON_RELEASE | SLIDER_RANGE_ONLY | SLIDER_ALWAYS_CLAMP,  // a share of the output: 100 % at most
         .get = [](const Settings& s) { return static_cast<double>(s.resolution_scale_present); },
         .set = [](Settings& s, double v) { s.resolution_scale_present = static_cast<float>(v); },
         .hidden = ResolutionScalePresentNotCustom,
-        .slider_format = RESOLUTION_SCALE_SLIDER_FORMAT,
     },
     {
-        // Split chain: a later stage group's own Keep faces, default off. Pass 1's group follows Keep faces itself.
+        // Foveated edge scaling (2026-10-21): the work grid keeps the output's centre at full density and falls off toward the edges, so the edges cost fewer
+        // NR pixels than the centre (and the guide resample they need). Every NR stage warps, before upscaling included.
+        .key = "Foveation",
+        .kind = SettingKind::BOOL,
+        .section = SettingSection::PLACEMENT,
+        .label = "Foveated edges",
+        .tooltip = "NR works a grid that keeps the centre of the output at full density and falls off toward the edges: the edges cost fewer NR pixels, the centre "
+                   "is unchanged. At every NR stage. A screen that cannot save at least 5 % of them stays uniform, and the four controls below are kept "
+                   "to that share of the screen when the Resolution mode shrinks the grid.",
+        .get = [](const Settings& s) { return Flag(s.foveation); },
+        .set = [](Settings& s, double v) { s.foveation = (v != 0.0); },
+    },
+    {
+        // Re-plans the grid; numeric edits only apply when the control is released.
+        // Stored in per cent of the screen; MakePlanFromShares turns them into pixels.
+        .key = "FoveationWidth",
+        .kind = SettingKind::UINT,
+        .section = SettingSection::PLACEMENT,
+        .label = "Full-density centre width",
+        .tooltip = "The centre's width as a share of the screen's width: this part of the image keeps NR's full density at any resolution. A centre wider than the "
+                   "grid is clamped to it, which switches the scaling off.",
+        .min = 5.0,
+        .max = 100.0,
+        .flags = APPLY_ON_RELEASE,
+        .get = [](const Settings& s) { return static_cast<double>(s.foveation_width); },
+        .set = [](Settings& s, double v) { s.foveation_width = static_cast<uint32_t>(v); },
+    },
+    {
+        .key = "FoveationHeight",
+        .kind = SettingKind::UINT,
+        .section = SettingSection::PLACEMENT,
+        .label = "Full-density centre height",
+        .tooltip = "The centre's height as a share of the screen's height, as the width above. On a wide screen the height is usually what the centre can still "
+                   "span.",
+        .min = 5.0,
+        .max = 100.0,
+        .flags = APPLY_ON_RELEASE,
+        .get = [](const Settings& s) { return static_cast<double>(s.foveation_height); },
+        .set = [](Settings& s, double v) { s.foveation_height = static_cast<uint32_t>(v); },
+    },
+    {
+        .key = "FoveationFalloffX",
+        .kind = SettingKind::UINT,
+        .section = SettingSection::PLACEMENT,
+        .label = "Fall-off length X",
+        .tooltip = "How far the density takes to fall from the centre to the edge value along the screen's width, as a share of the screen's height. Longer is "
+                   "gentler and leaves the edges sharper; shorter saves more. A fall-off longer than the distance to the edge simply reaches the edge later.",
+        .min = 0.0,
+        .max = 100.0,
+        .flags = APPLY_ON_RELEASE,
+        .get = [](const Settings& s) { return static_cast<double>(s.foveation_falloff_x); },
+        .set = [](Settings& s, double v) { s.foveation_falloff_x = static_cast<uint32_t>(v); },
+    },
+    {
+        .key = "FoveationFalloffY",
+        .kind = SettingKind::UINT,
+        .section = SettingSection::PLACEMENT,
+        .label = "Fall-off length Y",
+        .tooltip = "The same fall-off along the screen's height, as a share of the screen's height. Shortening it alone is the usual win: a widescreen's aspect "
+                   "gives the vertical ramp less room, so a long shared length never reaches the edge there.",
+        .min = 0.0,
+        .max = 100.0,
+        .flags = APPLY_ON_RELEASE,
+        .get = [](const Settings& s) { return static_cast<double>(s.foveation_falloff_y); },
+        .set = [](Settings& s, double v) { s.foveation_falloff_y = static_cast<uint32_t>(v); },
+    },
+    {
+        .key = "FoveationEdgeX",
+        .kind = SettingKind::UINT,
+        .section = SettingSection::PLACEMENT,
+        .label = "Edge density X",
+        .tooltip = "The NR density the horizontal fall-off reaches at the left/right edges. 100 % is off. 4K and ultrawide screens are happiest well below it.",
+        .min = 25.0,
+        .max = 100.0,
+        .flags = APPLY_ON_RELEASE,
+        .get = [](const Settings& s) { return static_cast<double>(s.foveation_edge_x); },
+        .set = [](Settings& s, double v) { s.foveation_edge_x = static_cast<uint32_t>(v); },
+    },
+    {
+        .key = "FoveationEdgeY",
+        .kind = SettingKind::UINT,
+        .section = SettingSection::PLACEMENT,
+        .label = "Edge density Y",
+        .tooltip = "The NR density the vertical fall-off reaches at the top/bottom edges; independent of X so a widescreen can thin the short vertical ramp "
+                   "more. 100 % is off.",
+        .min = 25.0,
+        .max = 100.0,
+        .flags = APPLY_ON_RELEASE,
+        .get = [](const Settings& s) { return static_cast<double>(s.foveation_edge_y); },
+        .set = [](Settings& s, double v) { s.foveation_edge_y = static_cast<uint32_t>(v); },
+    },
+    {
+        // Split chain, owner's decision Q5a: a later stage group's own Keep faces, default off. Pass 1's group follows Keep faces itself.
         .key = "KeepFacesAfterDlss",
         .kind = SettingKind::BOOL,
         .section = SettingSection::PLACEMENT,
@@ -675,8 +906,11 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .get = [](const Settings& s) { return static_cast<double>(s.pass_count); },
         .set = [](Settings& s, double v) { s.pass_count = static_cast<uint32_t>(v); },
     },
-    // DLSS mode and preset overrides are hidden because applying them requires recreating DLSS. Their INI keys remain readable,
-    // but ToSrOverrides always returns no overrides, preserving the game's choices.
+    // The live DLSS preset switch (2026-10-25, reversing fix round 1's ruling): the DLSSPreset<Mode>
+    // rows are in the DLSS / Reflex card. A preset cannot reach a game feature that already exists --
+    // DLSS reads it once, at creation -- so the addon's swap (dlss_swap.hpp) evaluates its own feature
+    // with the chosen presets instead of the game's, created on demand through the game's NGX core.
+    // Legacy quality and auto-exposure keys retain upstream hidden INI compatibility; the game keeps its choices.
     {
         .key = "DLSSQualityMode",
         .kind = SettingKind::CHOICE,
@@ -692,66 +926,60 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
     {
         .key = "DLSSPresetDLAA",
         .kind = SettingKind::CHOICE,
-        .section = SettingSection::HIDDEN,
+        .section = SettingSection::DLSS_REFLEX,
         .label = "DLAA preset",
         .tooltip = PRESET_TOOLTIP,
         .choices = PRESETS,
-        .flags = NEXT_DLSS_CREATE,
         .get = [](const Settings& s) { return Index(s.dlss_presets[0]); },
         .set = [](Settings& s, double v) { s.dlss_presets[0] = FromIndex<DlssPresetOverride>(v); },
     },
     {
         .key = "DLSSPresetUltraQuality",
         .kind = SettingKind::CHOICE,
-        .section = SettingSection::HIDDEN,
+        .section = SettingSection::DLSS_REFLEX,
         .label = "Ultra Quality preset",
         .tooltip = PRESET_TOOLTIP,
         .choices = PRESETS,
-        .flags = NEXT_DLSS_CREATE,
         .get = [](const Settings& s) { return Index(s.dlss_presets[1]); },
         .set = [](Settings& s, double v) { s.dlss_presets[1] = FromIndex<DlssPresetOverride>(v); },
     },
     {
         .key = "DLSSPresetQuality",
         .kind = SettingKind::CHOICE,
-        .section = SettingSection::HIDDEN,
+        .section = SettingSection::DLSS_REFLEX,
         .label = "Quality preset",
         .tooltip = PRESET_TOOLTIP,
         .choices = PRESETS,
-        .flags = NEXT_DLSS_CREATE,
         .get = [](const Settings& s) { return Index(s.dlss_presets[2]); },
         .set = [](Settings& s, double v) { s.dlss_presets[2] = FromIndex<DlssPresetOverride>(v); },
     },
     {
         .key = "DLSSPresetBalanced",
         .kind = SettingKind::CHOICE,
-        .section = SettingSection::HIDDEN,
+        .section = SettingSection::DLSS_REFLEX,
         .label = "Balanced preset",
         .tooltip = PRESET_TOOLTIP,
         .choices = PRESETS,
-        .flags = NEXT_DLSS_CREATE,
         .get = [](const Settings& s) { return Index(s.dlss_presets[3]); },
         .set = [](Settings& s, double v) { s.dlss_presets[3] = FromIndex<DlssPresetOverride>(v); },
     },
     {
         .key = "DLSSPresetPerformance",
         .kind = SettingKind::CHOICE,
-        .section = SettingSection::HIDDEN,
+        .section = SettingSection::DLSS_REFLEX,
         .label = "Performance preset",
         .tooltip = PRESET_TOOLTIP,
         .choices = PRESETS,
-        .flags = NEXT_DLSS_CREATE,
         .get = [](const Settings& s) { return Index(s.dlss_presets[4]); },
         .set = [](Settings& s, double v) { s.dlss_presets[4] = FromIndex<DlssPresetOverride>(v); },
     },
     {
         .key = "DLSSPresetUltraPerformance",
         .kind = SettingKind::CHOICE,
-        .section = SettingSection::HIDDEN,
+        .section = SettingSection::DLSS_REFLEX,
         .label = "Ultra Performance preset",
         .tooltip = PRESET_TOOLTIP,
         .choices = PRESETS,
-        .flags = NEXT_DLSS_CREATE,
         .get = [](const Settings& s) { return Index(s.dlss_presets[5]); },
         .set = [](Settings& s, double v) { s.dlss_presets[5] = FromIndex<DlssPresetOverride>(v); },
     },
@@ -765,6 +993,206 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .flags = NEXT_DLSS_CREATE,
         .get = [](const Settings& s) { return Index(s.dlss_auto_exposure); },
         .set = [](Settings& s, double v) { s.dlss_auto_exposure = FromIndex<AutoExposureOverride>(v); },
+    },
+    // The render scale override (2026-10-25, addon/dlss_ratio.hpp): each mode's render size as a percent
+    // of the output. Applied by answering the game's DLSS size queries (the OptimalSettings callback
+    // planted into the capability block), so it lands when the game next re-queries -- a quality-mode
+    // flip or a resolution change, a restart when the game never re-queries. The game re-creates its
+    // own feature, so nothing is owned or released here.
+    {
+        .key = "DLSSRenderScaleDLAA",
+        .kind = SettingKind::UINT,
+        .section = SettingSection::DLSS_REFLEX,
+        .label = "DLAA render scale",
+        .tooltip = RENDER_SCALE_TOOLTIP,
+        .min = 33.0,
+        .max = 100.0,
+        .flags = APPLY_ON_RELEASE,
+        .get = [](const Settings& s) { return static_cast<double>(s.dlss_render_scale[0]); },
+        .set = [](Settings& s, double v) { s.dlss_render_scale[0] = static_cast<uint32_t>(v); },
+    },
+    {
+        .key = "DLSSRenderScaleUltraQuality",
+        .kind = SettingKind::UINT,
+        .section = SettingSection::DLSS_REFLEX,
+        .label = "Ultra Quality render scale",
+        .tooltip = RENDER_SCALE_TOOLTIP,
+        .min = 33.0,
+        .max = 100.0,
+        .flags = APPLY_ON_RELEASE,
+        .get = [](const Settings& s) { return static_cast<double>(s.dlss_render_scale[1]); },
+        .set = [](Settings& s, double v) { s.dlss_render_scale[1] = static_cast<uint32_t>(v); },
+    },
+    {
+        .key = "DLSSRenderScaleQuality",
+        .kind = SettingKind::UINT,
+        .section = SettingSection::DLSS_REFLEX,
+        .label = "Quality render scale",
+        .tooltip = RENDER_SCALE_TOOLTIP,
+        .min = 33.0,
+        .max = 100.0,
+        .flags = APPLY_ON_RELEASE,
+        .get = [](const Settings& s) { return static_cast<double>(s.dlss_render_scale[2]); },
+        .set = [](Settings& s, double v) { s.dlss_render_scale[2] = static_cast<uint32_t>(v); },
+    },
+    {
+        .key = "DLSSRenderScaleBalanced",
+        .kind = SettingKind::UINT,
+        .section = SettingSection::DLSS_REFLEX,
+        .label = "Balanced render scale",
+        .tooltip = RENDER_SCALE_TOOLTIP,
+        .min = 33.0,
+        .max = 100.0,
+        .flags = APPLY_ON_RELEASE,
+        .get = [](const Settings& s) { return static_cast<double>(s.dlss_render_scale[3]); },
+        .set = [](Settings& s, double v) { s.dlss_render_scale[3] = static_cast<uint32_t>(v); },
+    },
+    {
+        .key = "DLSSRenderScalePerformance",
+        .kind = SettingKind::UINT,
+        .section = SettingSection::DLSS_REFLEX,
+        .label = "Performance render scale",
+        .tooltip = RENDER_SCALE_TOOLTIP,
+        .min = 33.0,
+        .max = 100.0,
+        .flags = APPLY_ON_RELEASE,
+        .get = [](const Settings& s) { return static_cast<double>(s.dlss_render_scale[4]); },
+        .set = [](Settings& s, double v) { s.dlss_render_scale[4] = static_cast<uint32_t>(v); },
+    },
+    {
+        .key = "DLSSRenderScaleUltraPerformance",
+        .kind = SettingKind::UINT,
+        .section = SettingSection::DLSS_REFLEX,
+        .label = "Ultra Performance render scale",
+        .tooltip = RENDER_SCALE_TOOLTIP,
+        .min = 33.0,
+        .max = 100.0,
+        .flags = APPLY_ON_RELEASE,
+        .get = [](const Settings& s) { return static_cast<double>(s.dlss_render_scale[5]); },
+        .set = [](Settings& s, double v) { s.dlss_render_scale[5] = static_cast<uint32_t>(v); },
+    },
+    // The DLSS-FG model preset (2026-10-25, addon/fg_preset.hpp): one choice, applied by rewriting the
+    // game's driver-settings read for the FG preset id after the driver answered -- so it also beats a
+    // NVIDIA App override. The provider caches its first read, hence the restart.
+    {
+        .key = "DLSSFGPreset",
+        .kind = SettingKind::CHOICE,
+        .section = SettingSection::DLSS_REFLEX,
+        .label = "FG preset",
+        .tooltip = FG_PRESET_TOOLTIP,
+        .choices = FG_PRESETS,
+        .get = [](const Settings& s) { return static_cast<double>(s.fg_preset); },
+        .set = [](Settings& s, double v) { s.fg_preset = static_cast<FgPresetOverride>(static_cast<uint32_t>(v)); },
+    },
+    // The FG frame multiplier (2026-10-25, addon/sl_fg_hooks.hpp): forced through the game's own
+    // slDLSSGSetOptions (wrapped at slGetFeatureFunction), live at the game's next enabled call.
+    {
+        .key = "FGMultiplier",
+        .kind = SettingKind::CHOICE,
+        .section = SettingSection::DLSS_REFLEX,
+        .label = "FG multiplier",
+        .tooltip = FG_MULTIPLIER_TOOLTIP,
+        .choices = FG_MULTIPLIERS,
+        .get = [](const Settings& s) { return static_cast<double>(s.fg_multiplier); },
+        .set = [](Settings& s, double v) { s.fg_multiplier = FromIndex<FgMultiplierOverride>(v); },
+    },
+    {
+        .key = "FGHudInputsOnly",
+        .kind = SettingKind::BOOL,
+        .section = SettingSection::DLSS_REFLEX,
+        .label = "HUD inputs only (experimental)",
+        .tooltip = "Keep frame generation enabled in the game's menu. Uplift submits real Off to the Streamline backend while continuing to collect HUD-less and UI opacity tags. With UI correction On, NR at Present uses valid inputs to preserve the HUD even with FG off. The game may stop providing them when the backend is off. Overrides multiplier, Dynamic MFG and XMX; disabling restores the game's latest request.",
+        .get = [](const Settings& s) { return Flag(s.fg_hud_inputs_only); },
+        .set = [](Settings& s, double v) { s.fg_hud_inputs_only = v != 0.0; },
+    },
+    // NVIDIA Dynamic MFG (2026-10-25, addon/sl_fg_hooks.hpp): submit DLSSGMode::eDynamic and let
+    // NVIDIA's provider own the multiplier. Only the release-supported Streamline/DLSS-G pairs
+    // qualify; anything else stays on the fixed multiplier above.
+    {
+        .key = "DynamicMFG",
+        .kind = SettingKind::BOOL,
+        .section = SettingSection::DLSS_REFLEX,
+        .label = "Dynamic MFG",
+        .tooltip = DYNAMIC_MFG_TOOLTIP,
+        .get = [](const Settings& s) { return Flag(s.dynamic_mfg); },
+        .set = [](Settings& s, double v) { s.dynamic_mfg = v != 0.0; },
+    },
+    {
+        .key = "DynamicMFGTargetFps",
+        .kind = SettingKind::UINT,
+        .section = SettingSection::DLSS_REFLEX,
+        .label = "Dynamic MFG target FPS",
+        .tooltip = "The frame rate NVIDIA's Dynamic MFG paces toward. 0 follows the active display refresh rate.",
+        .min = 0.0,
+        .max = 600.0,
+        .step = 1,
+        .fast_step = 32,
+        // Submit the FPS target once per edit, not once per digit.
+        .flags = APPLY_ON_RELEASE,
+        .get = [](const Settings& s) { return static_cast<double>(s.dynamic_mfg_target_fps); },
+        .set = [](Settings& s, double v) { s.dynamic_mfg_target_fps = static_cast<uint32_t>(v); },
+    },
+    // The Reflex override (2026-10-25, addon/reflex_override.hpp): the mode and an output-FPS cap,
+    // rewritten into the game's NvAPI_D3D_SetSleepMode calls. Works for native Reflex games and
+    // Streamline's sl.reflex alike.
+    // The XMX mode (src/xmx/): XeFG's own context generates inside DLSS-G's EvaluateFeature. The
+    // other rows in this card describe NVIDIA's generator, so they stop applying while it is on.
+    {
+        .key = "XmxGenerator",
+        .kind = SettingKind::BOOL,
+        .section = SettingSection::DLSS_REFLEX,
+        .label = "XMX (Intel XeFG generator)",
+        .tooltip = XMX_GENERATOR_TOOLTIP,
+        .get = [](const Settings& s) { return Flag(s.xmx_generator); },
+        .set = [](Settings& s, double v) { s.xmx_generator = v != 0.0; },
+    },
+    {
+        .key = "ReflexMode",
+        .kind = SettingKind::CHOICE,
+        .section = SettingSection::DLSS_REFLEX,
+        .label = "Reflex",
+        .tooltip = REFLEX_MODE_TOOLTIP,
+        .choices = REFLEX_MODES,
+        .get = [](const Settings& s) { return static_cast<double>(s.reflex_mode); },
+        .set = [](Settings& s, double v) { s.reflex_mode = FromIndex<ReflexOverride>(v); },
+    },
+    {
+        .key = "ReflexFpsCapEnabled",
+        .kind = SettingKind::BOOL,
+        .section = SettingSection::DLSS_REFLEX,
+        .label = "Limit FPS",
+        .tooltip = "Enables Uplift's Reflex FPS cap when the target FPS is nonzero. Turning it off keeps the target FPS for later.",
+        .get = [](const Settings& s) { return s.reflex_fps_cap_enabled ? 1.0 : 0.0; },
+        .set = [](Settings& s, double v) { s.reflex_fps_cap_enabled = (v != 0.0); },
+    },
+    {
+        .key = "ReflexFpsCap",
+        .kind = SettingKind::UINT,
+        .section = SettingSection::DLSS_REFLEX,
+        .label = "Reflex FPS cap",
+        .tooltip = "Limits FPS through native Reflex on D3D11/D3D12 (64-bit). Without observed native Reflex settings, no cap is applied. "
+                   "Rejected caps do not fall back to software pacing. "
+                   "0 clears Uplift's cap. A stricter game cap is preserved.",
+        .min = 0.0,
+        .max = 1000.0,
+        .step = 1,
+        .fast_step = 32,
+        .flags = APPLY_ON_RELEASE,
+        .get = [](const Settings& s) { return static_cast<double>(s.reflex_fps_cap); },
+        .set = [](Settings& s, double v) { s.reflex_fps_cap = static_cast<uint32_t>(v); },
+    },
+    // The Ray Reconstruction render preset (2026-10-25): one choice for every mode -- RR's default
+    // model does not vary by mode (all modes default to F/RR2). The live preset swap writes all six
+    // RayReconstruction.* keys with it for an RR feature.
+    {
+        .key = "RayReconstructionPreset",
+        .kind = SettingKind::CHOICE,
+        .section = SettingSection::DLSS_REFLEX,
+        .label = "RR preset",
+        .tooltip = RR_PRESET_TOOLTIP,
+        .choices = RR_PRESETS,
+        .get = [](const Settings& s) { return static_cast<double>(s.rr_preset); },
+        .set = [](Settings& s, double v) { s.rr_preset = FromIndex<RrPresetOverride>(v); },
     },
     {
         .key = "PresentWithFrameGen",
@@ -877,20 +1305,7 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .set = [](Settings& s, double v) { s.input_exposure = FromIndex<color::InputExposure>(v); },
     },
     {
-        // Shown only while Input exposure is Auto.
-        .key = "AutoExposureMode",
-        .kind = SettingKind::CHOICE,
-        .section = SettingSection::FIXES_COLOR,
-        .label = "Auto exposure",
-        .tooltip = "How Auto uses the game's exposure. Blend: mixes it with Uplift's meter, by the slider below. Switch: the game's alone. "
-                   "A broken game exposure falls back to the meter.",
-        .choices = AUTO_EXPOSURE_MODES,
-        .get = [](const Settings& s) { return Index(s.auto_exposure_mode); },
-        .set = [](Settings& s, double v) { s.auto_exposure_mode = FromIndex<color::AutoExposureMode>(v); },
-        .hidden = AutoExposureModeHidden,
-    },
-    {
-        // Shown only for Auto's Blend. Stored 0..1, shown as a percentage.
+        // Shown only for Auto. Stored 0..1, shown as a percentage.
         .key = "AutoExposureBlend",
         .kind = SettingKind::FLOAT,
         .section = SettingSection::FIXES_COLOR,
@@ -903,7 +1318,6 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .get = [](const Settings& s) { return static_cast<double>(s.auto_exposure_blend); },
         .set = [](Settings& s, double v) { s.auto_exposure_blend = static_cast<float>(v); },
         .hidden = AutoExposureBlendHidden,
-        .slider_format = AUTO_EXPOSURE_BLEND_SLIDER_FORMAT,
         .display_scale = AUTO_EXPOSURE_BLEND_DISPLAY_SCALE,
     },
     {
@@ -927,7 +1341,7 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .max = 20.0,
         .get = [](const Settings& s) { return static_cast<double>(s.adapt_brighter_stops); },
         .set = [](Settings& s, double v) { s.adapt_brighter_stops = static_cast<float>(v); },
-        .hidden = ExposureAdaptationHidden,
+        .hidden = ExposureRatesHidden,
     },
     {
         .key = "AdaptDarkerStops",
@@ -939,7 +1353,7 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .max = 20.0,
         .get = [](const Settings& s) { return static_cast<double>(s.adapt_darker_stops); },
         .set = [](Settings& s, double v) { s.adapt_darker_stops = static_cast<float>(v); },
-        .hidden = ExposureAdaptationHidden,
+        .hidden = ExposureRatesHidden,
     },
     {
         .key = "LinearUnitNits",
@@ -998,18 +1412,6 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .set = [](Settings& s, double v) { s.near_black_guard = (v != 0.0); },
     },
     {
-        .key = "PedestalRemoval",
-        .kind = SettingKind::CHOICE,
-        .section = SettingSection::HIDDEN,
-        .label = "Dark pedestal removal",
-        .tooltip = "Not needed so far: Uplift's HDR transfer applies NR's change as a ratio, so black stays black. It "
-                   "is checked in game before anything is built.",
-        .choices = PEDESTAL_MODES,
-        .flags = GREYED,
-        .get = [](const Settings& s) { return Index(s.pedestal_removal); },
-        .set = [](Settings& s, double v) { s.pedestal_removal = FromIndex<PedestalRemoval>(v); },
-    },
-    {
         .key = "MotionScaleX",
         .kind = SettingKind::FLOAT,
         .section = SettingSection::FIXES_GUIDES,
@@ -1035,10 +1437,9 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .key = "DepthDirection",
         .kind = SettingKind::CHOICE,
         .section = SettingSection::HIDDEN,
-        .label = "Depth direction (no effect in NR 310.8)",
-        .tooltip = "Forwarded as DLSSNR.DepthInverted. NR 310.8 reads depth but never uses it.",
+        .label = "Depth direction",
+        .tooltip = "Forwarded as DLSSNR.DepthInverted.",
         .choices = DEPTH_DIRECTIONS,
-        .flags = GREYED,
         .get = [](const Settings& s) { return Index(s.depth_direction); },
         .set = [](Settings& s, double v) { s.depth_direction = FromIndex<DepthDirection>(v); },
     },
@@ -1063,37 +1464,24 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .set = [](Settings& s, double v) { s.state_restore = FromIndex<StateRestore>(v); },
     },
     {
-        .key = "GlobalTone",
-        .kind = SettingKind::FLOAT,
-        .section = SettingSection::HIDDEN,
-        .label = "Global Tone Intensity",
-        .tooltip = "Stored and forwarded; NR 310.8 never reads it.",
-        .min = 0.0,
-        .max = 1.0,
-        .flags = GREYED,
-        .get = [](const Settings& s) { return static_cast<double>(s.global_tone); },
-        .set = [](Settings& s, double v) { s.global_tone = static_cast<float>(v); },
-    },
-    {
         .key = "Preset",
         .kind = SettingKind::CHOICE,
         .section = SettingSection::PLACEMENT,
         .label = "Network preset",
-        .tooltip = "Which NR network runs.",
+        .tooltip = "Which NR network runs. The FP8 models use NVIDIA's own FP8 kernels with our weights (RTX 40/50); the NVFP4 models use our 4-bit kernels.",
         .choices = NR_NETWORKS,
-        .flags = RESTARTS_HISTORY | NETWORK_PRESET,
-        .get = [](const Settings& s) { return static_cast<double>(s.preset); },
-        .set = [](Settings& s, double v) { s.preset = static_cast<uint32_t>(v); },
+        .flags = NETWORK_PRESET,
+        .get = [](const Settings& s) { return NetworkPresetIndex(s.preset); },
+        .set = [](Settings& s, double v) { s.preset = NetworkPresetValue(v); },
     },
     {
         .key = "Performance",
         .kind = SettingKind::UINT,
         .section = SettingSection::HIDDEN,
         .label = "Performance",
-        .tooltip = "Stored and forwarded; no effect in NR 310.8.",
+        .tooltip = "Legacy NR creation option, forwarded as PerfQualityValue. Its effect on inference quality and speed is unverified.",
         .min = 1.0,
         .max = 6.0,
-        .flags = GREYED,
         .get = [](const Settings& s) { return static_cast<double>(s.performance); },
         .set = [](Settings& s, double v) { s.performance = static_cast<uint32_t>(v); },
     },
@@ -1107,7 +1495,6 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .max = 60.0,
         .get = [](const Settings& s) { return static_cast<double>(s.grace_seconds); },
         .set = [](Settings& s, double v) { s.grace_seconds = static_cast<float>(v); },
-        .slider_format = GRACE_SLIDER_FORMAT,
     },
     {
         .key = "BudgetMarginMB",
@@ -1340,6 +1727,33 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .set = [](Settings& s, double v) { s.foreign_nr = FromIndex<ForeignNrMode>(v); },
     },
     {
+        .key = "OverrideNativeNrParameters",
+        .kind = SettingKind::BOOL,
+        .section = SettingSection::ADVANCED,
+        .label = "Use panel controls for the game's DLSS-NR",
+        .tooltip = "Overrides the game's DLSS-NR Style, Intensity, Local Tone, Local Structure, Skin Structure and Auto Mask without an extra NR pass. When native DLSS-NR is inactive, Uplift NR follows Source. Mutually exclusive with After and Replace.",
+        .get = [](const Settings& s) { return Flag(s.native_nr_mode == NativeNrMode::PARAMETERS); },
+        .set = [](Settings& s, double v) { SetNativeNrMode(s, NativeNrMode::PARAMETERS, v); },
+    },
+    {
+        .key = "UpliftAfterNativeNr",
+        .kind = SettingKind::BOOL,
+        .section = SettingSection::ADVANCED,
+        .label = "Run Uplift NR after the game's DLSS-NR",
+        .tooltip = "Runs Uplift NR on the same tracked D3D12 command list after successful native DLSS-NR evaluation. Does not require DLSS Frame Generation. When native DLSS-NR is inactive, Uplift NR follows Source.",
+        .get = [](const Settings& s) { return Flag(s.native_nr_mode == NativeNrMode::AFTER); },
+        .set = [](Settings& s, double v) { SetNativeNrMode(s, NativeNrMode::AFTER, v); },
+    },
+    {
+        .key = "ReplaceNativeNr",
+        .kind = SettingKind::BOOL,
+        .section = SettingSection::ADVANCED,
+        .label = "Replace the game's DLSS-NR with Uplift NR",
+        .tooltip = "At the native DLSS-NR evaluate hook, read the game's Color and write its Output, including separate resources with matching active extents. Forwards the game's Depth, Motion, Control Mask, UI inputs and UI correction. Supports Custom resolution, foveated edges and upsampling; failed auxiliary remaps bind null and missing remapped HUD inputs disable UI correction. Skips the native call only after Uplift succeeds; otherwise native NR runs normally, without retrying at Present. When native DLSS-NR is disabled, Uplift NR follows Source.",
+        .get = [](const Settings& s) { return Flag(s.native_nr_mode == NativeNrMode::REPLACE); },
+        .set = [](Settings& s, double v) { SetNativeNrMode(s, NativeNrMode::REPLACE, v); },
+    },
+    {
         // Native by default, the private Direct3D 12 device as the fallback and as a choice. Uplift's helper process
         // after both, and as a choice.
         .key = "VulkanNr",
@@ -1479,6 +1893,17 @@ void PassSet(Settings& s, double v) {
   }
 }
 
+// Pass n's own network preset, mapped the same way as the main row.
+template <size_t Index>
+double PassPresetGet(const Settings& s) {
+  return NetworkPresetIndex(s.passes[Index].preset);
+}
+
+template <size_t Index>
+void PassPresetSet(Settings& s, double v) {
+  s.passes[Index].preset = NetworkPresetValue(v);
+}
+
 constexpr size_t PASS_ROW_COUNT = 11u;
 constexpr size_t LATER_PASS_COUNT = MAX_PASSES - 1u;
 
@@ -1549,6 +1974,7 @@ std::array<SettingDescriptor, PASS_ROW_COUNT> PassRows() {
           .min = 0.0,
           .max = 10.0,
           .ui_max = 1.0,
+          .flags = SLIDER_RANGE_ONLY,
           .get = &PassGet<Index, &PassSettings::intensity>,
           .set = &PassSet<Index, &PassSettings::intensity>,
           .pass = PASS,
@@ -1560,7 +1986,6 @@ std::array<SettingDescriptor, PASS_ROW_COUNT> PassRows() {
           .label = "Style",
           .tooltip = "This pass's processing style A/B/C (0/1/2), separate from the network preset. A change restarts its history.",
           .choices = MODELS,
-          .flags = RESTARTS_HISTORY,
           .get = &PassGet<Index, &PassSettings::style>,
           .set = &PassSet<Index, &PassSettings::style>,
           .pass = PASS,
@@ -1572,8 +1997,9 @@ std::array<SettingDescriptor, PASS_ROW_COUNT> PassRows() {
           .label = "Local tone",
           .tooltip = "Local contrast this pass adds. A change restarts its history.",
           .min = 0.0,
-          .max = 1.0,
-          .flags = RESTARTS_HISTORY,
+          .max = 10.0,
+          .ui_max = 2.0,
+          .flags = SLIDER_RANGE_ONLY | COALESCE_DRAG,
           .get = &PassGet<Index, &PassSettings::local_tone>,
           .set = &PassSet<Index, &PassSettings::local_tone>,
           .pass = PASS,
@@ -1585,8 +2011,9 @@ std::array<SettingDescriptor, PASS_ROW_COUNT> PassRows() {
           .label = "Structure",
           .tooltip = "Fine structure this pass adds. A change restarts its history.",
           .min = 0.0,
-          .max = 1.0,
-          .flags = RESTARTS_HISTORY,
+          .max = 10.0,
+          .ui_max = 2.0,
+          .flags = SLIDER_RANGE_ONLY | COALESCE_DRAG,
           .get = &PassGet<Index, &PassSettings::local_structure>,
           .set = &PassSet<Index, &PassSettings::local_structure>,
           .pass = PASS,
@@ -1598,9 +2025,10 @@ std::array<SettingDescriptor, PASS_ROW_COUNT> PassRows() {
           .label = "Skin structure",
           .tooltip = "Structure on skin for this pass; -1 follows its Structure. A change restarts its history.",
           .min = 0.0,
-          .max = 1.0,
+          .max = 10.0,
           .special = static_cast<double>(SKIN_SAME_AS_STRUCTURE),
-          .flags = RESTARTS_HISTORY,
+          .ui_max = 2.0,
+          .flags = SLIDER_RANGE_ONLY | COALESCE_DRAG,
           .get = &PassGet<Index, &PassSettings::skin_structure>,
           .set = &PassSet<Index, &PassSettings::skin_structure>,
           .pass = PASS,
@@ -1611,7 +2039,6 @@ std::array<SettingDescriptor, PASS_ROW_COUNT> PassRows() {
           .section = SettingSection::PASSES,
           .label = "Character mask",
           .tooltip = "This pass protects characters with NR's own mask. A change restarts its history.",
-          .flags = RESTARTS_HISTORY,
           .get = &PassGet<Index, &PassSettings::auto_mask>,
           .set = &PassSet<Index, &PassSettings::auto_mask>,
           .pass = PASS,
@@ -1641,7 +2068,7 @@ std::array<SettingDescriptor, PASS_ROW_COUNT> PassRows() {
           .pass = PASS,
       },
       {
-          // Split chain: written and shown whether or not the pass follows pass 1, and kept by the Defaults view.
+          // Split chain: written and shown whether or not the pass follows pass 1.
           .key = key(9),
           .kind = SettingKind::CHOICE,
           .section = SettingSection::PASSES,
@@ -1658,11 +2085,11 @@ std::array<SettingDescriptor, PASS_ROW_COUNT> PassRows() {
           .kind = SettingKind::CHOICE,
           .section = SettingSection::PASSES,
           .label = "Network preset",
-          .tooltip = "Which NR network this pass runs. Same as pass 1 uses the Setup network.",
+          .tooltip = "Which NR network this pass runs. \"Same as pass 1\" uses pass 1's network. The FP8 models use NVIDIA's own FP8 kernels with our weights (RTX 40/50).",
           .choices = PASS_NETWORKS,
-          .flags = PASS_SWITCH | NETWORK_PRESET | RESTARTS_HISTORY,
-          .get = &PassGet<Index, &PassSettings::preset>,
-          .set = &PassSet<Index, &PassSettings::preset>,
+          .flags = PASS_SWITCH | NETWORK_PRESET,
+          .get = &PassPresetGet<Index>,
+          .set = &PassPresetSet<Index>,
           .pass = PASS,
       },
   });
@@ -1732,22 +2159,20 @@ void ResetSection(Settings* settings, SettingSection section) {
 }
 
 bool InDefaultsView(const SettingDescriptor& descriptor) {
-  if (descriptor.key == "PassCount") return true;  // The built-in look still previews its single pass.
+  if (descriptor.key == "PassCount") return true;
   if ((descriptor.flags & (setting_flags::PASS_STAGE | setting_flags::NETWORK_PRESET)) != 0u) return false;
   switch (descriptor.section) {
     case SettingSection::LOOK:
     case SettingSection::RESULT:
     case SettingSection::LIMITS:
     case SettingSection::PASSES: return true;
-    default:                     return false;
+    default: return false;
   }
 }
 
 Settings DefaultsView(Settings mine) {
   for (const SettingDescriptor& descriptor : SettingsSchema()) {
-    if (InDefaultsView(descriptor)) {
-      ResetSetting(&mine, descriptor);
-    }
+    if (InDefaultsView(descriptor)) ResetSetting(&mine, descriptor);
   }
   return mine;
 }
@@ -1768,7 +2193,9 @@ std::string FormatSettingValue(const SettingDescriptor& descriptor, const Settin
   const double value = descriptor.get(settings);
   switch (descriptor.kind) {
     case SettingKind::BOOL:   return (value != 0.0 ? "on" : "off");
-    case SettingKind::UINT:   return std::format("{}", static_cast<uint32_t>(value));
+    case SettingKind::UINT:
+      return (IntPercentSetting(descriptor.key) ? std::format("{} %", static_cast<uint32_t>(value))
+                                                : std::format("{}", static_cast<uint32_t>(value)));
     case SettingKind::KEY:    return (value == 0.0 ? std::string("none") : std::format("key {:#04x}", static_cast<uint32_t>(value)));
     case SettingKind::CHOICE: {
       const auto index = static_cast<size_t>(value);
@@ -1778,15 +2205,19 @@ std::string FormatSettingValue(const SettingDescriptor& descriptor, const Settin
       if (descriptor.special.has_value() && value == *descriptor.special) {
         return (value < 0.0 ? std::string("same as Structure") : std::string("automatic"));
       }
-      if (descriptor.key == "AutoExposureBlend") return std::format("{:.0f} %", value * 100.0);  // stored 0..1
+      if (FloatPercentSetting(descriptor.key)) return std::format("{:.0f} %", value);
+      if (descriptor.key == "AutoExposureBlend") return std::format("{:.0f} %", value * 100.0);  // 2026-10-09: stored 0..1
       return std::format("{:.2f}", value);
     case SettingKind::TEXT: break;
   }
   return {};
 }
 
-bool RowHidden(const SettingDescriptor& descriptor, const Settings& settings) {
-  return descriptor.hidden != nullptr && descriptor.hidden(settings);
+bool ExposureRowHidden(const SettingDescriptor& descriptor, const Settings& settings) {
+  if (descriptor.key == "ExposureAdapt") return ExposureAdaptationHidden(settings);
+  if (descriptor.key == "AdaptBrighterStops" || descriptor.key == "AdaptDarkerStops") return ExposureRatesHidden(settings);
+  if (descriptor.key == "AutoExposureBlend") return AutoExposureBlendHidden(settings);
+  return false;
 }
 
 bool DiffuseWhiteInExposureGroup(const Settings& settings) {
@@ -1795,8 +2226,7 @@ bool DiffuseWhiteInExposureGroup(const Settings& settings) {
 
 double DescriptorMax(const SettingDescriptor& descriptor) {
   if (descriptor.kind == SettingKind::CHOICE) return static_cast<double>(descriptor.choices.size()) - 1.0;
-  // A value typed with Ctrl+click may go past the slider's end, up to ten times it (or `max` when that is higher already, as
-  // Intensity's 10), except where the slider's range is the meaning (SLIDER_RANGE_ONLY). The radii only pick pyramid levels, clamped to those that exist.
+  // A value typed with Ctrl+click may go past the slider's end, up to ten times it or `max`, except for SLIDER_RANGE_ONLY.
   if (descriptor.kind == SettingKind::FLOAT && (descriptor.flags & setting_flags::SLIDER_RANGE_ONLY) == 0u && SliderMax(descriptor) > 0.0) {
     return std::max(descriptor.max, TYPED_PAST_SLIDER * SliderMax(descriptor));
   }

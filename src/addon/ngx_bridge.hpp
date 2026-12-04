@@ -11,6 +11,9 @@
 #include <string>
 #include <string_view>
 
+#include "addon/dlss_ratio.hpp"
+#include "addon/fg_preset.hpp"
+#include "addon/dlss_swap.hpp"
 #include "addon/fg_input.hpp"
 #include "addon/reshade_version.hpp"
 #include "ngx_hooks/dlss_capture.hpp"
@@ -18,17 +21,27 @@
 #include "ngx_hooks/feature_registry.hpp"
 #include "ngx_hooks/hook_installer.hpp"
 #include "nr/types.hpp"
+#include "sources/nr_pipeline.hpp"
 #include "ui/settings.hpp"
 
 namespace uplift::addon {
 
 // What the add-on supplies to the NGX observer; unit tests supply a fake. Every method is called on a
-// game thread, after (or, for Overrides, before) the original NGX call, never across it.
+// game thread, after the original NGX call, never across it.
 class NgxRouting {
  public:
   virtual ~NgxRouting() = default;
-  // The DLSS-SR overrides to apply to a SuperSampling create now.
-  [[nodiscard]] virtual ngx_hooks::SrOverrides Overrides() = 0;
+  // The panel's DLSSPreset<Mode> choices (the live preset swap's target, addon/dlss_swap.hpp): one
+  // J-M render preset per mode, 0 where the panel says Game. The add-on's lock is taken and released
+  // inside; never called under another lock of the add-on's.
+  [[nodiscard]] virtual ngx_hooks::SrOverrides DlssPresetOverrides() = 0;
+  // The panel's RayReconstructionPreset<Mode> choices, same shape as the SR ones above.
+  [[nodiscard]] virtual ngx_hooks::SrOverrides RrPresetOverrides() = 0;
+  // Native DLSS-NR parameter-only mode is gated by Enabled and excludes extra Uplift NR.
+  [[nodiscard]] virtual std::optional<nr::Controls> NativeNrParameterOverrides() = 0;
+  // An enabled game NR call on a non-null list; true when replacement completed.
+  [[nodiscard]] virtual bool BeforeNativeNrEvaluate(ID3D12GraphicsCommandList* list, const ngx_hooks::DlssFrame& frame) = 0;
+  virtual void OnNativeNrEvaluate(const void* device, ID3D12GraphicsCommandList* list, const ngx_hooks::DlssFrame& frame) = 0;
   // The ReShade device a game list was created on (Uplift's identity data), or null when untracked.
   [[nodiscard]] virtual const void* DeviceOf(ID3D12GraphicsCommandList* list) = 0;
   // The primary swap chain's size on `device`, for the main-handle choice; empty before its first present.
@@ -91,22 +104,30 @@ class NgxRouting {
   virtual void LogFirstEvaluate(ngx_hooks::NgxApi /*api*/, ID3D12GraphicsCommandList* /*list*/, const ngx_hooks::DlssFrame& /*frame*/) {}
 };
 
-// The add-on's NgxObserver: the DLSS-SR overrides, the feature registry (frame generation and
-// foreign NR included), and the main handle's evaluates. Thread-safe.
+// The add-on's NgxObserver (v2 design §3.1, §3.5, §3.6, §3.19): the live DLSS preset swap, the feature
+// registry (frame generation and foreign NR included), and the main handle's evaluates. Thread-safe.
 class NgxBridge final : public ngx_hooks::NgxObserver {
  public:
   // `fg_input`: the add-on's record of the images its NR changed before frame generation (HUD-less, design §6); null in tests that
   // do not exercise it.
-  explicit NgxBridge(NgxRouting& routing, FgInput* fg_input = nullptr) : routing_(routing), fg_input_(fg_input) {}
+  explicit NgxBridge(NgxRouting& routing, FgInput* fg_input = nullptr) : routing_(routing), swap_(routing), fg_input_(fg_input) {}
 
-  void BeforeCreate(ngx_hooks::CreateCall* call) override;
+  void BeforeCreate(ngx_hooks::CreateCall* call) override;  // also an early EnsureFgPresetHook install point
   void AfterCreate(const ngx_hooks::CreateCall& call, NVSDK_NGX_Handle* handle, NVSDK_NGX_Result result) override;
   void BeforeEvaluate(ngx_hooks::EvaluateCall* call) override;
   void OnColorSwapRejected(ngx_hooks::NgxApi api, ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle) override;
   void AfterEvaluate(ngx_hooks::NgxApi api, ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle,
-                     const NVSDK_NGX_Parameter* parameters, NVSDK_NGX_Result result) override;
+                     const NVSDK_NGX_Parameter* parameters, NVSDK_NGX_Result result, bool original_ran) override;
   void BeforeRelease(NVSDK_NGX_Handle* handle) override;
   void BeforeCoreShutdown(ngx_hooks::NgxApi api, void* device, const void* caller) override;
+  // The render scale override's plant point (addon/dlss_ratio.hpp): the core's cached DLSS capability
+  // block, seen once per copy in practice.
+  void AfterCapabilityParameters(ngx_hooks::NgxApi api, NVSDK_NGX_Parameter* parameters) override {
+    PlantDlssRatio(api, parameters);
+    // The FG provider reads its preset's driver setting once, at its first create, which can precede
+    // the first present (and so the add-on's own Poll): the earliest NGX-level signals install it.
+    EnsureFgPresetHook();
+  }
 
   void LogD3D12Diagnostics(std::chrono::steady_clock::time_point now);
 
@@ -144,9 +165,18 @@ class NgxBridge final : public ngx_hooks::NgxObserver {
   void NoteForeignD3D12Dlss() { foreign_d3d12_.store(true, std::memory_order_relaxed); }
   [[nodiscard]] bool ForeignD3D12Dlss() const { return foreign_d3d12_.load(std::memory_order_relaxed); }
 
+  // The panel's DLSSPreset<Mode> choices are (or are not) set: the gate the live preset swap's
+  // BeforeEvaluate reads before it costs anything. Pushed by the add-on at init and on every
+  // SaveAndApply.
+  void NoteDlssPresetChoices(bool any) { swap_.SetDesired(any); }
+  // The panel's per-mode render scales (addon/dlss_ratio.hpp), read lock-free by the planted callback.
+  void NoteDlssRenderScales(const std::array<uint32_t, 6>& scales_percent) { SetDlssRenderScales(scales_percent); }
+
  private:
   // HUD-less: what DLSS-G's evaluate does with DLSSG.HUDLess (design §6). Asked before the Before-upscaling gate.
   void DecideHudless(ngx_hooks::EvaluateCall* call);
+  // Read-only first-pass probe for a game-owned DLSS-NR evaluate. It records the DLSSNR contract
+  // before the runtime consumes it; it does not rewrite parameters or alter the game's result.
   // The device of a hooked call's list, through the API's own routing (a VkCommandBuffer never reaches a Direct3D 12 lookup, nor a Direct3D 11 context a
   // Direct3D 12 or Vulkan one).
   [[nodiscard]] const void* DeviceOf(ngx_hooks::NgxApi api, ID3D12GraphicsCommandList* list) const;
@@ -176,6 +206,7 @@ class NgxBridge final : public ngx_hooks::NgxObserver {
 
   NgxRouting& routing_;
   ngx_hooks::FeatureRegistry registry_;
+  DlssSwap swap_;  // the live DLSS preset switch (addon/dlss_swap.hpp); runs on the main handle only
   std::atomic<bool> pre_sr_{false};
   FgInput* const fg_input_ = nullptr;
   std::atomic<bool> hide_hudless_{true};

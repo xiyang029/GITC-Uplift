@@ -1,12 +1,23 @@
 # Third-party notices
 
+The original GITC Uplift MIT copyright and permission notice is in `LICENSE`.
+Third-party components retain their respective licence notices below.
+
+## NVFP4 4-bit NR kernels (GPL-3.0) — from OptiScaler by wilsjo2
+The four-bit NR implementation in `src/nvfp4/` (the NvAPI CUDA-on-D3D12 Model A replacement and its
+weight loader) and the hook in `src/addon/nvfp4_hook.cpp` derive from the NVFP4 work in OptiScaler
+v0.9.0 (https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass). That work is licensed under the
+GNU General Public License v3.0. Its full licence is retained in `LICENSES/NVFP4-GPL-3.0.txt`.
+The trained weight files are not committed: the user supplies them in
+`gitc-uplift.addon64`'s directory under `nvfp4/`. Source: https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass
+
 ## openNR (MIT) — Copyright (c) 2026 Carlos Lopez Jr.
 Snippet loading, caller-identity spoof and NGX parameter-provider logic in `src/nr/snippet.cpp`
 and `src/nr/pe_imports.cpp` are derived from `benchmarks/native/include/neural_rendering_direct.hpp`.
 Source: https://github.com/clshortfuse/openNR
 
 ## RenoDX (MIT) — Copyright (c) 2025 Carlos Lopez Jr.
-The luminance Neutwo tonemapper (`src/color/reference.cpp`, `shaders/color_common.hlsli`) and the
+The luminance Neutwo tonemapper (`shaders/color_common.hlsli`) and the
 UpgradeToneMap-style restore semantics derive from RenoDX. The DLSS-SR override mapping follows the NGX SDK header,
 not RenoDX.
 Source: https://github.com/clshortfuse/renodx
@@ -17,22 +28,48 @@ under the NVIDIA RTX SDKs license. Not redistributed by this repository or its r
 headers are fetched; no NVIDIA library or binary is linked, committed or redistributed. NVIDIA's DLSS-NR
 runtime (`nvngx_dlssnr.dll`) is supplied by the user and loaded at run time.
 
+## Intel XeSS Frame Generation program data — Intel Corporation's work, under Intel's XeSS SDK licence
+The XMX mode (`src/xmx/`) runs Intel's XeSS Frame Generation multi-frame model inside DLSS-G's
+`EvaluateFeature`. It embeds compute shader programs (DXIL) that run that model on non-Intel GPUs:
+46 of the 54 are derived from programs in Intel's XeSS SDK (`libxess_fg.dll`) and were modified by
+MFG Unlocker; the others are MFG Unlocker's own. Seven replacement shaders shipped here are
+MFG Unlocker's own HLSL (`src/xmx/vendor/port/*.hlsl`), compiled by this build.
+
+These programs remain subject to Intel's licence terms for the XeSS SDK.
+They are never committed: `tools/fetch_deps.cmd` downloads the pinned
+MFG Unlocker ASI into `third_party/_deps/mfgunlocker/` (ignored by git), and
+`tools/prepare_xemfg_inputs.py` reads the programs out of its RCDATA section at build time, verifying
+the ASI's SHA-256 and every program against the pinned manifest. Do not redistribute `gitc-uplift.addon64`.
+
+No Intel XeSS SDK binary, model weights or tensors are included. The mode uses the `libxess_fg.dll`
+and `libxell.dll` the user supplies beside the add-on. Intel and XeSS are trademarks of Intel
+Corporation or its subsidiaries.
+Source: https://github.com/dashdogy/MFG-Unlocker (v1.6.0, ASI SHA-256 `161b9e12…`), derived from
+https://github.com/intel/xess
+
+## Intel XeSS SDK headers
+Fetched at build time from https://github.com/intel/xess at tag v3.0.2 into `third_party/_deps/xess/`
+under Intel's XeSS SDK licence; sparse-checkout of `inc/` only. Headers only: no XeSS library or
+binary is linked, committed or redistributed by this repository. The headers are used solely to name
+the XeFG/XeLL types the XMX generator drives.
+
 ## ReShade add-on API headers (BSD-3-Clause) — Copyright (C) 2014 Patrick Mours
-`include/` of https://github.com/crosire/reshade at tag v6.0.0, fetched into `third_party/_deps/reshade/` at build
+`include/` of https://github.com/crosire/reshade at tag v6.8.0, fetched into `third_party/_deps/reshade/` at build
 time. The API is header-only, so its inline code is compiled into `gitc-uplift.addon64` and `gitc-uplift.addon32`. Not redistributed as source.
 
 ## Dear ImGui (MIT) — Copyright (c) 2014-2023 Omar Cornut
-`imgui.h` and the `imconfig.h` it includes, at the revision ReShade v6.0.0 pins, sparse-fetched into
-`third_party/_deps/imgui/` (`LICENSE.txt` fetched alongside, for this notice). Uplift compiles no ImGui source:
-every ImGui call goes through the function table ReShade exports. Source: https://github.com/ocornut/imgui
+`imgui.h` and the `imconfig.h` it includes, at the revision ReShade v6.8.0 pins, sparse-fetched into
+`third_party/_deps/imgui/` (`LICENSE.txt` fetched alongside, for this notice). The private panel compiles
+the pinned ImGui sources into `uplift_panel`; the ReShade host integration uses ReShade's exported
+function table. Source: https://github.com/ocornut/imgui
 
 ## OkLab (MIT) — Copyright (c) 2020 Björn Ottosson
-The linear sRGB ↔ OkLab matrices in `src/color/reference.cpp` and `shaders/color_common.hlsli`.
+The linear sRGB ↔ OkLab matrices in `shaders/color_common.hlsli`.
 Source: https://bottosson.github.io/posts/oklab/
 
 ## MinHook (BSD-2-Clause) — Copyright (C) 2009-2017 Tsuda Kageyu; Hacker Disassembler Engine 32/64 C — Copyright (c) 2008-2009 Vyacheslav Patkov
 `include/` and `src/` of https://github.com/TsudaKageyu/minhook at commit 8fda4f5481fed5797dc2651cd91e238e9b3928c6 (the
-commit ReShade v6.0.0's `deps/minhook` submodule records), fetched into `third_party/_deps/minhook/` at build time and
+commit ReShade v6.8.0's `deps/minhook` submodule records), fetched into `third_party/_deps/minhook/` at build time and
 compiled into `gitc-uplift.addon64` and `gitc-uplift.addon32`. Its licence, reproduced in full:
 
 ```text

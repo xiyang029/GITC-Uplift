@@ -2,6 +2,8 @@
 
 #include "nr/keys.hpp"
 #include "nr/log.hpp"
+#include "nvfp4/NrEvaluation.h"
+#include "nvfp4/NrNvfp4.h"
 
 namespace uplift::nr {
 namespace {
@@ -29,6 +31,16 @@ Feature::~Feature() {
 
 NVSDK_NGX_Result Feature::Create(ID3D12GraphicsCommandList* list, const CreateInfo& info) {
   if (handle_ != nullptr || list == nullptr || info.capacity.Empty()) return NVSDK_NGX_Result_FAIL_InvalidParameter;
+  // An FP8 pass needs its weight records before its NGX carrier feature exists. Otherwise a missing set is only
+  // discovered at evaluation, after a feature has already been created and history has started.
+  if (DlssNr::Nvfp4::IsFp8(info.preset)) {
+    const std::string problem = DlssNr::Nvfp4::Fp8SetupProblem(info.preset);
+    if (!problem.empty()) {
+      DlssNr::Nvfp4::Refuse(problem.c_str());
+      Logf(LogLevel::ERR, "NR feature creation refused for FP8 preset {}: {}", info.preset, problem);
+      return NVSDK_NGX_Result_FAIL_PlatformError;
+    }
+  }
   if (parameters_ == nullptr) {
     parameters_ = snippet_.AllocateParameters();
   }
@@ -37,7 +49,9 @@ NVSDK_NGX_Result Feature::Create(ID3D12GraphicsCommandList* list, const CreateIn
   parameters_->Set(keys::VISIBILITY_NODE_MASK, 1u);
   parameters_->Set(keys::WIDTH, info.capacity.width);
   parameters_->Set(keys::HEIGHT, info.capacity.height);
-  parameters_->Set(keys::PRESET, info.preset);
+  requested_preset_ = info.preset;
+  // Custom weights use runtime preset 1 (Model A), whose launches they replace one by one.
+  parameters_->Set(keys::PRESET, DlssNr::Nvfp4::RuntimePreset(info.preset));
   parameters_->Set(keys::SCALING_RATIO, 1.f);
   parameters_->Set(keys::PERF_QUALITY_VALUE, static_cast<int>(info.performance) - 1);
   const NVSDK_NGX_Result result = snippet_.CreateFeature(list, parameters_, &handle_, &network_);
@@ -71,16 +85,17 @@ NVSDK_NGX_Result Feature::Evaluate(ID3D12GraphicsCommandList* list, const Evalua
   SetResource(parameters_, keys::COLOR, {inputs.color, {}});
   SetResource(parameters_, keys::OUTPUT, {inputs.output, {}});
   SetResource(parameters_, keys::MVEC, inputs.motion);
+  SetResource(parameters_, keys::DEPTH, inputs.depth);
   SetResource(parameters_, keys::CONTROL_MASK, inputs.control_mask);
   SetResource(parameters_, keys::BACKBUFFER, inputs.backbuffer);
   SetResource(parameters_, keys::UI, inputs.ui);
   SetResource(parameters_, keys::UI_ALPHA, inputs.ui_alpha);
+  SetResource(parameters_, keys::BIDIRECTIONAL_DISTORTION_FIELD, {nullptr, {}});
   parameters_->Set(keys::MVEC_SCALE_X, inputs.motion_scale_x);
   parameters_->Set(keys::MVEC_SCALE_Y, inputs.motion_scale_y);
   parameters_->Set(keys::INTENSITY, controls.intensity);
   parameters_->Set(keys::LOCAL_TONE, controls.local_tone);
   parameters_->Set(keys::LOCAL_STRUCTURE, controls.local_structure);
-  parameters_->Set(keys::GLOBAL_TONE, controls.global_tone);
   parameters_->Set(keys::USE_AUTO_MASK, controls.auto_mask ? 1 : 0);
   parameters_->Set(keys::MASK_BLEND_MODE, controls.mask_blend_mode);
   parameters_->Set(keys::SKIN_STRUCTURE, controls.skin_structure);
@@ -89,19 +104,36 @@ NVSDK_NGX_Result Feature::Evaluate(ID3D12GraphicsCommandList* list, const Evalua
   parameters_->Set(keys::ENABLED, inputs.bypass ? 0 : 1);
   parameters_->Set(keys::UI_CORRECTION, inputs.ui_correction ? 1 : 0);
   parameters_->Set(keys::DEPTH_INVERTED, inputs.depth_inverted);
-  const NVSDK_NGX_Result result = snippet_.EvaluateFeature(list, handle_, parameters_);
+  // Bracket each evaluation so the NvAPI layers can verify the requested model ran.
+  nvfp4::EvaluationScope evaluation(list, DlssNr::Nvfp4::IsNvfp4(requested_preset_));
+  const bool ready = DlssNr::Nvfp4::BeginEvaluation(requested_preset_, list);
+  if (!ready) evaluation.Reject("the selected NR model is unavailable");
+  const NVSDK_NGX_Result result = ready ? snippet_.EvaluateFeature(list, handle_, parameters_)
+                                       : NVSDK_NGX_Result_FAIL_PlatformError;
+  if (ready && DlssNr::Nvfp4::IsNvfp4(requested_preset_) && NVSDK_NGX_FAILED(result))
+    evaluation.Reject("NVIDIA NR evaluation failed");
+  DlssNr::Nvfp4::EndEvaluation(list);
+  const bool rejected = DlssNr::Nvfp4::IsNvfp4(requested_preset_) && !DlssNr::Nvfp4::OursRan(true);
+  if (rejected || evaluation.failed) {
+    if (evaluation.failed && !rejected && !evaluation.failure.empty()) DlssNr::Nvfp4::Refuse(evaluation.failure.c_str());
+    // Use the session failure path rather than showing the runtime model as a fallback.
+    Logf(LogLevel::ERR, "NR model {} did not run as requested ({}); refusing this pass, no fallback",
+         requested_preset_, DlssNr::Nvfp4::Problem());
+    return NVSDK_NGX_Result_FAIL_PlatformError;
+  }
   if (NVSDK_NGX_SUCCEED(result)) {
     has_evaluation_ = true;
     const bool enabled = !inputs.bypass && controls.intensity > 0.f;
-    if (enabled && (enabled_evaluations_ == 0u || !last_enabled_ || last_style_ != controls.style || last_mask_mode_ != controls.mask_blend_mode)) {
-      Logf(LogLevel::INFO, "NR diagnostic: enabled D3D12 evaluation recorded (NGX {:#010x}, handle {}, style {}, mask mode {}, intensity {}, character mask {}, motion {}, native control mask {}); runtime network: {}",
-           static_cast<uint32_t>(result), static_cast<const void*>(handle_), controls.style, controls.mask_blend_mode, controls.intensity,
-           controls.auto_mask, inputs.motion.resource != nullptr, inputs.control_mask.resource != nullptr,
+    if (enabled && (enabled_evaluations_ == 0u || !last_enabled_ || last_style_ != controls.style || last_auto_mask_ != controls.auto_mask || last_mask_mode_ != controls.mask_blend_mode)) {
+      Logf(LogLevel::INFO, "NR diagnostic: enabled D3D12 evaluation recorded (NGX {:#010x}, handle {}, style {}, intensity {}, character mask {}, mask mode {}, motion {}, native control mask {}); runtime network: {}",
+           static_cast<uint32_t>(result), static_cast<const void*>(handle_), controls.style, controls.intensity,
+           controls.auto_mask, controls.mask_blend_mode, inputs.motion.resource != nullptr, inputs.control_mask.resource != nullptr,
            network_.empty() ? std::string_view("unconfirmed") : std::string_view(network_));
     }
     if (enabled) ++enabled_evaluations_;
     last_enabled_ = enabled;
     last_style_ = controls.style;
+    last_auto_mask_ = controls.auto_mask;
     last_mask_mode_ = controls.mask_blend_mode;
   }
   return result;

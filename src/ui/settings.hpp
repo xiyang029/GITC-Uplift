@@ -17,6 +17,10 @@
 
 namespace uplift::ui {
 
+constexpr bool HotkeyInUse(uint32_t key, uint32_t other_key, uint32_t third_key) {
+  return key != 0u && (key == other_key || key == third_key);
+}
+
 using nr::MAX_PASSES;
 
 inline constexpr char CONFIG_SECTION[] = "Uplift";
@@ -86,7 +90,7 @@ enum class DlssQualityOverride : uint32_t {
   DLAA = 6u,
 };
 
-// GAME keeps the game's preset; J..M are DLSS render presets 10..13.
+// GAME keeps the game's preset; J..M are DLSS render presets 10..13 (spec §10).
 enum class DlssPresetOverride : uint32_t {
   GAME = 0u,
   J = 1u,
@@ -106,13 +110,52 @@ enum class DlssPresetMode : uint32_t {
   COUNT = 6u,
 };
 
+// The Ray Reconstruction render preset (2026-10-25): D is the transformer, E the latest transformer
+// (required for the DoF guide), F the RR2 default; A-C are retired. Values are the wire values.
+enum class RrPresetOverride : uint32_t {
+  GAME = 0u,
+  D = 1u,
+  E = 2u,
+  F = 3u,
+};
+
+// The DLSS-FG model preset (2026-10-25, addon/fg_preset.hpp): A/B/C are the provider's model presets,
+// read from a driver setting at its first feature create; Game keeps the game's/driver's own.
+enum class FgPresetOverride : uint32_t {
+  GAME = 0u,
+  A = 1u,
+  B = 2u,
+  C = 3u,
+};
+
+// The FG frame multiplier (2026-10-25, addon/sl_fg_hooks.hpp): forced through the game's
+// slDLSSGSetOptions on Streamline games, live at the next enabled call. Game keeps the game's own.
+enum class FgMultiplierOverride : uint32_t {
+  GAME = 0u,
+  X2 = 1u,
+  X3 = 2u,
+  X4 = 3u,
+  X5 = 4u,
+  X6 = 5u,
+};
+
+// The Reflex mode (2026-10-25, addon/reflex_override.hpp): rewritten into the game's
+// NvAPI_D3D_SetSleepMode calls. Game keeps the game's/driver's own.
+enum class ReflexOverride : uint32_t {
+  GAME = 0u,
+  ON = 1u,
+  BOOST = 2u,
+  OFF = 3u,
+};
+
 enum class AutoExposureOverride : uint32_t {
   GAME = 0u,
   OFF = 1u,
   ON = 2u,
 };
 
-// DLSSNR.DepthInverted: GAME forwards DLSS's DepthInverted create flag (no effect in NR 310.8, tools/nrspike's e8).
+// DLSSNR.DepthInverted: GAME follows native NR's evaluate flag, falling back to DLSS's DepthInverted create flag.
+// No effect in NR 310.8 (tools/nrspike's e8).
 enum class DepthDirection : uint32_t {
   GAME = 0u,
   NORMAL = 1u,
@@ -130,6 +173,18 @@ enum class NgxHooksMode : uint32_t {
   OFF = 1u,  // safe mode, from the next game start: only the Present path exists
 };
 
+// One internal mode; the INI still exposes three mutually exclusive boolean keys.
+enum class NativeNrMode : uint8_t {
+  OFF,
+  PARAMETERS,  // drive the game's own NR handle with Uplift's controls
+  AFTER,       // run Uplift immediately after the game-owned NR evaluate
+  REPLACE,     // run Uplift at the native NR call site and skip it on success
+};
+
+[[nodiscard]] constexpr bool UsesNativeNrRouting(NativeNrMode mode) {
+  return mode != NativeNrMode::OFF;
+}
+
 enum class ForeignNrMode : uint32_t {
   YIELD = 0u,    // stand down while another NR producer runs
   OBSERVE = 1u,  // keep running, and log it
@@ -144,15 +199,12 @@ enum class VulkanNrMode : uint32_t {
   HELPER = 2u,
 };
 
-// Auto binds an effect's UPLIFT_MASK, when one runs.
-enum class MaskMode : uint32_t {
-  AUTO = 0u,
-  OFF = 1u,
-};
+// Auto binds an enabled effect's UPLIFT_MASK; Off ignores it.
+enum class MaskMode : uint32_t { AUTO = 0u, OFF = 1u };
 
 // Forwards DLSSNR.UICorrection on the Present path only, when On.
 enum class UiCorrection : uint32_t {
-  AUTO = 0u,
+  // Keep the persisted IDs; legacy Auto (0) loads as Off.
   OFF = 1u,
   ON = 2u,
 };
@@ -161,13 +213,6 @@ enum class UiCorrection : uint32_t {
 enum class ExposureAdapt : uint32_t {
   OFF = 0u,
   SMOOTH = 1u,
-};
-
-// Pedestal removal remains unavailable in the panel pending in-game validation.
-enum class PedestalRemoval : uint32_t {
-  OFF = 0u,
-  AUTO = 1u,
-  ALWAYS = 2u,
 };
 
 enum class Language : uint32_t { ENGLISH = 0u, SIMPLIFIED_CHINESE = 1u };
@@ -199,15 +244,17 @@ struct PassSettings {
 // Every setting persisted in ReShade.ini [Uplift], with their defaults.
 // ui/settings_schema.cpp describes each field once; load, save, sanitising and the overlay read it.
 struct Settings {
-  Language language = Language::ENGLISH;
+  Language language = Language::SIMPLIFIED_CHINESE;
   bool enabled = false;
-  uint32_t enable_key = 0u;  // Win32 virtual-key code; 0 = no hotkey
+  uint32_t enable_key = 0x76u;                   // VK_F7: switches NR on and off; 0 = no hotkey
+  uint32_t panel_key = 0x2Du;                    // VK_INSERT: opens this panel; ReShade's own panel keeps Home
+  uint32_t reflex_fps_cap_key = 0u;               // unbound by default
   float intensity = 1.f;     // slider 0-1; typed values up to 10 pass through
   uint32_t style = 0u;       // 0-2 = Model A/B/C
   float local_structure = 1.f;
   float local_tone = 1.f;
   bool auto_mask = true;
-  float skin_structure = 1.f;  // SKIN_SAME_AS_STRUCTURE or 0-1
+  float skin_structure = 1.f;  // SKIN_SAME_AS_STRUCTURE or 0-2
   // Keep faces: pass 1 runs a second time with the Character mask on and Skin structure at `face_protection`; on characters only the part
   // of NR's change broader than `lighting_scale` (% of the image height) is kept from the user's own run.
   bool keep_faces = false;
@@ -220,10 +267,9 @@ struct Settings {
   float diffuse_white_nits = 0.f;  // 0 = automatic for the encoding, else 48-500
   float transfer_strength = 1.f;
   float color_strength = 1.f;
-  float global_tone = 1.f;    // forwarded; no effect in NR 310.8
   uint32_t preset = 1u;       // 310.9.16: 1 = legacy, 2 = small FP8; ignored by 310.8
-  uint32_t mask_blend_mode = 1u;
-  uint32_t performance = 3u;  // forwarded; no effect in NR 310.8
+  uint32_t mask_blend_mode = 1u;  // DLSSNR.MaskBlendMode, experimental values 0..3
+  uint32_t performance = 3u;      // hidden legacy creation option, forwarded as PerfQualityValue = value - 1
   float grace_seconds = 5.f;
   uint32_t budget_margin_mb = 0u;  // 0 = automatic: 512 MiB
   nr::VramCheck vram_check = nr::VramCheck::CAREFUL;
@@ -236,6 +282,29 @@ struct Settings {
   DlssQualityOverride dlss_quality_mode = DlssQualityOverride::GAME;
   std::array<DlssPresetOverride, static_cast<size_t>(DlssPresetMode::COUNT)> dlss_presets = {};
   AutoExposureOverride dlss_auto_exposure = AutoExposureOverride::GAME;
+  // The render scale override (2026-10-25, addon/dlss_ratio.hpp): each mode's render size as percent of
+  // the output, 100 = the game's choice. Applied at the game's next OptimalSettings query.
+  std::array<uint32_t, static_cast<size_t>(DlssPresetMode::COUNT)> dlss_render_scale {100u, 100u, 100u, 100u, 100u, 100u};
+  // The Ray Reconstruction render preset (the swap writes the RR keys for an RR feature). One choice
+  // for every mode: RR's default model does not vary by mode (all modes default to F/RR2).
+  RrPresetOverride rr_preset = RrPresetOverride::GAME;
+
+  // The DLSS-FG model preset (addon/fg_preset.hpp): applied through the driver-setting read filter.
+  FgPresetOverride fg_preset = FgPresetOverride::GAME;
+  // The FG multiplier and Dynamic MFG (addon/sl_fg_hooks.hpp) and the Reflex override
+  // (addon/reflex_override.hpp); each applies live on the game's next relevant call.
+  FgMultiplierOverride fg_multiplier = FgMultiplierOverride::GAME;
+  bool fg_hud_inputs_only = false;  // submit real backend Off, retaining the game's request/tags
+  bool dynamic_mfg = false;
+  uint32_t dynamic_mfg_target_fps = 0u;  // 0 = the display's refresh rate
+  // The XMX mode (src/xmx/): let XeFG's own context generate inside DLSS-G's EvaluateFeature,
+  // through the ported multi-frame model, while NGX keeps owning presentation. Off by default; the
+  // switch is live either way, and the core's own generation is never patched.
+  bool xmx_generator = false;
+  ReflexOverride reflex_mode = ReflexOverride::GAME;
+  bool reflex_fps_cap_enabled = true;  // preserve an existing nonzero cap when loading older configs
+  uint32_t reflex_fps_cap = 0u;  // 0 = no cap; an output-FPS cap submitted through Reflex
+  uint32_t EffectiveReflexFpsCap() const { return reflex_fps_cap_enabled ? reflex_fps_cap : 0u; }
   enum class FgPresent : uint8_t { OFF, AFTER, BEFORE };
   FgPresent fg_present = sizeof(void*) == 8 ? FgPresent::BEFORE : FgPresent::OFF;
   enum class FgMotion : uint8_t { SELECT, OFF, DLSS };
@@ -249,11 +318,27 @@ struct Settings {
   StateRestore state_restore = StateRestore::FULL;
   NgxHooksMode ngx_hooks = NgxHooksMode::AUTO;
   ForeignNrMode foreign_nr = ForeignNrMode::YIELD;
-  VulkanNrMode vulkan_nr = VulkanNrMode::NATIVE;
-  ResolutionMode resolution_mode = ResolutionMode::FULL;
-  float resolution_scale = 100.f;                         // Custom: % of the output, 25-100
+  NativeNrMode native_nr_mode = NativeNrMode::OFF;
+  VulkanNrMode vulkan_nr = VulkanNrMode::NATIVE;  // Plan 19
+  ResolutionMode resolution_mode = ResolutionMode::FULL;  // user ruling: Full by default
+  float resolution_scale = 100.f;                         // Custom: % of the output's width, 25-100
+  // Anamorphic (2026-10-29): Custom may scale the two axes apart, so a smaller width buys pixels the height
+  // keeps (0.65 x 0.85 costs what a uniform 0.74 does, with the vertical axis near native). Off by default:
+  // the height follows the width, which is every build before this one.
+  bool resolution_asymmetric = false;
+  float resolution_scale_y = 100.f;  // Custom: % of the output's height while resolution_asymmetric, 25-100
   color::Upsampling upsampling = color::Upsampling::EDGE_AWARE;
-  // Split chain: a later stage group's size (its first pass is not pass 1), keyed by stage; pass 1's group uses Resolution above. Before
+  // Foveated edge scaling (2026-10-21): NR's work grid keeps the centre of the output at full density and falls off toward the edges. The centre's width is a
+  // share of the output's width, its height and both fall-offs shares of the output's height (whole per cent, the UI's sliders); `edge` is the density the
+  // fall-off reaches (whole per cent, 25-100, where 100 is off). The two fall-offs are separate: the vertical one is the one a screen's aspect cuts short.
+  bool foveation = false;
+  uint32_t foveation_width = 55;     // % of the output's width
+  uint32_t foveation_height = 55;    // % of the output's height
+  uint32_t foveation_falloff_x = 28;  // left/right sides, % of the output's height
+  uint32_t foveation_falloff_y = 15;  // top/bottom sides, % of the output's height: short enough that the vertical ramp reaches the edge density
+  uint32_t foveation_edge_x = 50;  // density at the left/right edges
+  uint32_t foveation_edge_y = 50;  // density at the top/bottom edges
+  // Split chain (2026-10-10): a later stage group's size (its first pass is not pass 1), keyed by stage; pass 1's group uses Resolution above. Before
   // upscaling is always the first stage, so it has none.
   ResolutionMode resolution_mode_after_dlss = ResolutionMode::FULL;
   float resolution_scale_after_dlss = 100.f;
@@ -267,19 +352,17 @@ struct Settings {
   std::array<PassSettings, MAX_PASSES - 1u> passes = {};  // passes 2..10
   look::LookSettings look;                                // Shape result and its rows
   MaskMode mask = MaskMode::AUTO;
-  UiCorrection ui_correction = UiCorrection::AUTO;
-  color::InputExposure input_exposure = color::InputExposure::AUTO;  // Auto (the game's when it agrees with the meter)
-  color::AutoExposureMode auto_exposure_mode = color::AutoExposureMode::BLEND;  // how Auto uses a valid game exposure
-  float auto_exposure_blend = 0.8f;                                             // Blend's point, 0 the game's, 1 the meter's
+  UiCorrection ui_correction = UiCorrection::OFF;
+  color::InputExposure input_exposure = color::DEFAULT_INPUT_EXPOSURE;
+  float auto_exposure_blend = color::DEFAULT_AUTO_EXPOSURE_BLEND;  // 0 the game's, 1 the meter's
   ExposureAdapt exposure_adapt = ExposureAdapt::SMOOTH;
-  float adapt_brighter_stops = 2.f;
-  float adapt_darker_stops = 0.7f;
+  float adapt_brighter_stops = color::DEFAULT_ADAPT_BRIGHTER;
+  float adapt_darker_stops = color::DEFAULT_ADAPT_DARKER;
   float linear_unit_nits = 0.f;  // 0 = automatic
   color::Primaries source_primaries = color::Primaries::AUTO;
   color::NeuralTransfer neural_transfer = color::NeuralTransfer::BOUNDED_RATIO;
   float chroma_clamp = 0.f;
   bool near_black_guard = false;
-  PedestalRemoval pedestal_removal = PedestalRemoval::OFF;
   bool dlss_placement_blocked = false;       // hidden: the device-removal latch
   uint32_t config_version = CONFIG_VERSION;  // hidden: the version the loaded file declared
   bool auto_retry = true;                    // retry a failed session on the backoff
@@ -310,6 +393,12 @@ void SetSourcePick(Settings* settings, SourcePick pick, bool explicit_dlss = fal
 [[nodiscard]] MotionPick MotionPickOf(const Settings& settings);
 // Writes the toggle's MotionVectorSource. Any click rewrites a legacy MotionVectorSource::DLSS to Auto.
 void SetMotionPick(Settings* settings, MotionPick pick);
+
+// Whether Custom's two axes are apart on this frame: the switch only counts under Resolution = Custom, as
+// StageLayoutTarget reads it.
+[[nodiscard]] inline bool AsymmetricAxes(const Settings& settings) {
+  return settings.resolution_mode == ResolutionMode::CUSTOM && settings.resolution_asymmetric;
+}
 
 struct SessionOptions {
   bool enabled = false;
@@ -349,6 +438,7 @@ void MigrateSettings(Settings* settings);
 // code returns to its default.
 [[nodiscard]] Settings Sanitized(Settings settings);
 [[nodiscard]] nr::Controls ToControls(const Settings& settings);
+[[nodiscard]] std::optional<nr::Controls> NativeNrParameterOverrides(const Settings& settings);
 [[nodiscard]] SessionOptions ToSessionOptions(const Settings& settings);
 
 // Re-reads `Enabled` at most once per period, so a tool that writes [Uplift] Enabled through

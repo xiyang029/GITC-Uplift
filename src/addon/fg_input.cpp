@@ -22,7 +22,7 @@ constexpr std::string_view REASONS[] = {NO_HUDLESS_REASON, NOT_CHANGED_REASON, O
 
 struct ThreadMark {
   const FgInput* owner = nullptr;
-  ImageKey image;
+  uint64_t image = 0;
 };
 thread_local ThreadMark t_mark;
 
@@ -54,7 +54,7 @@ void FgInput::AgeLocked(std::vector<std::shared_ptr<const void>>* released) noex
   }
 }
 
-void FgInput::Drop(ImageKey image, bool counts) noexcept {
+void FgInput::Drop(uint64_t image, bool counts) noexcept {
   if (counts) CountPresent();
   if (!any_replacement_.load(std::memory_order_acquire)) return;
   std::vector<std::shared_ptr<const void>> released;  // released outside the lock
@@ -62,22 +62,6 @@ void FgInput::Drop(ImageKey image, bool counts) noexcept {
   AgeLocked(&released);
   for (Entry& entry : entries_) {
     if (entry.image == image) {
-      released.push_back(std::move(entry.replacement.owner));
-      entry.replacement = {};
-      entry.inputs = {};
-    }
-  }
-  RefreshReplacementFlagLocked();
-}
-
-void FgInput::DropDevice(uint64_t device) noexcept {
-  CountPresent();
-  if (!any_replacement_.load(std::memory_order_acquire)) return;
-  std::vector<std::shared_ptr<const void>> released;
-  const std::lock_guard lock(mutex_);
-  AgeLocked(&released);
-  for (Entry& entry : entries_) {
-    if (entry.image.device == device && entry.replacement.owner) {
       released.push_back(std::move(entry.replacement.owner));
       entry.replacement = {};
       entry.inputs = {};
@@ -99,7 +83,7 @@ void FgInput::DropAll(bool counts) noexcept {
   any_replacement_.store(false, std::memory_order_release);
 }
 
-void FgInput::Note(ImageKey image, std::chrono::steady_clock::time_point now, Replacement replacement, HudInputs inputs) {
+void FgInput::Note(uint64_t image, std::chrono::steady_clock::time_point now, Replacement replacement, HudInputs inputs) {
   std::shared_ptr<const void> released;
   const std::lock_guard lock(mutex_);
   auto found = std::ranges::find(entries_, image, &Entry::image);
@@ -118,7 +102,7 @@ void FgInput::Note(ImageKey image, std::chrono::steady_clock::time_point now, Re
   last_note_.store(Ticks(now), std::memory_order_release);
 }
 
-FgDecision FgInput::Decide(ImageKey backbuffer, uint64_t game_hudless, uint64_t game_opacity, bool hide, std::chrono::steady_clock::time_point now) {
+FgDecision FgInput::Decide(uint64_t backbuffer, uint64_t game_hudless, uint64_t game_opacity, bool hide, std::chrono::steady_clock::time_point now) {
   if (game_hudless == 0u) return Record({.reason = NO_HUDLESS_REASON}, now);
   if (!AnyRecent(now)) return Record({.reason = NOT_CHANGED_REASON}, now);
   FgDecision decision;
@@ -186,9 +170,9 @@ bool FgInput::AnyRecent(std::chrono::steady_clock::time_point now) const noexcep
 
 uint64_t FgInput::Presents() const noexcept { return presents_.load(std::memory_order_relaxed); }
 
-void FgInput::MarkDroppedOnThisThread(ImageKey image) noexcept { t_mark = {.owner = this, .image = image}; }
+void FgInput::MarkDroppedOnThisThread(uint64_t image) noexcept { t_mark = {.owner = this, .image = image}; }
 
-bool FgInput::ConsumeThreadMark(ImageKey image) noexcept {
+bool FgInput::ConsumeThreadMark(uint64_t image) noexcept {
   if (t_mark.owner != this || !(t_mark.image == image)) return false;
   t_mark = {};
   return true;

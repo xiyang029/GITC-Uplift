@@ -5,6 +5,7 @@
 
 #include "ngx_hooks/ngx_parameters.hpp"
 #include "nr/d3d11_handles.hpp"
+#include "nr/keys.hpp"
 
 namespace uplift::ngx_hooks {
 
@@ -45,6 +46,8 @@ DlssFrame CaptureWith(const NVSDK_NGX_Parameter& parameters, const NVSDK_NGX_Han
                        base(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y), render.width, render.height},
       .motion_region = {base(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X),
                         base(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y), motion.width, motion.height},
+      .depth_region = {base(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X),
+                       base(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y), render.width, render.height},
       .output_region = {base(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X),
                         base(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y), output.width, output.height},
   };
@@ -54,6 +57,67 @@ DlssFrame CaptureWith(const NVSDK_NGX_Parameter& parameters, const NVSDK_NGX_Han
 
 DlssFrame CaptureDlssFrame(const NVSDK_NGX_Parameter& parameters, const NVSDK_NGX_Handle* handle, const FeatureRecord& record) {
   return CaptureWith(parameters, handle, record, &ReadResource);
+}
+
+DlssFrame CaptureNativeNrFrame(const NVSDK_NGX_Parameter& parameters, const NVSDK_NGX_Handle* handle, const FeatureRecord& record) {
+  const auto resource = [&parameters](const char* key) { return ReadResource(parameters, key); };
+  const auto base = [&parameters](const char* key) { return ReadUint(parameters, key).value_or(0u); };
+  const auto region = [&](const nr::keys::Resource& key, ID3D12Resource* image) {
+    const uint32_t x = base(key.subrect.base_x), y = base(key.subrect.base_y);
+    uint32_t width = base(key.subrect.width), height = base(key.subrect.height);
+    if ((width == 0u || height == 0u) && image != nullptr) {
+      const D3D12_RESOURCE_DESC desc = image->GetDesc();
+      if (width == 0u && x < desc.Width) width = static_cast<uint32_t>(desc.Width - x);
+      if (height == 0u && y < desc.Height) height = desc.Height - y;
+    }
+    return nr::Rect{x, y, width, height};
+  };
+  const auto bound = [&](const nr::keys::Resource& key) {
+    ID3D12Resource* const image = resource(key.resource);
+    return nr::BoundResource{image, image != nullptr ? region(key, image) : nr::Rect{}};
+  };
+  const auto flag = [&parameters](const char* key) -> std::optional<bool> {
+    if (const auto value = ReadInt(parameters, key)) return *value != 0;
+    if (const auto value = ReadUint(parameters, key)) return *value != 0u;
+    return std::nullopt;
+  };
+  const auto scale = [&parameters](const char* key) {
+    const std::optional<float> value = ReadFloat(parameters, key);
+    return value && std::isfinite(*value) && *value != 0.f ? *value : 1.f;
+  };
+  ID3D12Resource* const color = resource(nr::keys::COLOR.resource);
+  ID3D12Resource* const output = resource(nr::keys::OUTPUT.resource);
+  ID3D12Resource* const motion = resource(nr::keys::MVEC.resource);
+  ID3D12Resource* const depth = resource(nr::keys::DEPTH.resource);
+  DlssFrame frame = {
+      .handle = handle, .feature = record.feature, .snapshot = record.snapshot, .serial = record.serial,
+      .color = color, .output = output, .motion_vectors = motion, .depth = depth,
+      .exposure_texture = resource(NVSDK_NGX_Parameter_ExposureTexture),
+      .jitter_x = ReadFloat(parameters, NVSDK_NGX_Parameter_Jitter_Offset_X).value_or(0.f),
+      .jitter_y = ReadFloat(parameters, NVSDK_NGX_Parameter_Jitter_Offset_Y).value_or(0.f),
+      .mv_scale_x = scale(nr::keys::MVEC_SCALE_X), .mv_scale_y = scale(nr::keys::MVEC_SCALE_Y),
+      .pre_exposure = [&] {
+        const std::optional<float> value = ReadFloat(parameters, NVSDK_NGX_Parameter_DLSS_Pre_Exposure);
+        return value && std::isfinite(*value) && *value != 0.f ? *value : 1.f;
+      }(),
+      .exposure_scale = [&] {
+        const std::optional<float> value = ReadFloat(parameters, NVSDK_NGX_Parameter_DLSS_Exposure_Scale);
+        return value && std::isfinite(*value) && *value != 0.f ? *value : 1.f;
+      }(),
+      .reset = flag(nr::keys::RESET).value_or(false),
+      .render = record.snapshot.render,
+      .color_region = region(nr::keys::COLOR, color), .motion_region = region(nr::keys::MVEC, motion),
+      .depth_region = region(nr::keys::DEPTH, depth), .output_region = region(nr::keys::OUTPUT, output),
+      .native_nr = NativeNrInputs{
+          .control_mask = bound(nr::keys::CONTROL_MASK), .backbuffer = bound(nr::keys::BACKBUFFER),
+          .ui = bound(nr::keys::UI), .ui_alpha = bound(nr::keys::UI_ALPHA),
+          .depth_inverted = flag(nr::keys::DEPTH_INVERTED),
+          .ui_correction = flag(nr::keys::UI_CORRECTION).value_or(false),
+          .enabled = flag(nr::keys::ENABLED).value_or(true),
+          .color_state = color == output ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE},
+  };
+  if (frame.render.Empty()) frame.render = {frame.color_region.width, frame.color_region.height};
+  return frame;
 }
 
 DlssFrame CaptureD3D11DlssFrame(const NVSDK_NGX_Parameter& parameters, const NVSDK_NGX_Handle* handle, const FeatureRecord& record) {

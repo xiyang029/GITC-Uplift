@@ -141,8 +141,6 @@ bool HudComposerD3D12::EnsureRing(ID3D12Resource* back_buffer, ID3D12Resource* h
   if (ring_ && ring_->width == width && ring_->height == wanted.Height && ring_->format == wanted.Format && (ring_->hudless_copy != nullptr) == hudless_srgb) {
     return true;
   }
-  if (allocation_failed_ && failed_width_ == width && failed_height_ == wanted.Height && failed_format_ == wanted.Format) return false;
-  allocation_failed_ = false;
   const std::optional<FormatInfo> info = DescribeFormat(wanted.Format);
   if (!info) return false;
   if (ring_) {
@@ -169,15 +167,14 @@ bool HudComposerD3D12::EnsureRing(ID3D12Resource* back_buffer, ID3D12Resource* h
     made = made && ring->hudless_copy;
   }
   if (!made) {
-    nr::Logf(nr::LogLevel::WARN, "HUD-less composer: its images ({}x{}) could not be made; the HUD-less image is hidden until the size or format changes",
-             width, wanted.Height);
-    allocation_failed_ = true;
-    failed_width_ = width;
-    failed_height_ = wanted.Height;
-    failed_format_ = wanted.Format;
+    if (!std::exchange(allocation_warned_, true)) {
+      nr::Logf(nr::LogLevel::WARN, "HUD-less composer: its images ({}x{}) could not be made; this frame skips correction and later frames retry",
+               width, wanted.Height);
+    }
     return false;
   }
   ring_ = std::move(ring);
+  allocation_warned_ = false;
   next_slot_ = 0u;
   return true;
 }
@@ -227,7 +224,7 @@ void HudComposerD3D12::End(ID3D12GraphicsCommandList* list) {
   const DXGI_FORMAT target_format = info.source_view_format;  // UNORM or FLOAT: never an sRGB render target
   ID3D12PipelineState* const pipeline = PipelineFor(target_format);
   // F: the frame as NR left it, raw.
-  Barrier(list, back_buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  Barrier(list, back_buffer, frame_.back_buffer_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
   list->CopyResource(ring.final_copy.Get(), back_buffer);
   Barrier(list, back_buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
   Barrier(list, ring.final_copy.Get(), D3D12_RESOURCE_STATE_COPY_DEST, READ_IN_PASS);
@@ -274,7 +271,7 @@ void HudComposerD3D12::End(ID3D12GraphicsCommandList* list) {
   list->OMSetRenderTargets(1u, &rtv, FALSE, nullptr);
   list->DrawInstanced(TRIANGLE_VERTICES, 1u, 0u, 0u);
 
-  Barrier(list, back_buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+  Barrier(list, back_buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, frame_.back_buffer_state);
   Barrier(list, ring.final_copy.Get(), READ_IN_PASS, D3D12_RESOURCE_STATE_COPY_DEST);
   Barrier(list, hudless, READ_IN_PASS, hudless_state);
   Barrier(list, frame_.opacity, READ_IN_PASS, frame_.opacity_state);
@@ -298,8 +295,6 @@ std::shared_ptr<const void> HudComposerD3D12::Owner() const {
   if (!ring_) return nullptr;
   return ring_->slots[slot_].n;
 }
-
-ID3D12Resource* HudComposerD3D12::Current() const { return (ring_ ? ring_->slots[slot_].n->resource.Get() : nullptr); }
 
 void HudComposerD3D12::Retire(uint64_t present_number) {
   const uint64_t completed = (fence_ ? fence_->GetCompletedValue() : 0u);

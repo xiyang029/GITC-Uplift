@@ -11,6 +11,7 @@
 
 #include "color/encoding.hpp"
 #include "look/look_math.hpp"
+#include "nr/foveation.hpp"
 #include "nr/types.hpp"
 #include "vk/nr_functions.hpp"
 #include "vk/nr_image.hpp"
@@ -40,8 +41,9 @@ struct VkEncodePass {
   VkSampledView exposure;       // optional 1x1 exposure texture
   float exposure_factor = 1.f;  // DLSS.Exposure.Scale / DLSS.Pre.Exposure
   nr::Rect region;              // the part of `source` resampled to the image; all zero = width x height at (0, 0)
-  nr::Size canvas;              // the model texture: the image plus mirrored padding; empty = the image
+  nr::Size canvas;              // the model texture, matching the image; empty = automatic
   uint32_t options = 0u;        // shader_options (the primaries, the near-black guard)
+  nr::foveation::Grid foveation;
 };
 
 // Compose the change field with the original pixel, using direct reads when dimensions match.
@@ -54,6 +56,8 @@ struct VkDecodePass {
   VkImageView nr_output = VK_NULL_HANDLE;  // change field: RGBA16F, GENERAL
   uint32_t origin_x = 0u;                  // the region's top-left corner in the target
   uint32_t origin_y = 0u;
+  uint32_t target_width = 0u;  // the target's size: the mask covers it, not the region
+  uint32_t target_height = 0u;
   uint32_t width = 0u;  // the region: the output size
   uint32_t height = 0u;
   Encoding encoding = Encoding::SRGB;
@@ -66,8 +70,10 @@ struct VkDecodePass {
   uint32_t source_y = 0u;
   std::optional<Upsampling> upsampling;  // unset: direct change-field reads; set: resample from the work size
   uint32_t options = 0u;                 // shader_options (the primaries, Consistent)
-  float chroma_clamp = 0.f;              // stops; 0 = off
-  VkSampledView mask;                    // the mask copy, SHADER_READ_ONLY_OPTIMAL; null = none
+  float chroma_clamp = 0.f;              // Plan 14 (F14): stops; 0 = off
+  VkSampledView mask;                    // Plan 14 (§3.13): the mask copy, SHADER_READ_ONLY_OPTIMAL; null = none
+  nr::foveation::Grid foveation;
+  VkImageView model_input = VK_NULL_HANDLE;
 };
 
 // The game's motion vectors into an Uplift RG16F image, in destination pixels (Before upscaling's canvas).
@@ -76,12 +82,13 @@ struct VkMotionPass {
   nr::Rect region;                      // their region in `source`
   VkImageView target = VK_NULL_HANDLE;  // RG16F storage, GENERAL
   nr::Size image;                       // the region resampled to this size, at the target's origin
-  nr::Size canvas;                      // the target's size: the image plus mirrored padding
+  nr::Size canvas;                      // the target's size, matching the image
   float scale_x = 1.f;                  // multiplies the vectors into target pixels
   float scale_y = 1.f;
   float offset_x = 0.f;  // added in destination pixels, before any vertical flip
   float offset_y = 0.f;
-  bool flip_y = false;                  // `source` is upside down against `target` (motion_cs.hlsl)
+  bool flip_y = false;                  // 1.1.6: `source` is upside down against `target` (motion_cs.hlsl)
+  nr::foveation::Grid foveation;
 };
 
 // NR's change field at the work image size, from the model input recomputed exactly as `encode` computed it (a later pass may
@@ -124,6 +131,7 @@ struct VkStabilizePass {
   bool motion_mode = false;  // Stabilize = Motion
   bool reset = false;
   VkStabilizeMotion motion;
+  bool packed_history = false;
 };
 
 // C rewritten in place with the shaped change. Every image GENERAL.
@@ -138,6 +146,20 @@ struct VkShapePass {
   look::Bands bands;
   look::ShapeSettings settings;
   bool sdr = false;
+  bool packed_history = false;
+};
+
+// The change field's own stabiliser (Change stabilisation): NR's field, after the shape, averaged along the vectors so a residue the network is unsure of
+// stops shimmering. It is not part of the look: it runs with shaping off, and it reads and writes the field the decode consumes. Every image GENERAL.
+struct VkChangeStabilizePass {
+  VkImageView change = VK_NULL_HANDLE;    // C, RGBA16F, sampled: this frame's field after the shape
+  VkImageView previous = VK_NULL_HANDLE;  // the other buffer of the pair: last frame's, RGBA16F sampled
+  VkImageView current = VK_NULL_HANDLE;   // this frame's, RGBA16F storage
+  nr::Size image;                         // the work image the field is at
+  float rate = 1.f;                       // look::StabilizeRate of the change field's own time
+  bool reset = false;
+  VkStabilizeMotion motion;
+  bool flat_denoise = false;  // Present only, as on D3D12
 };
 
 // The exposure meter and governor, one thread group before the encode. The state image's x is the encode's
@@ -152,7 +174,7 @@ struct VkMeterPass {
   Encoding encoding = Encoding::LINEAR_BT709;
   uint32_t primaries = 0u;  // the SourcePrimaries index (Primaries; 0 = automatic)
   float input_scale = 1.f;
-  VkImageView state = VK_NULL_HANDLE;  // 2x1 RGBA32F storage, GENERAL: (2^E, E, the last anchor, set) at (0, 0)
+  VkImageView state = VK_NULL_HANDLE;  // 2x1 RGBA32F storage, GENERAL: (final multiplier, independent meter EV, last anchor, set) at (0, 0)
   bool snap = false;
   bool smooth = true;
   float brighter_rate = 2.f;
@@ -162,14 +184,14 @@ struct VkMeterPass {
   bool probe = false;
   VkSampledView game_exposure;
   float game_exposure_factor = 1.f;
-  float game_weight = 0.f;  // Auto's Blend (with `probe`), as Direct3D 12's MeterPass
+  float game_weight = 0.f;  // as Direct3D 12's MeterPass; 1 mirrors direct game exposure for fallback history
 };
 
 // Each pass's own Transfer and Colour strength, applied to its raw output in place. Every image GENERAL.
 struct VkResolvePass {
   VkImageView given = VK_NULL_HANDLE;     // what the pass was given: RGBA16F, sampled
   VkImageView returned = VK_NULL_HANDLE;  // what it returned: RGBA16F storage, rewritten
-  nr::Size size;                          // the canvas
+  nr::Size size;                          // the work image
   float transfer_strength = 1.f;
   float color_strength = 1.f;
 };
@@ -195,12 +217,10 @@ struct VkFacesPass {
 class VkColorPipeline {
  public:
   // As ColorPipeline: reused only after the slot's mark completed.
+  static constexpr uint32_t RESOLVE_PASSES = nr::MAX_PASSES - 1u;
   static constexpr uint32_t RING_SLOTS = 128u;
   // The output formats a DLSS Output can have here (an sRGB-typed or BGRA view cannot be a storage image of these).
   static constexpr uint32_t OUTPUT_VARIANTS = 5u;
-  // Every pass after the first has one resolve.
-  static constexpr uint32_t RESOLVE_PASSES = nr::MAX_PASSES - 1u;
-
   VkColorPipeline() = default;
   ~VkColorPipeline();
   VkColorPipeline(const VkColorPipeline&) = delete;
@@ -236,9 +256,12 @@ class VkColorPipeline {
   bool RecordStabilize(VkCommandBuffer buffer, uint32_t slot, const VkStabilizePass& pass);
   bool RecordDetail(VkCommandBuffer buffer, uint32_t slot, const VkStabilizePass& pass);
   bool RecordShape(VkCommandBuffer buffer, uint32_t slot, const VkShapePass& pass);
-  // The meter before the encode; and pass `index`'s (1..RESOLVE_PASSES: passes 2..10) own strengths between NR's passes.
-  bool RecordMeter(VkCommandBuffer buffer, uint32_t slot, const VkMeterPass& pass);
+  bool RecordChangeStabilize(VkCommandBuffer buffer, uint32_t slot, const VkChangeStabilizePass& pass);  // the change field's own stabiliser
   bool RecordResolve(VkCommandBuffer buffer, uint32_t slot, uint32_t index, const VkResolvePass& pass);
+  // Orders Uplift's compute writes before its next compute reads/writes.
+  void ComputeBarrier(VkCommandBuffer buffer) const;
+  // Plan 14 Task 10: the meter before the encode.
+  bool RecordMeter(VkCommandBuffer buffer, uint32_t slot, const VkMeterPass& pass);
   // Keep faces: the pyramid of a pass's weighted change (one dispatch per level, a barrier between them), the combine, and Show the face mask's tint of
   // `mask` into `target` at `size`. The later passes of one recording share their constants' ring slots: theirs are the same.
   [[nodiscard]] bool FacesReady() const;  // the Keep faces pipeline exists (Prepare, PreparePreSr build it); never builds
@@ -264,19 +287,16 @@ class VkColorPipeline {
   // The encode's pipeline for `pass` (its in-place variant, or the sampled one); VK_NULL_HANDLE when there is none.
   VkPipeline EncodePipelineFor(const VkEncodePass& pass);
   // Writes `constants` into the ring slot of (`slot`, `pass`), binds `pipeline`, pushes the set, and dispatches width x height in 8x8 groups.
-  void Dispatch(VkCommandBuffer buffer, VkPipeline pipeline, uint32_t slot, uint32_t pass, std::span<const std::byte> constants, const Bindings& bindings,
+  void Dispatch(VkCommandBuffer buffer, VkPipeline pipeline, uint32_t slot, uint32_t pass, std::span<const uint32_t> constants, const Bindings& bindings,
                 uint32_t width, uint32_t height);
-  // Compute writes so far are visible to the compute reads and writes after.
-  void ComputeBarrier(VkCommandBuffer buffer) const;
-
   vk::NrFunctions functions_;
   VkDevice device_ = VK_NULL_HANDLE;
   VkPhysicalDeviceMemoryProperties memory_ = {};
   VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
   VkPipelineLayout pipeline_layout_ = VK_NULL_HANDLE;
-  // The sampled encode, the in-place encodes, the private-colour decode, the in-place decodes, the motion copy, the look's three, the resolve, the sampled
-  // meter, the in-place meters, and Keep faces'.
-  static constexpr size_t PIPELINES = 1u + OUTPUT_VARIANTS + 1u + OUTPUT_VARIANTS + 1u + 3u + 1u + 1u + OUTPUT_VARIANTS + 1u;
+  // The sampled encode, the in-place encodes, the private-colour decode, the in-place decodes, the motion copy, the look's three, the change stabiliser,
+  // the sampled meter, the in-place meters, Keep faces and per-pass resolve.
+  static constexpr size_t PIPELINES = 1u + OUTPUT_VARIANTS + 1u + OUTPUT_VARIANTS + 1u + 3u + 2u + OUTPUT_VARIANTS + 2u;
   std::array<VkPipeline, PIPELINES> pipelines_ = {};
   std::array<bool, PIPELINES> failed_ = {};  // a variant that could not be built is not retried every frame
   VkBuffer ring_buffer_ = VK_NULL_HANDLE;

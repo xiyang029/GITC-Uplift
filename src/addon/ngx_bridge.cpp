@@ -1,5 +1,7 @@
 #include "addon/ngx_bridge.hpp"
 
+#include "xmx/hook.hpp"
+
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -7,9 +9,12 @@
 
 #include "addon/placement.hpp"
 #include "ngx_hooks/ngx_parameters.hpp"
+#include "nr/keys.hpp"
 #include "nvsdk_ngx_defs_dlssg.h"
 #include "text/hudless_messages.hpp"
+#include "addon/sl_fg_hooks.hpp"
 #include "nr/d3d11_handles.hpp"
+#include "nr/keys.hpp"
 #include "nr/log.hpp"
 
 namespace uplift::addon {
@@ -20,10 +25,6 @@ constexpr const char* DLSSG_BACKBUFFER_KEY = NVSDK_NGX_DLSSG_Parameter_Backbuffe
 constexpr const char* DLSSG_HUDLESS_KEY = NVSDK_NGX_DLSSG_Parameter_HUDLess;
 constexpr const char* DLSSG_UI_ALPHA_KEY = NVSDK_NGX_DLSSG_Parameter_UIAlpha;
 constexpr const char* DLSSG_UI_KEY = NVSDK_NGX_DLSSG_Parameter_UI;
-// Images are keyed by their native handle alone: ID3D12Resource addresses and NVIDIA's non-dispatchable Vulkan handles are unique
-// within the process, and DLSS-G's own command list need not be one Uplift tracks.
-constexpr uint64_t ANY_DEVICE = 0u;
-
 // A DLSS-G image's native handle: the ID3D12Resource*, or the VkImage of the block's NVSDK_NGX_Resource_VK. 0 when absent or null.
 uint64_t DlssgImage(ngx_hooks::NgxApi api, const NVSDK_NGX_Parameter& block, const char* key) {
   if (api == ngx_hooks::NgxApi::D3D12) {
@@ -97,7 +98,8 @@ void NgxBridge::LogD3D12Diagnostics(std::chrono::steady_clock::time_point now) {
   int64_t main_age = -1;
   {
     const std::scoped_lock lock(d3d12_diagnostic_mutex_);
-    if (last_d3d12_summary_ && now - *last_d3d12_summary_ < std::chrono::seconds(5)) return;
+    // One empty baseline is useful; repeating it before the first callback adds no information.
+    if (last_d3d12_summary_ && (!last_d3d12_callback_ || now - *last_d3d12_summary_ < std::chrono::seconds(5))) return;
     last_d3d12_summary_ = now;
     for (size_t index = 0u; index < counts.size(); ++index) counts[index] = d3d12_diagnostics_[index].count;
     if (last_d3d12_callback_) callback_age = std::chrono::duration_cast<std::chrono::milliseconds>(std::max(now, *last_d3d12_callback_) - *last_d3d12_callback_).count();
@@ -115,17 +117,16 @@ const void* NgxBridge::DeviceOf(ngx_hooks::NgxApi api, ID3D12GraphicsCommandList
 }
 
 void NgxBridge::BeforeCreate(ngx_hooks::CreateCall* call) {
-  // Never take the add-on's lock for Uplift's own NGX creates. Checked
-  // before anything else, whatever the feature, so a create from Uplift's own runtime can never
-  // reach Overrides() below and re-lock the add-on's non-recursive mutex if the calling thread
-  // already holds it (Uplift's runtime creates no SuperSampling feature today, but this
-  // must hold even if a future NR version ever did).
+  // Observe the game's creates, not the creates issued by Uplift's runtime.
   if (routing_.IsOwnCode(call->caller)) return;
-  if (call->feature != NVSDK_NGX_Feature_SuperSampling || call->parameters == nullptr) return;
-  const ngx_hooks::SrOverrides overrides = routing_.Overrides();
-  if (overrides.Any()) {
-    ngx_hooks::ApplySrOverrides(call->parameters, overrides, &call->saved);
+  // Observe the preset submitted by Streamline. Its options own change detection and feature recreation.
+  if (call->api == ngx_hooks::NgxApi::D3D12 && call->parameters != nullptr
+      && ngx_hooks::KindOf(call->feature) == ngx_hooks::FeatureKind::NEURAL_RENDERING) {
+    const auto preset = ngx_hooks::ReadUint(*call->parameters, nr::keys::PRESET);
+    nr::Logf(nr::LogLevel::INFO, "Native NR preset: NGX CreateFeature submitted {:#010x}; Streamline owns recreation",
+             preset.value_or(UINT32_MAX));
   }
+  EnsureFgPresetHook();  // early: the FG provider's single preset read can precede the first present
 }
 
 void NgxBridge::AfterCreate(const ngx_hooks::CreateCall& call, NVSDK_NGX_Handle* handle, NVSDK_NGX_Result result) {
@@ -136,6 +137,11 @@ void NgxBridge::AfterCreate(const ngx_hooks::CreateCall& call, NVSDK_NGX_Handle*
   // SwapchainSize() and re-locks the add-on's non-recursive mutex if the calling thread already holds
   // it -- the exact self-deadlock the own-create hardening exists to prevent, one call later.
   if (routing_.IsOwnCode(call.caller)) return;
+  if (call.api == ngx_hooks::NgxApi::D3D12 && ngx_hooks::KindOf(call.feature) == ngx_hooks::FeatureKind::NEURAL_RENDERING) {
+    nr::Logf(nr::LogLevel::INFO, "Native NR preset: NGX CreateFeature completed result {:#010x}, handle {}, preset {:#010x}",
+             static_cast<uint32_t>(result), static_cast<const void*>(handle),
+             call.parameters ? ngx_hooks::ReadUint(*call.parameters, nr::keys::PRESET).value_or(UINT32_MAX) : UINT32_MAX);
+  }
   if (NVSDK_NGX_FAILED(result) || handle == nullptr || call.parameters == nullptr) return;
   // A Vulkan create names its device through its command buffer, or CreateFeature1's VkDevice. A Direct3D 11 one through its context.
   const void* const device =
@@ -152,6 +158,12 @@ void NgxBridge::AfterCreate(const ngx_hooks::CreateCall& call, NVSDK_NGX_Handle*
     }
     snapshot.render = call.submitted->render;
     snapshot.output = call.submitted->output;
+  }
+  // The FG preset's live switch keys off the game re-creating its frame-generation feature: log
+  // those creates, they are rare.
+  if (call.feature == NVSDK_NGX_Feature_FrameGeneration) {
+    nr::Logf(nr::LogLevel::INFO, "the game created its DLSS-FG feature ({}x{} -> {}x{}, handle {})", snapshot.render.width,
+             snapshot.render.height, snapshot.output.width, snapshot.output.height, static_cast<const void*>(handle));
   }
   registry_.OnCreate(handle, call.feature, device, snapshot, call.api);
   if (call.api == ngx_hooks::NgxApi::D3D12) {
@@ -173,7 +185,7 @@ void NgxBridge::DecideHudless(ngx_hooks::EvaluateCall* call) {
   if (back_buffer == 0u) return;
   const uint64_t ui_alpha = DlssgImage(call->api, block, DLSSG_UI_ALPHA_KEY);
   const uint64_t opacity = (ui_alpha != 0u ? ui_alpha : DlssgImage(call->api, block, DLSSG_UI_KEY));
-  FgDecision decision = fg_input_->Decide({.device = ANY_DEVICE, .image = back_buffer}, DlssgImage(call->api, block, DLSSG_HUDLESS_KEY), opacity,
+  FgDecision decision = fg_input_->Decide(back_buffer, DlssgImage(call->api, block, DLSSG_HUDLESS_KEY), opacity,
                                          hide_hudless_.load(std::memory_order_relaxed), now);
   call->hudless_action = static_cast<uint8_t>(decision.action);
   // INFO on each change of that state, from actual evaluates (design §9).
@@ -189,6 +201,60 @@ void NgxBridge::DecideHudless(ngx_hooks::EvaluateCall* call) {
 }
 
 void NgxBridge::BeforeEvaluate(ngx_hooks::EvaluateCall* call) {
+  if (slfg::HudInputsOnlyWanted() || slfg::HudInputsOnlyActive()) {
+    const auto feature = registry_.Find(call->handle);
+    if (feature && ngx_hooks::KindOf(feature->feature) == ngx_hooks::FeatureKind::FRAME_GENERATION) slfg::NoteFgEvaluate();
+  }
+  // The XMX mode (src/xmx/): the game's own DLSS-G, which Streamline drives through this core's
+  // Feature_FrameGeneration, is replaced by XeFG's context. Here rather than on a separate
+  // nvngx_dlssg.dll hook because a Streamline game never maps that module -- the field log showed
+  // only nvngx_dlssnr and nvngx_deepdvc, while this observer saw the FG feature created. Runs
+  // first: a frame XeFG generated must not also be generated by the core.
+  // Evaluate() already refuses when the mode is off, so no separate gate is needed here.
+  if (call->api == ngx_hooks::NgxApi::D3D12 && call->parameters != nullptr &&
+      call->list != nullptr) {
+    if (const std::optional<ngx_hooks::FeatureRecord> fg = registry_.Find(call->handle);
+        fg && ngx_hooks::KindOf(fg->feature) == ngx_hooks::FeatureKind::FRAME_GENERATION) {
+      if (uplift::xmx::Evaluate(call->list, call->parameters)) {
+        call->skip_original = true;
+        return;
+      }
+    }
+  }
+  if (call->api == ngx_hooks::NgxApi::D3D12 && call->handle != nullptr) {
+    if (const std::optional<ngx_hooks::FeatureRecord> native_nr = registry_.Find(call->handle);
+        native_nr && ngx_hooks::KindOf(native_nr->feature) == ngx_hooks::FeatureKind::NEURAL_RENDERING) {
+      if (call->parameters != nullptr) {
+        const auto frame = ngx_hooks::CaptureNativeNrFrame(*call->parameters, call->handle, *native_nr);
+        if (ngx_hooks::NativeNrEnabled(frame)) {
+          call->native_nr_controls = routing_.NativeNrParameterOverrides();
+          if (call->list != nullptr && routing_.BeforeNativeNrEvaluate(call->list, frame)) {
+            call->skip_original = true;
+            return;
+          }
+        }
+      }
+    }
+  }
+  // The live DLSS preset swap (addon/dlss_swap.hpp): the panel's DLSSPreset<Mode> choices, applied by
+  // evaluating Uplift's own feature instead of the game's. Runs whatever pre-upscaling does -- it needs
+  // no watching context -- and only on the game's main upscaler handle, like the capture below: any
+  // other SuperSampling feature (a second view's, a mod's) keeps the game's own. The swap may create its
+  // feature right here, on the evaluate's thread and command list, which is why it runs first: the
+  // detour passes nested NGX calls straight through, so the create is invisible to every hook below.
+  if (swap_.Busy() && call->parameters != nullptr && call->handle != nullptr) {
+    const void* const device = DeviceOf(call->api, call->list);
+    if (device != nullptr) {
+      const std::optional<ngx_hooks::FeatureRecord> record = registry_.Find(call->handle);
+      if (record && ngx_hooks::KindOf(record->feature) == ngx_hooks::FeatureKind::UPSCALER
+          && registry_.MainHandle(device, routing_.SwapchainSize(device), call->api) == call->handle) {
+        const NVSDK_NGX_Handle* const swap = swap_.BeforeEvaluate(call->api, device, call->list, call->parameters, call->handle, *record);
+        if (swap != nullptr && swap != call->handle) {
+          call->eval_handle = swap;  // the original evaluate runs with the swap; AfterEvaluate still sees the game's handle
+        }
+      }
+    }
+  }
   DecideHudless(call);
   if (!pre_sr_.load(std::memory_order_relaxed)) return;  // Before upscaling is off: one relaxed load per evaluate
   // On Vulkan only a native context records before upscaling. Without one watching, nothing else is asked (not even the registry's lock).
@@ -230,7 +296,7 @@ void NgxBridge::OnColorSwapRejected(ngx_hooks::NgxApi api, ID3D12GraphicsCommand
 }
 
 void NgxBridge::AfterEvaluate(ngx_hooks::NgxApi api, ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle,
-                              const NVSDK_NGX_Parameter* parameters, NVSDK_NGX_Result result) {
+                              const NVSDK_NGX_Parameter* parameters, NVSDK_NGX_Result result, bool original_ran) {
   // Every API's evaluate of a feature the game created, whatever watches: an upscaler's activity, which MainHandle reads, and the foreign NR
   // producer's liveness (ForeignNr = Yield). The registry's exclusive lock, for one lookup and one store.
   if (NVSDK_NGX_SUCCEED(result)) registry_.OnEvaluate(handle);
@@ -250,6 +316,16 @@ void NgxBridge::AfterEvaluate(ngx_hooks::NgxApi api, ID3D12GraphicsCommandList* 
     const std::optional<ngx_hooks::FeatureRecord> record = registry_.Find(handle);
     if (!record) {
       NoteD3D12Evaluate(D3D12Route::UNKNOWN_HANDLE, list, handle, result, nullptr, nullptr, nullptr);
+      return;
+    }
+    if (ngx_hooks::KindOf(record->feature) == ngx_hooks::FeatureKind::NEURAL_RENDERING) {
+      if (!original_ran) return;  // Uplift completed a pre-evaluate replacement; not a native success.
+      NoteD3D12Evaluate(D3D12Route::NOT_UPSCALER, list, handle, result, &*record, nullptr, nullptr);
+      const void* const tracked_device = list != nullptr ? routing_.DeviceOf(list) : nullptr;
+      const void* const device = tracked_device != nullptr ? tracked_device : record->device;
+      if (device == nullptr) return;
+      const ngx_hooks::DlssFrame frame = ngx_hooks::CaptureNativeNrFrame(*parameters, handle, *record);
+      if (ngx_hooks::NativeNrEnabled(frame)) routing_.OnNativeNrEvaluate(device, tracked_device != nullptr ? list : nullptr, frame);
       return;
     }
     if (ngx_hooks::KindOf(record->feature) != ngx_hooks::FeatureKind::UPSCALER) {
@@ -343,8 +419,8 @@ std::optional<ngx_hooks::FeatureRecord> NgxBridge::AdoptD3D11Upscaler(const NVSD
   ID3D11Resource* const motion = ngx_hooks::ReadD3D11Resource(parameters, NVSDK_NGX_Parameter_MotionVectors);
   ID3D11Resource* const depth = ngx_hooks::ReadD3D11Resource(parameters, NVSDK_NGX_Parameter_Depth);
   // Ray Reconstruction's guide buffers (nvsdk_ngx_defs_dlssd.h): not on Direct3D 11, so a block that has them is not a DLSS-SR one.
-  const bool albedo = (ngx_hooks::ReadD3D11Resource(parameters, "DLSS.Input.DiffuseAlbedo") != nullptr
-                       || ngx_hooks::ReadD3D11Resource(parameters, "DLSS.Input.SpecularAlbedo") != nullptr);
+  const bool albedo = (ngx_hooks::ReadD3D11Resource(parameters, NVSDK_NGX_Parameter_DiffuseAlbedo) != nullptr
+                       || ngx_hooks::ReadD3D11Resource(parameters, NVSDK_NGX_Parameter_SpecularAlbedo) != nullptr);
   if (color == nullptr || output == nullptr || (motion == nullptr && depth == nullptr) || albedo) {
     registry_.NoteNotAdopted(handle);
     return std::nullopt;
@@ -388,13 +464,21 @@ std::optional<ngx_hooks::FeatureRecord> NgxBridge::AdoptD3D11Upscaler(const NVSD
 }
 
 void NgxBridge::BeforeRelease(NVSDK_NGX_Handle* handle) {
+  const std::optional<ngx_hooks::FeatureRecord> record = registry_.Find(handle);
+  const bool fg = (record && record->feature == NVSDK_NGX_Feature_FrameGeneration);
   if (nr::IsLogEnabled(nr::LogLevel::TRACE)) {
-    if (const std::optional<ngx_hooks::FeatureRecord> record = registry_.Find(handle); record && record->api == ngx_hooks::NgxApi::D3D12) {
+    if (record && record->api == ngx_hooks::NgxApi::D3D12) {
       nr::Logf(nr::LogLevel::TRACE, "DLSS diagnostic DX12 release: handle {}, serial {}, feature {}, device {}",
                static_cast<const void*>(handle), record->serial, static_cast<uint32_t>(record->feature), record->device);
     }
   }
+  swap_.BeforeRelease(handle);  // the preset swap's feature goes with the game's (its own release, invisible to the hooks)
   registry_.OnRelease(handle);
+  // The FG preset's live switch: the last frame-generation feature going away is the one quiescent
+  // moment where the provider's cached configuration can be reset for the panel's next choice.
+  if (fg && registry_.LiveCount(ngx_hooks::FeatureKind::FRAME_GENERATION) == 0u) {
+    NotifyFgQuiescent();
+  }
 }
 
 void NgxBridge::BeforeCoreShutdown(ngx_hooks::NgxApi api, void* device, const void* caller) {
@@ -411,6 +495,7 @@ void NgxBridge::BeforeCoreShutdown(ngx_hooks::NgxApi api, void* device, const vo
       if (owner == nullptr) owner = &UNMARKED;
     }
     const size_t forgotten = registry_.OnCoreShutdown(ngx_hooks::NgxApi::D3D11, owner);
+    swap_.OnCoreShutdown(ngx_hooks::NgxApi::D3D11, owner);  // the swap's features died with the core; drop their bookkeeping
     nr::Logf(nr::LogLevel::INFO, "Direct3D 11: the game shut NGX down on {} ({} DLSS feature(s) forgotten; NR on Uplift's private device is unaffected)",
              (device == nullptr ? "every device" : "its device"), forgotten);
     return;
@@ -420,10 +505,13 @@ void NgxBridge::BeforeCoreShutdown(ngx_hooks::NgxApi api, void* device, const vo
   if (api == ngx_hooks::NgxApi::D3D12) {
     // The routing tells the game's device from any other (a bridge's private device, Uplift's own core init) before it takes the add-on's lock.
     if (routing_.IsOwnCode(caller)) return;
+    swap_.OnCoreShutdown(ngx_hooks::NgxApi::D3D12, nullptr);  // the game's core went for this API: the swap's features died with it
     routing_.BeforeCoreShutdownD3D12(static_cast<ID3D12Device*>(device));
     return;
   }
-  if (vk_contexts_.load(std::memory_order_relaxed) <= 0 || routing_.IsOwnCode(caller)) return;
+  if (routing_.IsOwnCode(caller)) return;
+  swap_.OnCoreShutdown(ngx_hooks::NgxApi::VULKAN, nullptr);  // as the Direct3D 12 branch's
+  if (vk_contexts_.load(std::memory_order_relaxed) <= 0) return;
   routing_.BeforeCoreShutdownVk(static_cast<VkDevice>(device));
 }
 

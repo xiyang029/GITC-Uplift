@@ -17,7 +17,6 @@ void Describe(TaggedImage& image) {
   image.width = static_cast<uint32_t>(description.Width);
   image.height = description.Height;
   image.format = static_cast<uint32_t>(description.Format);
-  image.mips = description.MipLevels;
   image.layers = description.DepthOrArraySize;
   image.samples = description.SampleDesc.Count;
   image.denies_shader_reads = ((description.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0);
@@ -26,10 +25,12 @@ void Describe(TaggedImage& image) {
 }  // namespace
 
 HudBegun BeginHudD3D12(const HudPresentD3D12& present, ID3D12GraphicsCommandList* list, ID3D12Resource* back_buffer, uint64_t present_number,
-                       std::chrono::steady_clock::time_point now) {
+                       std::chrono::steady_clock::time_point now, TakeResult taken) {
   HudBegun begun;
-  if (present.tags == nullptr || present.input == nullptr || present.settle == nullptr || present.composer == nullptr || back_buffer == nullptr) return begun;
-  TakeResult taken = present.tags->Take();
+  if (present.input == nullptr || present.composer == nullptr || back_buffer == nullptr) {
+    if (present.settle) present.settle->Admit(HudReason::NOT_TAGGED);
+    return begun;
+  }
   if (taken.frame) {
     Describe(taken.frame->hudless);
     Describe(taken.frame->opacity);
@@ -37,15 +38,16 @@ HudBegun BeginHudD3D12(const HudPresentD3D12& present, ID3D12GraphicsCommandList
   const D3D12_RESOURCE_DESC target = back_buffer->GetDesc();
   const HudFrameFacts facts = {.width = static_cast<uint32_t>(target.Width), .height = target.Height, .format = static_cast<uint32_t>(target.Format),
                                .api = TagApi::D3D12, .early = present.early, .effects_on = present.effects_on,
-                               .technique_expected = present.technique_expected};
+                               .technique_expected = present.technique_expected, .inputs_only = present.inputs_only};
   begun.reason = DecideHudFrame(present.use_wanted, present.input->FrameGenerationReads(now), taken, facts);
   NoteHudFormats(begun.reason, taken, facts);
-  const bool admitted = present.settle->Admit(begun.reason);
-  if (begun.reason == HudReason::USABLE && !admitted) begun.reason = HudReason::SETTLING;
+  if (present.settle && !present.settle->Admit(begun.reason) && begun.reason == HudReason::USABLE)
+    begun.reason = HudReason::SETTLING;
   if (begun.reason != HudReason::USABLE) return begun;
   const HudFrame& frame = *taken.frame;
   const color::HudComposerD3D12::Inputs inputs = {
       .back_buffer = back_buffer,
+      .back_buffer_state = present.back_buffer_state,
       .hudless = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(frame.hudless.native)),
       .hudless_state = static_cast<D3D12_RESOURCE_STATES>(frame.hudless.state),
       .opacity = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(frame.opacity.native)),
@@ -55,7 +57,6 @@ HudBegun BeginHudD3D12(const HudPresentD3D12& present, ID3D12GraphicsCommandList
   begun.n = present.composer->Begin(list, inputs, present_number);
   if (begun.n == nullptr) {
     begun.reason = HudReason::NO_FREE_IMAGE;
-    static_cast<void>(present.settle->Admit(begun.reason));  // the next use waits out the settle count again
     return begun;
   }
   // Once per process (design §9): what DLSS-G is given and how the game tags it.

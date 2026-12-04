@@ -1,10 +1,13 @@
 #include "sources/vk_nr_pipeline.hpp"
 
+#include "sources/stage_sets.hpp"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <format>
 #include <string_view>
 #include <utility>
 
@@ -117,7 +120,7 @@ VkNrPipeline::~VkNrPipeline() {
     for (vk::NrImage* image : {&set.intermediates.a, &set.intermediates.b, &set.intermediates.zero_motion, &set.intermediates.canvas_motion,
                                &set.intermediates.private_color, &set.intermediates.change, &set.look.basis, &set.look.gauss, &set.look.peaks,
                                &set.look.history[0], &set.look.history[1], &set.look.detail_history[0], &set.look.detail_history[1], &set.look.state,
-                               &set.exposure.state, &set.faces.twin, &set.faces.detail, &set.faces.atlas, &set.faces.fill}) {
+                               &set.look.change_history[0], &set.look.change_history[1], &set.exposure.state, &set.faces.twin, &set.faces.detail, &set.faces.atlas, &set.faces.fill}) {
       vk::DestroyNrImage(functions_, device_, image);
     }
     DestroyCheckBuffer(functions_, device_, set.check.buffer, set.check.memory);
@@ -157,25 +160,12 @@ bool VkNrPipeline::MotionFormatReadable(VkFormat format) {
 }
 
 void VkNrPipeline::SetLookConfig(const LookConfig& config) {
-  // A new Detail radius or Stabilize mode starts the stabiliser afresh. Split chain: in every set.
-  const bool restart_stabilizer = (config.look.detail_radius != config_.look.detail_radius || config.look.stabilize != config_.look.stabilize
-                                   || config.look.stabilize_detail != config_.look.stabilize_detail);
-  for (StageSet& set : sets_) {
-    if (restart_stabilizer) {
-      set.look.history_valid = false;
-    }
-  }
-  config_ = config;
+  ApplyLookConfig(config_, config, sets_);
 }
 
 void VkNrPipeline::RetireSetsFrom(uint32_t first) {
-  for (uint32_t index = first; index < STAGE_SETS; ++index) {
-    StageSet* const set = &sets_[index];
-    RetireSet(set);
-    RetireLook(set);
-    RetireFaces(set);
-    RetireExposure(set);
-  }
+  RetireStageSets(*this, sets_, first, &VkNrPipeline::RetireSet, &VkNrPipeline::RetireLook,
+                  &VkNrPipeline::RetireFaces, &VkNrPipeline::RetireExposure);
 }
 
 void VkNrPipeline::RetireSet(StageSet* set) {
@@ -200,8 +190,9 @@ void VkNrPipeline::RetireSet(StageSet* set) {
 void VkNrPipeline::RetireLook(StageSet* set) {
   if (set->look.plan == LookPlan{}) return;
   auto destroy = [functions = functions_, device = device_,
-                  images = std::array<vk::NrImage, 8>{set->look.basis, set->look.gauss, set->look.peaks, set->look.history[0], set->look.history[1],
-                                                      set->look.detail_history[0], set->look.detail_history[1], set->look.state}]() mutable {  // the plan's only
+                  images = std::array<vk::NrImage, 10>{set->look.basis, set->look.gauss, set->look.peaks, set->look.history[0], set->look.history[1],
+                                                       set->look.detail_history[0], set->look.detail_history[1], set->look.state,
+                                                       set->look.change_history[0], set->look.change_history[1]}]() mutable {  // the plan's only
     for (vk::NrImage& image : images) {
       vk::DestroyNrImage(functions, device, &image);
     }
@@ -351,6 +342,7 @@ void VkNrPipeline::RetireExposureCheck(StageSet* set) {
     }
   }
   set->check = {};
+  set->auto_exposure.DiscardPending();
 }
 
 bool VkNrPipeline::EnsureExposureCheck() {
@@ -388,19 +380,13 @@ bool VkNrPipeline::EnsureExposureCheck() {
 
 void VkNrPipeline::PollExposureChecks() {
   if (set_->check.buffer == VK_NULL_HANDLE) return;
-  const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
   for (uint32_t step = 0u; step < CHECK_SLOTS; ++step) {
     const uint32_t index = (set_->check.next + step) % CHECK_SLOTS;  // the oldest first
     if (!set_->check.pending[index] || !timeline_.IsComplete(set_->check.marks[index])) continue;
     set_->check.pending[index] = false;
     std::array<float, METER_SAMPLE_FLOATS> texels = {};
     std::memcpy(texels.data(), set_->check.mapped + index * CHECK_STRIDE, sizeof(texels));
-    const ExposureSample sample = ExposureSampleFromTexels(texels);
-    if (set_->auto_exposure.Observe(sample, seconds)) {
-      nr::Log(nr::LogLevel::INFO, AutoLatchMessage(sample, set_->auto_exposure));
-    } else if (!set_->auto_exposure.Latched() && std::isfinite(AutoExposure::OutsideSpan(sample)) && set_->auto_exposure.DebugDue(seconds)) {
-      nr::Log(nr::LogLevel::TRACE, AutoDebugMessage(sample, config_.fixes.auto_mode, config_.fixes.auto_blend, set_->auto_exposure.HeldThroughMove()));  // once every AutoExposure::DEBUG_SECONDS
-    }
+    ObserveExposureSample(set_->auto_exposure, ExposureSampleFromTexels(texels), set_->check.recorded_seconds[index], config_.fixes.auto_blend);
   }
 }
 
@@ -440,11 +426,94 @@ LookPlan VkNrPipeline::LookPlanFor(nr::Size image) const {
   return PlanLook(config_, image, look_storage_);
 }
 
+bool VkNrPipeline::EnsureIntermediates(const SetSizes& sizes, bool pre_sr, const nr::foveation::Grid& foveation) {
+  auto& held = set_->intermediates;
+  if (held.a.image != VK_NULL_HANDLE && held.foveation != foveation) {
+    held.foveation = foveation;
+    held.reset_pending = true;
+    set_->look.history_valid = false;
+    set_->look.change_valid = false;
+  }
+  if (held.a.image != VK_NULL_HANDLE && held.pre_sr == pre_sr && held.sizes == sizes) return true;
+  const bool same_canvas = held.a.image != VK_NULL_HANDLE && held.sizes.canvas == sizes.canvas;
+  Intermediates created = {
+      .a = same_canvas ? held.a : vk::NrImage{},
+      .b = same_canvas ? held.b : vk::NrImage{},
+      .zero_motion = same_canvas ? held.zero_motion : vk::NrImage{},
+      .canvas_motion = same_canvas ? held.canvas_motion : vk::NrImage{},
+      .private_color = held.sizes.private_color == sizes.private_color ? held.private_color : vk::NrImage{},
+      .change = held.sizes.image == sizes.image ? held.change : vk::NrImage{},
+      .sizes = sizes, .pre_sr = pre_sr, .foveation = foveation,
+      .motion_bytes = sizes.canvas.Pixels() * MOTION_BYTES_PER_PIXEL,
+      .last_use = held.last_use,
+  };
+  std::array<vk::NrImage*, 3> allocated{};
+  size_t count = 0u;
+  const auto make = [&](vk::NrImage* image, nr::Size size, bool ngx) {
+    if (image->image != VK_NULL_HANDLE || size.Empty()) return true;
+    allocated[count++] = image;
+    return vk::CreateNrImage(functions_, device_, memory_, VK_FORMAT_R16G16B16A16_SFLOAT, size.width, size.height, MODEL_USAGE, ngx, image);
+  };
+  if (!make(&created.a, sizes.canvas, true) || !make(&created.b, sizes.canvas, true)
+      || !make(&created.private_color, sizes.private_color, false)) {
+    for (size_t i = 0; i < count; ++i) vk::DestroyNrImage(functions_, device_, allocated[i]);
+    LogAllocationFailure(sizes.canvas);
+    return false;
+  }
+  created.bytes = (2u * sizes.canvas.Pixels() + sizes.private_color.Pixels()
+                   + (created.change.image != VK_NULL_HANDLE ? sizes.image.Pixels() : 0u)) * MODEL_BYTES_PER_PIXEL;
+  // Transfer unchanged handles to the new set; only replaced surfaces enter deferred destruction.
+  std::array<vk::NrImage, 6> retired = {held.a, held.b, held.zero_motion, held.canvas_motion, held.private_color, held.change};
+  const std::array<vk::NrImage, 6> kept = {created.a, created.b, created.zero_motion, created.canvas_motion, created.private_color, created.change};
+  bool any = false;
+  for (size_t i = 0; i < retired.size(); ++i) {
+    if (retired[i].image == kept[i].image) retired[i] = {};
+    any |= retired[i].image != VK_NULL_HANDLE;
+  }
+  if (any) {
+    auto destroy = [functions = functions_, device = device_, retired]() mutable {
+      for (auto& image : retired) vk::DestroyNrImage(functions, device, &image);
+    };
+    if (timeline_.IsComplete(held.last_use)) destroy();
+    else timeline_.ReleaseAfter(held.last_use, std::move(destroy));
+  }
+  set_->look.history_valid = false;
+  set_->look.change_valid = false;
+  held = std::move(created);
+  allocation_failure_logged_ = false;
+  return true;
+}
+
+bool VkNrPipeline::EnsureChange(bool required) {
+  auto& set = set_->intermediates;
+  const auto bytes = set.sizes.image.Pixels() * MODEL_BYTES_PER_PIXEL;
+  if (!required) {
+    if (set.change.image != VK_NULL_HANDLE) {
+      auto destroy = [functions = functions_, device = device_, image = set.change]() mutable { vk::DestroyNrImage(functions, device, &image); };
+      if (timeline_.IsComplete(set.last_use)) destroy();
+      else timeline_.ReleaseAfter(set.last_use, std::move(destroy));
+      set.change = {};
+      set.bytes -= bytes;
+    }
+    return true;
+  }
+  if (set.change.image != VK_NULL_HANDLE) return true;
+  if (!vk::CreateNrImage(functions_, device_, memory_, VK_FORMAT_R16G16B16A16_SFLOAT, set.sizes.image.width, set.sizes.image.height,
+                         MODEL_USAGE, false, &set.change)) {
+    LogAllocationFailure(set.sizes.image);  // the caller only learns OUT_OF_MEMORY: the size and the budget are logged here
+    return false;
+  }
+  set.bytes += bytes;
+  return true;
+}
+
 bool VkNrPipeline::EnsureLook(const LookPlan& plan) {
-  if (plan == set_->look.plan) return true;
+  const look::Atlas atlas = plan.shape ? look::MakeAtlas(plan.image) : look::Atlas{};
+  const nr::Size history_size = plan.stabilize ? look::LowHistorySize(atlas, config_.look.detail_radius) : nr::Size{};
+  if (plan == set_->look.plan && history_size == set_->look.history_size) return true;
   RetireLook(set_);
   if (plan == LookPlan{}) return true;
-  LookSurfaces created = {.plan = plan, .atlas = (plan.shape ? look::MakeAtlas(plan.image) : look::Atlas{})};
+  LookSurfaces created = {.plan = plan, .history_size = history_size, .atlas = atlas};
   bool made = true;
   const auto make = [&](bool wanted, nr::Size size, VkFormat format, uint64_t bytes_per_pixel, VkImageUsageFlags usage, vk::NrImage* image) {
     if (!wanted || !made) return;
@@ -455,16 +524,21 @@ bool VkNrPipeline::EnsureLook(const LookPlan& plan) {
   make(plan.shape, created.atlas.size, VK_FORMAT_R16G16B16A16_SFLOAT, MODEL_BYTES_PER_PIXEL, LOOK_USAGE, &created.gauss);
   make(plan.shape, created.atlas.size, VK_FORMAT_R16_SFLOAT, 2u, LOOK_USAGE, &created.peaks);
   for (vk::NrImage& history : created.history) {
-    make(plan.stabilize, created.atlas.size, VK_FORMAT_R16G16B16A16_SFLOAT, MODEL_BYTES_PER_PIXEL, LOOK_USAGE, &history);
+    make(plan.stabilize, history_size, VK_FORMAT_R16G16B16A16_SFLOAT, MODEL_BYTES_PER_PIXEL, LOOK_USAGE, &history);
   }
   for (vk::NrImage& history : created.detail_history) {
     make(plan.detail, plan.image, VK_FORMAT_R16G16B16A16_SFLOAT, MODEL_BYTES_PER_PIXEL, LOOK_USAGE, &history);
   }
   make(plan.stabilize, {1u, 1u}, VK_FORMAT_R32G32B32A32_SFLOAT, STATE_BYTES, VK_IMAGE_USAGE_STORAGE_BIT, &created.state);
+  // The change field's own stabiliser, at the work image whatever the look does with it.
+  for (vk::NrImage& history : created.change_history) {
+    make(plan.change, plan.image, VK_FORMAT_R16G16B16A16_SFLOAT, MODEL_BYTES_PER_PIXEL, LOOK_USAGE, &history);
+  }
   if (!made) {
     // Never used by the GPU: freed here.
     for (vk::NrImage* image : {&created.basis, &created.gauss, &created.peaks, &created.history[0], &created.history[1],
-                               &created.detail_history[0], &created.detail_history[1], &created.state}) {
+                               &created.detail_history[0], &created.detail_history[1], &created.state, &created.change_history[0],
+                               &created.change_history[1]}) {
       vk::DestroyNrImage(functions_, device_, image);
     }
     if (!allocation_failure_logged_) {
@@ -538,6 +612,11 @@ void VkNrPipeline::OpenRecording(VkCommandBuffer buffer, std::span<const vk::NrI
       for (const vk::NrImage* image : {&set_->look.history[0], &set_->look.history[1], &set_->look.detail_history[0], &set_->look.detail_history[1], &set_->look.state}) {
         open(*image);
       }
+      // The change field's pair carries too.
+      if (set_->look.plan.change) {
+        open(set_->look.change_history[0]);
+        open(set_->look.change_history[1]);
+      }
       set_->look.carried = true;
     }
   }
@@ -573,19 +652,21 @@ color::VkSampledView VkNrPipeline::GameExposureView(const NVSDK_NGX_Resource_VK*
 }
 
 void VkNrPipeline::NoteMeterBasis(uint8_t stage, color::Encoding encoding, float input_scale) {
-  const MeterBasis basis = {.stage = stage, .encoding = encoding, .primaries = color::ResolvePrimaries(config_.fixes.primaries, encoding), .input_scale = input_scale};
-  if (set_->exposure.basis == basis) return;
-  set_->exposure.basis = basis;
-  set_->exposure.snap = true;
-  RetireExposureCheck(set_);
+  if (UpdateMeterBasis(set_->exposure.basis, set_->exposure.snap, stage, encoding, config_.fixes.primaries, input_scale)) {
+    RetireExposureCheck(set_);
+  }
 }
 
 VkNrPipeline::ExposureChoice VkNrPipeline::ChooseExposure(color::Encoding encoding, const NVSDK_NGX_Resource_VK* game_texture, float game_factor) {
-  PollExposureChecks();
   const bool game_exposure = (game_texture != nullptr || game_factor != 1.f);
   // Only relative scene-linear images are metered, and the meter needs the look's storage formats (its state is RGBA32F).
   const bool can_meter = (color::Meterable(encoding) && look_storage_);
-  const ExposureDecision decision = DecideExposure(config_.fixes, game_exposure, can_meter, set_->auto_exposure.Latched());
+  ExposureDecision decision = DecideExposure(config_.fixes, game_exposure, can_meter, set_->auto_exposure.Latched());
+  if (decision.Probes()) {
+    PollExposureChecks();
+    decision = DecideExposure(config_.fixes, game_exposure, can_meter, set_->auto_exposure.Latched());
+  }
+  if (!decision.Probes()) RetireExposureCheck(set_);
   if (!decision.WantsState() && set_->exposure.state.image != VK_NULL_HANDLE) {
     RetireExposure(set_);  // InputExposure left Metered or auto-metered: the state is no longer read
   }
@@ -646,6 +727,7 @@ bool VkNrPipeline::RecordMeter(VkCommandBuffer buffer, uint32_t slot, color::VkM
   functions_.vkCmdCopyImageToBuffer(buffer, set_->exposure.state.image, VK_IMAGE_LAYOUT_GENERAL, set_->check.buffer, 1u, &copy);
   const VkMemoryBarrier to_host = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
   functions_.vkCmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0u, 1u, &to_host, 0u, nullptr, 0u, nullptr);
+  set_->check.recorded_seconds[index] = ExposureCheckSeconds();
   set_->check.marks[index] = slot_marks_[slot];
   set_->check.pending[index] = true;
   set_->check.next = (index + 1u) % CHECK_SLOTS;
@@ -673,6 +755,16 @@ void VkNrPipeline::ResolvePass(ID3D12GraphicsCommandList* list, uint32_t index, 
   }
 }
 
+static color::VkStabilizeMotion SampleMotion(const NVSDK_NGX_ImageViewInfo_VK& image, nr::Rect rect,
+                                             const nr::FrameInputs& inputs) {
+  return {
+      .vectors = {.view = image.ImageView, .layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+      .rect = rect,
+      .scale_x = inputs.motion_scale_x,
+      .scale_y = inputs.motion_scale_y,
+  };
+}
+
 color::VkStabilizeMotion VkNrPipeline::StabilizeMotionOf(const nr::FrameInputs& inputs) {
   if (inputs.motion.resource == nullptr) return {};
   const NVSDK_NGX_Resource_VK& motion = *nr::VkResourceOf(inputs.motion.resource);
@@ -680,19 +772,32 @@ color::VkStabilizeMotion VkNrPipeline::StabilizeMotionOf(const nr::FrameInputs& 
   const NVSDK_NGX_ImageViewInfo_VK& image = motion.Resource.ImageViewInfo;
   const std::optional<nr::Rect> rect = MotionRectOf(inputs.motion.rect, {image.Width, image.Height});
   if (!MotionFormatReadable(image.Format) || !rect) return {};
-  return {
-      .vectors = {.view = image.ImageView, .layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-      .rect = *rect,
-      .scale_x = inputs.motion_scale_x,
-      .scale_y = inputs.motion_scale_y,
-  };
+  return SampleMotion(image, *rect, inputs);
+}
+
+bool VkNrPipeline::ConvertWorkMotion(VkCommandBuffer buffer, uint32_t slot, nr::FrameInputs& inputs,
+                                     const color::VkStabilizeMotion& source, const WorkLayout& work) {
+  const vk::NrImage& motion = set_->intermediates.canvas_motion;
+  if (source.vectors.view == VK_NULL_HANDLE || motion.view == VK_NULL_HANDLE || source.rect.width == 0u || source.rect.height == 0u) return false;
+  if (!color_.RecordMotion(buffer, slot,
+      {.source = source.vectors, .region = source.rect, .target = motion.view, .image = work.image, .canvas = set_->intermediates.sizes.canvas,
+       .scale_x = source.scale_x * static_cast<float>(work.image.width) / static_cast<float>(source.rect.width),
+       .scale_y = source.scale_y * static_cast<float>(work.image.height) / static_cast<float>(source.rect.height),
+       .foveation = work.foveation})) return false;
+  HandToNgx(buffer, motion);
+  inputs.motion = {.resource = nr::AsResource(&motion.ngx)};
+  inputs.motion_scale_x = 1.f;
+  inputs.motion_scale_y = 1.f;
+  return true;
 }
 
 float VkNrPipeline::NoteEncoding(const VkDlssTarget& target) {
   const float input_scale = color::InputScale(target.encoding, target.diffuse_white_nits, config_.fixes.linear_unit_nits);
-  // NR's history belongs to one encoding and input scale; a change starts it afresh.
-  if (target.encoding != set_->intermediates.encoding || input_scale != set_->intermediates.input_scale) {
+  const color::Primaries primaries = color::ResolvePrimaries(config_.fixes.primaries, target.encoding);
+  // Model and Look histories belong to one colour basis, independently in each stage set.
+  if (target.encoding != set_->intermediates.encoding || primaries != set_->intermediates.primaries || input_scale != set_->intermediates.input_scale) {
     set_->intermediates.encoding = target.encoding;
+    set_->intermediates.primaries = primaries;
     set_->intermediates.input_scale = input_scale;
     set_->intermediates.reset_pending = true;
   }
@@ -701,11 +806,14 @@ float VkNrPipeline::NoteEncoding(const VkDlssTarget& target) {
 
 VkNrPipeline::AfterNr VkNrPipeline::RecordAfterNr(VkCommandBuffer buffer, uint32_t slot, const color::VkEncodePass& encode, VkImageView nr_output, uint32_t passes_run,
                                                   bool reduced, bool look_ready, color::Upsampling upsampling, const color::VkStabilizeMotion& motion,
-                                                  bool reset) {
+                                                  bool reset, std::optional<ChangeStabilizeInput> change_input) {
   if (set_->look.plan != LookPlan{}) {
     set_->look.last_use = slot_marks_[slot];
   }
   const VkImageView change = set_->intermediates.change.view;
+  if (change == VK_NULL_HANDLE) {
+    return {.view = nr_output, .fused = true, .model_input = passes_run == 1u ? set_->intermediates.a.view : VK_NULL_HANDLE};
+  }
   const bool shape = (look_ready && set_->look.plan.shape);
   // 1. NR's change field and, for the look, NR's input chroma κ_M.
   // A still holds the original FP16 input after one pass; later passes overwrite it through ping-pong.
@@ -713,69 +821,102 @@ VkNrPipeline::AfterNr VkNrPipeline::RecordAfterNr(VkCommandBuffer buffer, uint32
                                           .model_input = (passes_run == 1u ? set_->intermediates.a.view : VK_NULL_HANDLE)})) {
     return {.ok = false};
   }
-  Barrier(buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-  const AfterNr after = {.view = change, .upsampling = (reduced ? std::optional{upsampling} : std::nullopt)};
-  if (!shape) return after;
-  // 2. The pyramids.
-  const look::Atlas& atlas = set_->look.atlas;
-  const look::Bands bands = look::MakeBands(config_.look.detail_radius, atlas.image.height, atlas.levels);
-  color_.RecordPyramid(buffer, slot, {.change = change, .gauss = set_->look.gauss.view, .peaks = set_->look.peaks.view, .atlas = atlas});
-  Barrier(buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-  // 3. The stabiliser: the two levels the low band reads, then the fine band.
-  VkImageView history = VK_NULL_HANDLE;
-  VkImageView detail = VK_NULL_HANDLE;
-  if (set_->look.plan.stabilize) {
-    const uint32_t current = set_->look.current;
-    history = set_->look.history[current].view;
-    color::VkStabilizePass stabilize = {
-        .gauss = set_->look.gauss.view,
-        .previous = set_->look.history[1u - current].view,
-        .current = history,
-        .state = set_->look.state.view,
-        .atlas = atlas,
-        .bands = bands,
-        .rate = look::StabilizeRate(config_.frame_seconds, config_.look.stabilize_ms),
-        .motion_mode = (config_.look.stabilize == look::StabilizeMode::MOTION),
-        .reset = (reset || !set_->look.history_valid),
-        .motion = motion,
-    };
-    color_.RecordStabilize(buffer, slot, stabilize);
-    Barrier(buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-    if (set_->look.plan.detail) {
-      detail = set_->look.detail_history[current].view;
-      stabilize.change = change;
-      stabilize.previous = set_->look.detail_history[1u - current].view;
-      stabilize.current = detail;
-      color_.RecordDetail(buffer, slot, stabilize);
-      Barrier(buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+  color_.ComputeBarrier(buffer);
+  AfterNr after = {.view = change, .upsampling = (reduced ? std::optional{upsampling} : std::nullopt)};
+  if (shape) {
+    // 2. The pyramids.
+    const look::Atlas& atlas = set_->look.atlas;
+    const look::Bands bands = look::MakeBands(config_.look.detail_radius, atlas.image.height, atlas.levels);
+    color_.RecordPyramid(buffer, slot, {.change = change, .gauss = set_->look.gauss.view, .peaks = set_->look.peaks.view, .atlas = atlas});
+    color_.ComputeBarrier(buffer);
+    // 3. The stabiliser: the two levels the low band reads, then the fine band.
+    VkImageView history = VK_NULL_HANDLE;
+    VkImageView detail = VK_NULL_HANDLE;
+    if (set_->look.plan.stabilize) {
+      const uint32_t current = set_->look.current;
+      history = set_->look.history[current].view;
+      color::VkStabilizePass stabilize = {
+          .gauss = set_->look.gauss.view,
+          .previous = set_->look.history[1u - current].view,
+          .current = history,
+          .state = set_->look.state.view,
+          .atlas = atlas,
+          .bands = bands,
+          .rate = look::StabilizeRate(config_.frame_seconds, config_.look.stabilize_ms),
+          .motion_mode = (config_.look.stabilize == look::StabilizeMode::MOTION),
+          .reset = (reset || !set_->look.history_valid),
+          .motion = motion, .packed_history = true,
+      };
+      color_.RecordStabilize(buffer, slot, stabilize);
+      color_.ComputeBarrier(buffer);
+      if (set_->look.plan.detail) {
+        detail = set_->look.detail_history[current].view;
+        stabilize.change = change;
+        stabilize.previous = set_->look.detail_history[1u - current].view;
+        stabilize.current = detail;
+        color_.RecordDetail(buffer, slot, stabilize);
+        color_.ComputeBarrier(buffer);
+      }
+      set_->look.current = 1u - current;
+      set_->look.history_valid = true;
     }
-    set_->look.current = 1u - current;
-    set_->look.history_valid = true;
+    // 4. The shape pass rewrites C in place.
+    color_.RecordShape(buffer, slot,
+                       {.change = change,
+                        .basis = set_->look.basis.view,
+                        .gauss = set_->look.gauss.view,
+                        .peaks = set_->look.peaks.view,
+                        .history = history,
+                        .detail = detail,
+                        .atlas = atlas,
+                        .bands = bands,
+                        .settings = config_.look.shape,
+                        .sdr = color::IsSdr(encode.encoding), .packed_history = true});
+    // C is the shape's storage output and what follows samples it: the change stabiliser, or the decode when it is off.
+    color_.ComputeBarrier(buffer);
   }
-  // 4. The shape pass rewrites C in place.
-  color_.RecordShape(buffer, slot,
-                     {.change = change,
-                      .basis = set_->look.basis.view,
-                      .gauss = set_->look.gauss.view,
-                      .peaks = set_->look.peaks.view,
-                      .history = history,
-                      .detail = detail,
-                      .atlas = atlas,
-                      .bands = bands,
-                      .settings = config_.look.shape,
-                      .sdr = color::IsSdr(encode.encoding)});
-  Barrier(buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+  // 5. The change field's own stabiliser: the field the decode consumes, averaged along the vectors, into the other buffer
+  //    of the pair. It is not part of the look - a look that shapes nothing still has a change field to steady - so it is
+  //    its own step, taken whether or not the look's passes below run.
+  if (look_ready && set_->look.plan.change) {
+    const uint32_t current = set_->look.change_current;
+    const VkImageView stable = set_->look.change_history[current].view;
+    const ChangeStabilizeInput history_input = change_input.value_or(ChangeStabilizeInput{.reset = reset});
+    const bool reset_history = history_input.reset || !set_->look.change_valid;
+    const bool recorded = color_.RecordChangeStabilize(buffer, slot,
+        {.change = change, .previous = set_->look.change_history[1u - current].view, .current = stable,
+         .image = set_->look.plan.image,
+         .rate = look::StabilizeRate(config_.frame_seconds, static_cast<float>(config_.look.stabilize_change_ms)),
+         .reset = reset_history, .motion = history_input.reproject ? motion : color::VkStabilizeMotion{},
+         .flat_denoise = change_input.has_value()});
+    set_->look.change_valid = recorded;
+    if (recorded) {
+      color_.ComputeBarrier(buffer);
+      set_->look.change_current = 1u - current;
+      after.view = stable;
+    }
+  }
   return after;
 }
 
 PipelineResult VkNrPipeline::RecordAfterDlss(VkCommandBuffer buffer, const VkDlssTarget& target, const nr::FrameInputs& inputs, const nr::Controls& controls,
                                              const WorkLayout& layout, const ChainPart& part) {
+  return RecordAfterDlssImpl(buffer, target, inputs, controls, layout, part, false, std::nullopt);
+}
+
+PipelineResult VkNrPipeline::RecordAfterDlssImpl(VkCommandBuffer buffer, const VkDlssTarget& target, const nr::FrameInputs& inputs, const nr::Controls& controls,
+                                                 const WorkLayout& layout, const ChainPart& part, bool motion_is_canvas,
+                                                 std::optional<PresentChangeInput> present_change) {
   if (session_.State() != nr::SessionState::ACTIVE) return {.reason = nr::SkipReason::INACTIVE};
   // The union is read only for an image view (NGX's resource can also be a buffer).
   if (buffer == VK_NULL_HANDLE || target.resource == nullptr || target.resource->Type != NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW || part.set >= STAGE_SETS) {
     return {.reason = nr::SkipReason::INVALID_INPUT};
   }
   set_ = &sets_[part.set];
+  if (!session_.SliceRuns(part.slice)) {
+    set_->intermediates.reset_pending = true;
+    return {.reason = session_.SliceSkipReason(part.slice)};
+  }
   const NVSDK_NGX_ImageViewInfo_VK& output = target.resource->Resource.ImageViewInfo;
   nr::Rect region = target.region;
   if (region.width == 0u && region.height == 0u) {
@@ -785,57 +926,47 @@ PipelineResult VkNrPipeline::RecordAfterDlss(VkCommandBuffer buffer, const VkDls
   if (size.Empty() || uint64_t{region.x} + region.width > output.Width || uint64_t{region.y} + region.height > output.Height) {
     return {.reason = nr::SkipReason::INVALID_INPUT};
   }
+  if (!nr::MeetsNrFloor(size)) {
+    set_->intermediates.reset_pending = true;
+    return {.reason = nr::SkipReason::FRAME_TOO_SMALL};
+  }
   const WorkLayout work = ResolveLayout(layout, size);
-  if (work.canvas.width < work.image.width || work.canvas.height < work.image.height) return {.reason = nr::SkipReason::INVALID_INPUT};
-  // Eligibility, in AfterDlssSource::Run's order. Nothing is recorded for any of these. The floor holds for the output and for the canvas NR runs at.
-  if (!nr::MeetsNrFloor(size) || !nr::MeetsNrFloor(work.canvas)) return {.reason = nr::SkipReason::FRAME_TOO_SMALL};
   if (!color::VkColorPipeline::OutputVariantOf(output.Format)) return {.reason = nr::SkipReason::UNSUPPORTED_FORMAT};
-  if (controls.intensity <= 0.f) return {.reason = nr::SkipReason::INTENSITY_ZERO};  // exact pass-through: the Output stays bit-identical
+  if (!config_.keep_faces.show_mask && !session_.SliceHasIntensity(part.slice, controls, config_.later_controls)) {
+    set_->intermediates.reset_pending = true;
+    return {.reason = nr::SkipReason::INTENSITY_ZERO};
+  }
   // Every pipeline exists before the encode is recorded, so a decode that cannot be built never leaves NR running unused.
   if (!color_.Prepare(output.Format)) return {.reason = nr::SkipReason::PIPELINE_FAILED};
 
-  const uint32_t slot = next_slot_;
-  if (!timeline_.IsComplete(slot_marks_[slot])) return {.reason = nr::SkipReason::DESCRIPTORS_BUSY};
-  const bool game_motion = (inputs.motion.resource != nullptr);
+  const uint32_t slot = timeline_.FindReusableSlot(slot_marks_, next_slot_);
+  if (slot == slot_marks_.size()) return {.reason = nr::SkipReason::DESCRIPTORS_BUSY};
+  const bool foveated = work.foveation.active();
+  const bool remap_motion = foveated && !motion_is_canvas;
+  const color::VkStabilizeMotion source_motion = StabilizeMotionOf(inputs);
+  const bool copy_motion = remap_motion && source_motion.vectors.view != VK_NULL_HANDLE;
+  const bool game_motion = copy_motion || (!remap_motion && inputs.motion.resource != nullptr);
+  if (copy_motion && !color_.PrepareMotion()) return {.reason = nr::SkipReason::PIPELINE_FAILED};
   const bool reduced = (work.image != size);
-  // The set: A and B at the canvas, and the required change field at the work image. A different layout (or the other placement's set)
-  // reallocates it (the old one retires at its mark).
-  const SetSizes sizes = {.output = size, .image = work.image, .canvas = work.canvas};
-  if (set_->intermediates.a.image == VK_NULL_HANDLE || set_->intermediates.pre_sr || set_->intermediates.sizes != sizes) {
-    RetireSet(set_);
-    Intermediates created = {
-        .sizes = sizes,
-        .bytes = (work.canvas.Pixels() * 2u + work.image.Pixels()) * MODEL_BYTES_PER_PIXEL,
-        .motion_bytes = work.canvas.Pixels() * MOTION_BYTES_PER_PIXEL,
-    };
-    const bool made =
-        vk::CreateNrImage(functions_, device_, memory_, VK_FORMAT_R16G16B16A16_SFLOAT, work.canvas.width, work.canvas.height, MODEL_USAGE, true, &created.a)
-        && vk::CreateNrImage(functions_, device_, memory_, VK_FORMAT_R16G16B16A16_SFLOAT, work.canvas.width, work.canvas.height, MODEL_USAGE, true, &created.b)
-        && vk::CreateNrImage(functions_, device_, memory_, VK_FORMAT_R16G16B16A16_SFLOAT, work.image.width, work.image.height, MODEL_USAGE, false,
-                             &created.change);
-    if (!made) {
-      for (vk::NrImage* image : {&created.a, &created.b, &created.change}) {
-        vk::DestroyNrImage(functions_, device_, image);
-      }
-      LogAllocationFailure(work.canvas);
-      return {.reason = nr::SkipReason::OUT_OF_MEMORY};
-    }
-    allocation_failure_logged_ = false;
-    set_->intermediates = std::move(created);
-  }
-  // The zero motion only once a frame has no game motion (a DLSS game nearly always passes its own).
-  if (!game_motion && set_->intermediates.zero_motion.image == VK_NULL_HANDLE
-      && !vk::CreateNrImage(functions_, device_, memory_, VK_FORMAT_R16G16_SFLOAT, work.canvas.width, work.canvas.height, MOTION_USAGE, false,
-                            &set_->intermediates.zero_motion)) {
-    LogAllocationFailure(work.canvas);
+  const SetSizes sizes = {.output = size, .image = work.image, .canvas = work.image};
+  if (!EnsureIntermediates(sizes, false, work.foveation)) return {.reason = nr::SkipReason::OUT_OF_MEMORY};
+  // Allocate either the remap target or fallback lazily; a frame that binds the source in place needs neither.
+  vk::NrImage* const motion_target = copy_motion ? &set_->intermediates.canvas_motion
+                                    : !game_motion ? &set_->intermediates.zero_motion : nullptr;
+  if (motion_target != nullptr && motion_target->image == VK_NULL_HANDLE
+      && !vk::CreateNrImage(functions_, device_, memory_, VK_FORMAT_R16G16_SFLOAT, work.image.width, work.image.height, MOTION_USAGE, false,
+                            motion_target)) {
+    LogAllocationFailure(work.image);
     return {.reason = nr::SkipReason::OUT_OF_MEMORY};
   }
-  const bool look_ready = EnsureLook(LookPlanFor(work.image));  // before the fit, like the set
+  const auto look_plan = LookPlanFor(work.image);
+  if (!EnsureChange(reduced || foveated || look_plan.shape || look_plan.change)) return {.reason = nr::SkipReason::OUT_OF_MEMORY};
+  const bool look_ready = EnsureLook(look_plan);  // before the fit, like the set
   nr::FrameInputs frame_inputs = inputs;
-  PrepareFaces(work.canvas, controls, part.slice, &frame_inputs);  // Keep faces: its surfaces before the fit and the opening, like the look's
+  PrepareFaces(work.image, controls, part.slice, &frame_inputs);  // Keep faces: its surfaces before the fit and the opening, like the look's
   // The GPU reads this slot's constants, and the intermediates, until this recording completes: the current frame, and the token the caller issued before
   // recording (every mark taken from here on includes it).
-  slot_marks_[slot] = timeline_.MarkNow();
+  slot_marks_[slot] = timeline_.MarkNow(!present_change.has_value());
   set_->intermediates.last_use = slot_marks_[slot];
   // OpenRecording below transitions the look's and Keep faces' images whenever they exist, whether or not NR then runs and uses them, so
   // this recording is their last use too.
@@ -854,7 +985,8 @@ PipelineResult VkNrPipeline::RecordAfterDlss(VkCommandBuffer buffer, const VkDls
 
   // 1. The opening barrier: DLSS's write of the Output (and whatever else the game recorded before) is visible to Uplift's reads and writes, and A, B, the
   // change field, the zero motion and the look's surfaces move UNDEFINED -> GENERAL (their contents are rewritten in full every recording).
-  const std::array<const vk::NrImage*, 8> opened = {&set_->intermediates.a, &set_->intermediates.b, &set_->intermediates.zero_motion, &set_->intermediates.change, &set_->faces.twin,
+  const std::array<const vk::NrImage*, 9> opened = {&set_->intermediates.a, &set_->intermediates.b, &set_->intermediates.zero_motion, &set_->intermediates.change,
+                                                    &set_->intermediates.canvas_motion, &set_->faces.twin,
                                                     &set_->faces.detail, &set_->faces.atlas, &set_->faces.fill};
   OpenRecording(buffer, opened, true);
 
@@ -873,8 +1005,9 @@ PipelineResult VkNrPipeline::RecordAfterDlss(VkCommandBuffer buffer, const VkDls
       .exposure = exposure.view,
       .exposure_factor = exposure.factor,
       .region = region,
-      .canvas = work.canvas,
+      .canvas = work.image,
       .options = options,
+      .foveation = work.foveation,
   };
   // InputExposure = Metered: the meter reads the region the encode reads, in place, and the encode and the decode read its state as their exposure.
   // it also runs for Auto's check, where a failed dispatch only skips that sample. A dispatch fails when the source format's meter pipeline is missing;
@@ -894,28 +1027,32 @@ PipelineResult VkNrPipeline::RecordAfterDlss(VkCommandBuffer buffer, const VkDls
     return {.recorded = true, .reason = nr::SkipReason::ENCODE_FAILED, .motion_source = motion_source};
   }
 
-  // 3. The NR passes, with the game's motion vectors bound in place (the zero motion otherwise), the per-pass model controls, and each later pass's own
-  // Transfer/Colour strength (the resolver, between the passes).
-  if (game_motion) {
+  // 3. NR reads the vectors in the same coordinates as the encoded colour.
+  if (copy_motion) {
+    if (!ConvertWorkMotion(buffer, slot, frame_inputs, source_motion, work)) {
+      set_->intermediates.reset_pending = true;
+      return {.recorded = true, .reason = nr::SkipReason::ENCODE_FAILED};
+    }
+  } else if (game_motion) {
     Barrier(buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
   } else {
-    // NGX reads the zero motion as an input (ReadWrite false), so it is handed over in SHADER_READ_ONLY_OPTIMAL, as a game's own
-    // motion vectors are; the next recording starts it from UNDEFINED again.
     HandToNgx(buffer, set_->intermediates.zero_motion);
-  }
-  if (!game_motion) {
     frame_inputs.motion = {.resource = nr::AsResource(&set_->intermediates.zero_motion.ngx)};
     frame_inputs.motion_scale_x = 1.f;
     frame_inputs.motion_scale_y = 1.f;
   }
   frame_inputs.reset_hint = (inputs.reset_hint || set_->intermediates.reset_pending);
+  const bool change_reset = present_change && (present_change->reset || set_->intermediates.reset_pending);
+  if (foveated) {
+    frame_inputs.depth = {};
+  }
   frame_inputs.later_passes = config_.later_controls;
   frame_inputs.resolver = this;
   resolve_slot_ = slot;
   const uint64_t held = HeldBytes();  // allocated before the fit: charged as the chain's surfaces and credited as held
   const nr::EvaluateResult evaluated = session_.Evaluate(
       nr::AsList(buffer),
-      {.a = nr::AsResource(&set_->intermediates.a.ngx), .b = nr::AsResource(&set_->intermediates.b.ngx), .size = work.canvas, .surface_bytes = held, .held_intermediate_bytes = held},
+      {.a = nr::AsResource(&set_->intermediates.a.ngx), .b = nr::AsResource(&set_->intermediates.b.ngx), .size = work.image, .surface_bytes = held, .held_intermediate_bytes = held},
       frame_inputs, controls, part.slice);
   const bool from_session = nr::SessionWroteMessage(evaluated.reason);
   if (evaluated.output == nullptr) {
@@ -928,10 +1065,19 @@ PipelineResult VkNrPipeline::RecordAfterDlss(VkCommandBuffer buffer, const VkDls
   const VkImageView nr_output = (evaluated.output == nr::AsResource(&set_->intermediates.a.ngx) ? set_->intermediates.a.view : set_->intermediates.b.view);
   if (faces_ran_ && config_.keep_faces.show_mask) {
     // Show the face mask: the mask tinted into NR's result, which the change field and the decode then carry to the image.
-    color_.RecordFacesShow(buffer, slot, nr_output, set_->faces.twin.view, work.canvas);
+    color_.RecordFacesShow(buffer, slot, nr_output, set_->faces.twin.view, work.image);
     Barrier(buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
   }
-  const AfterNr after = RecordAfterNr(buffer, slot, encode, nr_output, evaluated.passes_run, reduced, look_ready, work.upsampling, StabilizeMotionOf(inputs), frame_inputs.reset_hint);
+  // NGX's zero-filled inputs are not usable reprojection vectors.
+  const color::VkStabilizeMotion stabilize_motion = !game_motion || inputs.motion.resource == nr::AsResource(&present_.stand_in.ngx)
+      ? color::VkStabilizeMotion{} : (copy_motion ? StabilizeMotionOf(frame_inputs) : source_motion);
+  std::optional<ChangeStabilizeInput> change_input;
+  if (present_change) {
+    if (stabilize_motion.vectors.view == VK_NULL_HANDLE) present_change->motion.source = MotionSource::NONE;
+    change_input = set_->present_change_history.Advance(present_change->motion, change_reset);
+  }
+  const AfterNr after = RecordAfterNr(buffer, slot, encode, nr_output, evaluated.passes_run, reduced, look_ready, work.upsampling,
+                                      stabilize_motion, frame_inputs.reset_hint, change_input);
   if (!after.ok) {
     return {.recorded = true, .reason = nr::SkipReason::ENCODE_FAILED, .motion_source = motion_source, .motion_scale_x = frame_inputs.motion_scale_x, .motion_scale_y = frame_inputs.motion_scale_y};
   }
@@ -944,6 +1090,8 @@ PipelineResult VkNrPipeline::RecordAfterDlss(VkCommandBuffer buffer, const VkDls
                             .nr_output = after.view,
                             .origin_x = region.x,
                             .origin_y = region.y,
+                            .target_width = output.Width,
+                            .target_height = output.Height,
                             .width = size.width,
                             .height = size.height,
                             .encoding = target.encoding,
@@ -955,9 +1103,9 @@ PipelineResult VkNrPipeline::RecordAfterDlss(VkCommandBuffer buffer, const VkDls
                             .source_x = region.x,
                             .source_y = region.y,
                             .upsampling = after.upsampling,
-                            .options = options,
+                            .options = options | (after.fused ? color::shader_options::FUSED_CHANGE : 0u),
                             .chroma_clamp = config_.fixes.chroma_clamp,
-                            .mask = BoundMask(slot)})) {
+                            .mask = BoundMask(slot), .foveation = work.foveation, .model_input = after.model_input})) {
     return {.recorded = true, .reason = nr::SkipReason::DECODE_FAILED, .motion_source = motion_source, .motion_scale_x = frame_inputs.motion_scale_x, .motion_scale_y = frame_inputs.motion_scale_y};
   }
   Barrier(buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -979,65 +1127,42 @@ PipelineResult VkNrPipeline::RecordPreSr(VkCommandBuffer buffer, const VkDlssTar
   }
   // A colour format the sampled encode reads; Intensity 0 swaps nothing either (exact pass-through).
   if (!PreSrColorFormatSupported(game.Format)) return {.reason = nr::SkipReason::UNSUPPORTED_FORMAT};
-  if (controls.intensity <= 0.f) return {.reason = nr::SkipReason::INTENSITY_ZERO};
+  if (!session_.SliceRuns(part.slice)) {
+    set_->intermediates.reset_pending = true;
+    return {.reason = session_.SliceSkipReason(part.slice)};
+  }
+  if (!config_.keep_faces.show_mask && !session_.SliceHasIntensity(part.slice, controls, config_.later_controls)) {
+    set_->intermediates.reset_pending = true;
+    return {.reason = nr::SkipReason::INTENSITY_ZERO};
+  }
   // The set and the feature are keyed on the settled work image, never the per-frame render region. A region that is not the
   // settled image is resampled into it, and the decode upsamples NR's change back to the region, as on Direct3D 12.
   const WorkLayout work = ResolveLayout(layout, size);
   const nr::Size image = work.image;
-  const nr::Size canvas = work.canvas;
-  if (canvas.width < image.width || canvas.height < image.height) return {.reason = nr::SkipReason::INVALID_INPUT};
-  if (!nr::MeetsNrFloor(canvas)) return {.reason = nr::SkipReason::FRAME_TOO_SMALL};  // the floor holds for the canvas, never below it
-  // The game's motion vectors: bound in place at the image's own size, copied into a canvas texture in a canvas (tools/nrspike's e9: only float formats can be copied; the
-  // rest bind the zero texture there). Their region lies inside their texture.
+  const nr::Size canvas = PreSrCanvasSize(image);
+  const bool padded = canvas != image;
+  // Remapping requires readable float vectors. Otherwise use zero motion when a copy is needed.
   const bool game_motion = (inputs.motion.resource != nullptr);
-  const bool in_canvas = (canvas != image);
-  nr::Rect motion_region = inputs.motion.rect;
-  bool motion_readable = false;
+  const bool foveated = work.foveation.active();
+  const bool remap_motion = padded || foveated;
+  std::optional<color::VkStabilizeMotion> source_motion;
   if (game_motion) {
     const NVSDK_NGX_Resource_VK& motion = *nr::VkResourceOf(inputs.motion.resource);
     if (motion.Type != NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW) return {.reason = nr::SkipReason::INVALID_INPUT};
     const NVSDK_NGX_ImageViewInfo_VK& motion_image = motion.Resource.ImageViewInfo;
-    if (motion_region.width == 0u || motion_region.height == 0u) {
-      motion_region = {.x = 0u, .y = 0u, .width = motion_image.Width, .height = motion_image.Height};
-    }
-    if (uint64_t{motion_region.x} + motion_region.width > motion_image.Width || uint64_t{motion_region.y} + motion_region.height > motion_image.Height) {
-      return {.reason = nr::SkipReason::MOTION_OUTSIDE_TEXTURE};
-    }
-    motion_readable = MotionFormatReadable(motion_image.Format);
+    const auto rect = MotionRectOf(inputs.motion.rect, {motion_image.Width, motion_image.Height});
+    if (!rect) return {.reason = nr::SkipReason::MOTION_OUTSIDE_TEXTURE};
+    if (MotionFormatReadable(motion_image.Format)) source_motion = SampleMotion(motion_image, *rect, inputs);
   }
-  const bool copy_motion = (in_canvas && game_motion && motion_readable);
-  const bool use_zero_motion = (!game_motion || (in_canvas && !motion_readable));
-  if (!color_.PreparePreSr()) return {.reason = nr::SkipReason::PIPELINE_FAILED};
+  const bool copy_motion = remap_motion && source_motion.has_value();
+  const bool use_zero_motion = !game_motion || (remap_motion && !copy_motion);
+  if (!color_.PreparePreSr() || (copy_motion && !color_.PrepareMotion())) return {.reason = nr::SkipReason::PIPELINE_FAILED};
 
-  const uint32_t slot = next_slot_;
-  if (!timeline_.IsComplete(slot_marks_[slot])) return {.reason = nr::SkipReason::DESCRIPTORS_BUSY};
+  const uint32_t slot = timeline_.FindReusableSlot(slot_marks_, next_slot_);
+  if (slot == slot_marks_.size()) return {.reason = nr::SkipReason::DESCRIPTORS_BUSY};
   const nr::Size color_size = {game.Width, game.Height};
-  // The change field always exists here: whether a frame needs it depends on its render region, which the set is not keyed on.
   const SetSizes sizes = {.output = image, .image = image, .canvas = canvas, .private_color = color_size};
-  if (set_->intermediates.a.image == VK_NULL_HANDLE || !set_->intermediates.pre_sr || set_->intermediates.sizes != sizes) {
-    RetireSet(set_);
-    Intermediates created = {
-        .sizes = sizes,
-        .pre_sr = true,
-        .bytes = (canvas.Pixels() * 2u + color_size.Pixels() + image.Pixels()) * MODEL_BYTES_PER_PIXEL,
-        .motion_bytes = canvas.Pixels() * MOTION_BYTES_PER_PIXEL,
-    };
-    const bool made =
-        vk::CreateNrImage(functions_, device_, memory_, VK_FORMAT_R16G16B16A16_SFLOAT, canvas.width, canvas.height, MODEL_USAGE, true, &created.a)
-        && vk::CreateNrImage(functions_, device_, memory_, VK_FORMAT_R16G16B16A16_SFLOAT, canvas.width, canvas.height, MODEL_USAGE, true, &created.b)
-        && vk::CreateNrImage(functions_, device_, memory_, VK_FORMAT_R16G16B16A16_SFLOAT, color_size.width, color_size.height, MODEL_USAGE, false,
-                             &created.private_color)
-        && vk::CreateNrImage(functions_, device_, memory_, VK_FORMAT_R16G16B16A16_SFLOAT, image.width, image.height, MODEL_USAGE, false, &created.change);
-    if (!made) {
-      for (vk::NrImage* made_image : {&created.a, &created.b, &created.private_color, &created.change}) {
-        vk::DestroyNrImage(functions_, device_, made_image);
-      }
-      LogAllocationFailure(canvas);
-      return {.reason = nr::SkipReason::OUT_OF_MEMORY};
-    }
-    allocation_failure_logged_ = false;
-    set_->intermediates = std::move(created);
-  }
+  if (!EnsureIntermediates(sizes, true, work.foveation)) return {.reason = nr::SkipReason::OUT_OF_MEMORY};
   // The motion images, made at the first frame that needs each, at the canvas size, and freed with the set.
   const bool motion_failed =
       (use_zero_motion && set_->intermediates.zero_motion.image == VK_NULL_HANDLE
@@ -1050,10 +1175,12 @@ PipelineResult VkNrPipeline::RecordPreSr(VkCommandBuffer buffer, const VkDlssTar
     return {.reason = nr::SkipReason::OUT_OF_MEMORY};
   }
   const bool reduced = (image != size);
-  const bool look_ready = EnsureLook(LookPlanFor(image));  // before the fit, like the set; C stays the main set's
+  const auto look_plan = LookPlanFor(image);
+  if (!EnsureChange(reduced || foveated || look_plan.shape || look_plan.change)) return {.reason = nr::SkipReason::OUT_OF_MEMORY};
+  const bool look_ready = EnsureLook(look_plan);  // before the fit, like the set; C stays the main set's
   nr::FrameInputs frame_inputs = inputs;
   PrepareFaces(canvas, controls, part.slice, &frame_inputs);  // Keep faces: its surfaces before the fit and the opening, like the look's
-  slot_marks_[slot] = timeline_.MarkNow();
+  slot_marks_[slot] = timeline_.MarkNow(true);
   set_->intermediates.last_use = slot_marks_[slot];
   // OpenRecording below transitions the look's and Keep faces' images whenever they exist, whether or not NR then runs and uses them, so
   // this recording is their last use too.
@@ -1077,9 +1204,9 @@ PipelineResult VkNrPipeline::RecordPreSr(VkCommandBuffer buffer, const VkDlssTar
                                                      &set_->faces.atlas, &set_->faces.fill};
   OpenRecording(buffer, opened, true);
 
-  // 2. Encode the region straight from the game's Color, resampled to the work image and mirror-padded into the canvas; no Uplift copy of it, and no
+  // 2. Encode the region straight from the game's Color, resampled and mirror-padded when needed; no Uplift copy of it, and no
   // transition of it.
-  const MotionSource motion_source = ((game_motion && (!in_canvas || motion_readable)) ? MotionSource::DIRECT : MotionSource::NONE);
+  const MotionSource motion_source = (use_zero_motion ? MotionSource::NONE : MotionSource::DIRECT);
   const color::VkEncodePass encode = {
       .source = game.ImageView,
       .source_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -1095,6 +1222,7 @@ PipelineResult VkNrPipeline::RecordPreSr(VkCommandBuffer buffer, const VkDlssTar
       .region = region,
       .canvas = canvas,
       .options = options,
+      .foveation = work.foveation,
   };
   if (exposure.metered || exposure.probe) {
     const bool recorded = RecordMeter(buffer, slot,
@@ -1111,22 +1239,12 @@ PipelineResult VkNrPipeline::RecordPreSr(VkCommandBuffer buffer, const VkDlssTar
     return {.recorded = true, .reason = nr::SkipReason::ENCODE_FAILED};
   }
 
-  // 3. In a canvas the game's motion vectors move into canvas pixels, mirrored like the image (negating the mirrored axis), bound with the canvas as their
-  // subrect and a scale of (1, 1). The motion image NGX reads is handed over in SHADER_READ_ONLY_OPTIMAL, as a game's own vectors are.
+  // 3. Remap motion into the foveated work grid or the mirror-padded canvas.
   if (copy_motion) {
-    color_.RecordMotion(buffer, slot,
-                        {.source = {.view = nr::VkResourceOf(inputs.motion.resource)->Resource.ImageViewInfo.ImageView,
-                                    .layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                         .region = motion_region,
-                         .target = set_->intermediates.canvas_motion.view,
-                         .image = image,
-                         .canvas = canvas,
-                         .scale_x = inputs.motion_scale_x * static_cast<float>(image.width) / static_cast<float>(motion_region.width),
-                         .scale_y = inputs.motion_scale_y * static_cast<float>(image.height) / static_cast<float>(motion_region.height)});
-    HandToNgx(buffer, set_->intermediates.canvas_motion);
-    frame_inputs.motion = {.resource = nr::AsResource(&set_->intermediates.canvas_motion.ngx)};
-    frame_inputs.motion_scale_x = 1.f;
-    frame_inputs.motion_scale_y = 1.f;
+    if (!ConvertWorkMotion(buffer, slot, frame_inputs, *source_motion, work)) {
+      set_->intermediates.reset_pending = true;
+      return {.recorded = true, .reason = nr::SkipReason::ENCODE_FAILED};
+    }
   } else if (use_zero_motion) {
     HandToNgx(buffer, set_->intermediates.zero_motion);
     frame_inputs.motion = {.resource = nr::AsResource(&set_->intermediates.zero_motion.ngx)};
@@ -1136,10 +1254,13 @@ PipelineResult VkNrPipeline::RecordPreSr(VkCommandBuffer buffer, const VkDlssTar
     Barrier(buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);  // the game's own vectors, bound in place
   }
   frame_inputs.reset_hint = (inputs.reset_hint || set_->intermediates.reset_pending);
+  if (foveated) {
+    frame_inputs.depth = {};
+  }
   frame_inputs.later_passes = config_.later_controls;
   frame_inputs.resolver = this;
   resolve_slot_ = slot;
-  // 4. NR on the canvas (or the image), with each later pass's own strengths (the resolver).
+  // 4. NR on the canvas (or the unpadded work image), with the later passes' strengths and Keep faces.
   const uint64_t held = HeldBytes();
   const nr::EvaluateResult evaluated = session_.Evaluate(
       nr::AsList(buffer),
@@ -1151,15 +1272,17 @@ PipelineResult VkNrPipeline::RecordPreSr(VkCommandBuffer buffer, const VkDlssTar
   }
   set_->intermediates.reset_pending = false;  // only a frame that ran NR pays off the owed reset
 
-  // 5. The required change field and optional look stage. The stabiliser runs on the game's own vectors (`inputs`, not
-  // the canvas copy), since it acts on the image, as on Direct3D 12.
+  // 5. Compose and optionally shape the change over the unpadded work image.
   Barrier(buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
   const VkImageView nr_output = (evaluated.output == nr::AsResource(&set_->intermediates.a.ngx) ? set_->intermediates.a.view : set_->intermediates.b.view);
   if (faces_ran_ && config_.keep_faces.show_mask) {
     color_.RecordFacesShow(buffer, slot, nr_output, set_->faces.twin.view, canvas);  // Show the face mask, as after DLSS
     Barrier(buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
   }
-  const AfterNr after = RecordAfterNr(buffer, slot, encode, nr_output, evaluated.passes_run, reduced, look_ready, work.upsampling, StabilizeMotionOf(inputs), frame_inputs.reset_hint);
+  const color::VkStabilizeMotion stabilize_motion = copy_motion && foveated ? StabilizeMotionOf(frame_inputs)
+      : source_motion.value_or(color::VkStabilizeMotion{});
+  const AfterNr after = RecordAfterNr(buffer, slot, encode, nr_output, evaluated.passes_run, reduced, look_ready, work.upsampling,
+                                      stabilize_motion, frame_inputs.reset_hint);
   if (!after.ok) {
     return {.recorded = true, .reason = nr::SkipReason::ENCODE_FAILED, .motion_source = motion_source, .motion_scale_x = inputs.motion_scale_x, .motion_scale_y = inputs.motion_scale_y};
   }
@@ -1172,6 +1295,8 @@ PipelineResult VkNrPipeline::RecordPreSr(VkCommandBuffer buffer, const VkDlssTar
                             .nr_output = after.view,
                             .origin_x = region.x,
                             .origin_y = region.y,
+                            .target_width = game.Width,
+                            .target_height = game.Height,
                             .width = size.width,
                             .height = size.height,
                             .encoding = color.encoding,
@@ -1183,9 +1308,9 @@ PipelineResult VkNrPipeline::RecordPreSr(VkCommandBuffer buffer, const VkDlssTar
                             .source_x = region.x,
                             .source_y = region.y,
                             .upsampling = after.upsampling,
-                            .options = options,
+                            .options = options | (after.fused ? color::shader_options::FUSED_CHANGE : 0u),
                             .chroma_clamp = config_.fixes.chroma_clamp,
-                            .mask = BoundMask(slot)})) {
+                            .mask = BoundMask(slot), .foveation = work.foveation, .model_input = after.model_input})) {
     return {.recorded = true, .reason = nr::SkipReason::DECODE_FAILED, .motion_source = motion_source, .motion_scale_x = inputs.motion_scale_x, .motion_scale_y = inputs.motion_scale_y};
   }
   HandToNgx(buffer, set_->intermediates.private_color);
@@ -1193,11 +1318,12 @@ PipelineResult VkNrPipeline::RecordPreSr(VkCommandBuffer buffer, const VkDlssTar
 }
 
 PresentMotionWrite VkNrPipeline::RecordPresentMotion(VkCommandBuffer buffer, const color::VkSampledView& motion, nr::Rect region, float scale_x,
-                                                     float scale_y, uint64_t frame, bool flip_y, float offset_x, float offset_y) {
+                                                     float scale_y, uint64_t frame, bool flip_y, float offset_x, float offset_y,
+                                                     std::shared_ptr<vk::NrCompletion::MotionProducer> producer) {
   const nr::Size size = {region.width, region.height};
   if (buffer == VK_NULL_HANDLE || motion.view == VK_NULL_HANDLE || size.Empty() || frame == 0u || !color_.PrepareMotion()) return PresentMotionWrite::NO_INPUT;
-  const uint32_t ring_slot = next_slot_;
-  if (!timeline_.IsComplete(slot_marks_[ring_slot])) return PresentMotionWrite::RING_BUSY;
+  const uint32_t ring_slot = timeline_.FindReusableSlot(slot_marks_, next_slot_);
+  if (ring_slot == slot_marks_.size()) return PresentMotionWrite::RING_BUSY;
   // A new size: the ring is made again at its smallest (the old slots retire at their marks). A copy that is still in use is never overwritten: the frame goes
   // without one (its present binds an older copy: PresentMotion).
   if (present_motion_size_ != size || present_motion_[0].image.image == VK_NULL_HANDLE) {
@@ -1222,7 +1348,7 @@ PresentMotionWrite VkNrPipeline::RecordPresentMotion(VkCommandBuffer buffer, con
     return PresentMotionWrite::SLOT_BUSY;
   }
   // The GPU reads this ring slot's constants until this recording completes: the current frame, and the token the caller issued before recording.
-  slot_marks_[ring_slot] = timeline_.MarkNow();
+  slot_marks_[ring_slot] = timeline_.MarkNow(true);
   next_slot_ = (ring_slot + 1u) % color::VkColorPipeline::RING_SLOTS;
   // The slot's contents are rewritten in full: UNDEFINED -> GENERAL, the motion copy at the region's own size (an image = canvas = region copy), then handed over
   // in SHADER_READ_ONLY_OPTIMAL for the bridge's copy-in.
@@ -1233,21 +1359,23 @@ PresentMotionWrite VkNrPipeline::RecordPresentMotion(VkCommandBuffer buffer, con
                        .offset_x = offset_x, .offset_y = offset_y, .flip_y = flip_y});
   HandToNgx(buffer, copy.image);
   copy.frame = frame;
+  copy.producer = std::move(producer);
   copy.last_use = slot_marks_[ring_slot];
   return PresentMotionWrite::WRITTEN;
 }
 
-std::array<uint64_t, VkNrPipeline::PRESENT_MOTION_SLOTS> VkNrPipeline::PresentMotionFrames() const {
+std::array<uint64_t, VkNrPipeline::PRESENT_MOTION_SLOTS> VkNrPipeline::PresentMotionFrames(const MotionReady& ready) const {
   std::array<uint64_t, PRESENT_MOTION_SLOTS> frames = {};
   for (size_t index = 0u; index < PRESENT_MOTION_SLOTS; ++index) {
-    frames[index] = (present_motion_[index].image.image != VK_NULL_HANDLE ? present_motion_[index].frame : 0u);
+    const auto& copy = present_motion_[index];
+    if (copy.image.image != VK_NULL_HANDLE && (!ready || (copy.producer && ready(*copy.producer)))) frames[index] = copy.frame;
   }
   return frames;
 }
 
-vk::NrImage VkNrPipeline::PresentMotion(uint64_t frame, uint64_t* age) {
-  const std::array<uint64_t, PRESENT_MOTION_SLOTS> frames = PresentMotionFrames();
-  const PresentMotionPick pick = PickPresentMotion(frames, frame);
+vk::NrImage VkNrPipeline::PresentMotion(uint64_t frame, uint64_t* age, uint64_t max_age, const MotionReady& ready) {
+  const std::array<uint64_t, PRESENT_MOTION_SLOTS> frames = PresentMotionFrames(ready);
+  const PresentMotionPick pick = PickPresentMotion(frames, frame, max_age);
   if (!pick.slot) return {};
   PresentMotionSlot& copy = present_motion_[*pick.slot];
   copy.last_use = timeline_.MarkNow();  // NR or the bridge's copy-in reads it in this frame
@@ -1257,9 +1385,10 @@ vk::NrImage VkNrPipeline::PresentMotion(uint64_t frame, uint64_t* age) {
   return copy.image;
 }
 
-bool VkNrPipeline::HasPresentMotion(uint64_t frame) const {
-  const std::array<uint64_t, PRESENT_MOTION_SLOTS> frames = PresentMotionFrames();
-  return PickPresentMotion(frames, frame).slot.has_value();
+bool VkNrPipeline::HasPresentMotion(uint64_t frame, uint64_t max_age, const MotionReady& ready) const {
+  // The same readiness filter PresentMotion binds with: an unfiltered answer calls a copy in flight "present", which hides the very gap this reports.
+  const std::array<uint64_t, PRESENT_MOTION_SLOTS> frames = PresentMotionFrames(ready);
+  return PickPresentMotion(frames, frame, max_age).slot.has_value();
 }
 
 bool VkNrPipeline::MakePresentMotionSlots(size_t first, size_t end, nr::Size size) {
@@ -1293,21 +1422,21 @@ void VkNrPipeline::ReleasePresentMotion() {
 bool VkNrPipeline::ConvertLaunchpadMotion(VkCommandBuffer buffer, const VkPresentTarget& target, const WorkLayout& work) {
   const nr::Rect region = {.x = 0u, .y = 0u, .width = target.launchpad_size.width, .height = target.launchpad_size.height};
   if (target.launchpad_motion.view == VK_NULL_HANDLE || !MotionFormatReadable(target.launchpad_format) || region.width == 0u || region.height == 0u
-      || work.image.Empty() || work.canvas.Empty() || !color_.PrepareMotion()) {
+      || work.image.Empty() || !color_.PrepareMotion()) {
     return false;
   }
-  const uint32_t slot = next_slot_;
-  if (!timeline_.IsComplete(slot_marks_[slot])) return false;
-  if (present_.launchpad.image == VK_NULL_HANDLE || present_.launchpad_size != work.canvas) {
+  const uint32_t slot = timeline_.FindReusableSlot(slot_marks_, next_slot_);
+  if (slot == slot_marks_.size()) return false;
+  if (present_.launchpad.image == VK_NULL_HANDLE || present_.launchpad_size != work.image) {
     RetirePresentLaunchpad();
-    if (!vk::CreateNrImage(functions_, device_, memory_, VK_FORMAT_R16G16_SFLOAT, work.canvas.width, work.canvas.height, MOTION_USAGE, false,
+    if (!vk::CreateNrImage(functions_, device_, memory_, VK_FORMAT_R16G16_SFLOAT, work.image.width, work.image.height, MOTION_USAGE, false,
                            &present_.launchpad)) {
       present_.launchpad = {};
-      LogAllocationFailure(work.canvas);
+      LogAllocationFailure(work.image);
       return false;
     }
-    present_.launchpad_size = work.canvas;
-    present_.launchpad_bytes = work.canvas.Pixels() * MOTION_BYTES_PER_PIXEL;
+    present_.launchpad_size = work.image;
+    present_.launchpad_bytes = work.image.Pixels() * MOTION_BYTES_PER_PIXEL;
   }
   slot_marks_[slot] = timeline_.MarkNow();
   present_.launchpad_last_use = slot_marks_[slot];
@@ -1321,9 +1450,10 @@ bool VkNrPipeline::ConvertLaunchpadMotion(VkCommandBuffer buffer, const VkPresen
                                              .region = region,
                                              .target = present_.launchpad.view,
                                              .image = work.image,
-                                             .canvas = work.canvas,
+                                             .canvas = work.image,
                                              .scale_x = target.motion_scale_x * static_cast<float>(work.image.width) / static_cast<float>(region.width),
-                                             .scale_y = target.motion_scale_y * static_cast<float>(work.image.height) / static_cast<float>(region.height)});
+                                             .scale_y = target.motion_scale_y * static_cast<float>(work.image.height) / static_cast<float>(region.height),
+                                             .foveation = work.foveation});
   HandToNgx(buffer, present_.launchpad);
   return recorded;
 }
@@ -1357,20 +1487,38 @@ PipelineResult VkNrPipeline::RecordPresent(VkCommandBuffer buffer, const VkPrese
                                            const WorkLayout& layout, const ChainPart& part) {
   if (session_.State() != nr::SessionState::ACTIVE) return {.reason = nr::SkipReason::INACTIVE};
   const uint64_t bytes_per_pixel = PresentBytesPerPixel(target.copy_format);
-  if (buffer == VK_NULL_HANDLE || target.image == VK_NULL_HANDLE || target.size.Empty() || bytes_per_pixel == 0u) return {.reason = nr::SkipReason::INVALID_INPUT};
+  if (buffer == VK_NULL_HANDLE || target.image == VK_NULL_HANDLE || target.size.Empty() || bytes_per_pixel == 0u || part.set >= STAGE_SETS) return {.reason = nr::SkipReason::INVALID_INPUT};
+  if (!session_.SliceRuns(part.slice)) {
+    sets_[part.set].intermediates.reset_pending = true;
+    return {.reason = session_.SliceSkipReason(part.slice)};
+  }
+  if (!nr::MeetsNrFloor(target.size)) {
+    sets_[part.set].intermediates.reset_pending = true;
+    return {.reason = nr::SkipReason::FRAME_TOO_SMALL};
+  }
   const WorkLayout work = ResolveLayout(layout, target.size);
   // RecordAfterDlss's own checks, made before anything is recorded, so a frame it would skip copies nothing either.
-  if (!nr::MeetsNrFloor(target.size) || !nr::MeetsNrFloor(work.canvas)) return {.reason = nr::SkipReason::FRAME_TOO_SMALL};
-  if (controls.intensity <= 0.f) return {.reason = nr::SkipReason::INTENSITY_ZERO};  // exact pass-through: the image is never touched
+  if (!config_.keep_faces.show_mask && !session_.SliceHasIntensity(part.slice, controls, config_.later_controls)) {
+    sets_[part.set].intermediates.reset_pending = true;
+    return {.reason = nr::SkipReason::INTENSITY_ZERO};
+  }
   if (!color_.Prepare(VK_FORMAT_R16G16B16A16_SFLOAT)) return {.reason = nr::SkipReason::PIPELINE_FAILED};
-  const uint32_t following = (next_slot_ + 1u) % color::VkColorPipeline::RING_SLOTS;  // Launchpad's conversion may take the first
-  if (!timeline_.IsComplete(slot_marks_[next_slot_]) || !timeline_.IsComplete(slot_marks_[following])) return {.reason = nr::SkipReason::DESCRIPTORS_BUSY};
-  if (present_.color.image == VK_NULL_HANDLE || present_.size != target.size || present_.format != target.copy_format) {
+  // Launchpad may consume a slot before NR; check capacity before the copy in.
+  if (timeline_.FindReusableSlot(slot_marks_, next_slot_, 1u) == slot_marks_.size()) return {.reason = nr::SkipReason::DESCRIPTORS_BUSY};
+  // Preserve both FP16 conversions for integer formats. When the actual image format is known
+  // to equal the raw-copy format, the same blits can read/write it directly: no staging or copies.
+  // sRGB and typeless/mutable images keep raw-copy staging so a blit never linearises their bits.
+  const bool needs_blit = target.copy_format != VK_FORMAT_R16G16B16A16_SFLOAT;
+  const bool direct_blit = needs_blit && target.image_format == target.copy_format;
+  const bool needs_staging = needs_blit && !direct_blit;
+  if (present_.color.image == VK_NULL_HANDLE || present_.size != target.size || present_.format != target.copy_format
+      || present_.direct_blit != direct_blit) {
     RetirePresent();
     PresentSurfaces created = {.size = target.size, .format = target.copy_format,
-                               .bytes = target.size.Pixels() * (bytes_per_pixel + MODEL_BYTES_PER_PIXEL)};
-    const bool made = vk::CreateNrImage(functions_, device_, memory_, target.copy_format, target.size.width, target.size.height, PRESENT_STAGING_USAGE,
-                                        false, &created.staging)
+                               .direct_blit = direct_blit,
+                               .bytes = target.size.Pixels() * (MODEL_BYTES_PER_PIXEL + (needs_staging ? bytes_per_pixel : 0u))};
+    const bool made = (!needs_staging || vk::CreateNrImage(functions_, device_, memory_, target.copy_format, target.size.width, target.size.height, PRESENT_STAGING_USAGE,
+                                        false, &created.staging))
                       && vk::CreateNrImage(functions_, device_, memory_, VK_FORMAT_R16G16B16A16_SFLOAT, target.size.width, target.size.height,
                                            MODEL_USAGE, true, &created.color);
     if (!made) {
@@ -1385,8 +1533,8 @@ PipelineResult VkNrPipeline::RecordPresent(VkCommandBuffer buffer, const VkPrese
   }
   // Both are rewritten in full every frame and used on ReShade's queue alone: the frame's signal there follows this buffer's submission.
   present_.last_use = timeline_.MarkNow();
-  const VkImage staging = present_.staging.image;
   const VkImage color = present_.color.image;
+  const VkImage staging = needs_staging ? present_.staging.image : color;
   const VkExtent3D extent = {target.size.width, target.size.height, 1u};
   const VkImageCopy copy = {.srcSubresource = COLOR_LAYERS, .dstSubresource = COLOR_LAYERS, .extent = extent};
   const VkImageBlit blit = {
@@ -1407,29 +1555,33 @@ PipelineResult VkNrPipeline::RecordPresent(VkCommandBuffer buffer, const VkPrese
   };
   functions_.vkCmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 1u, &earlier_writes, 0u, nullptr,
                                   static_cast<uint32_t>(into_copy.size()), into_copy.data());
-  functions_.vkCmdCopyImage(buffer, target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &copy);
-  const std::array<VkImageMemoryBarrier, 2> into_blit = {
-      ImageTransition(staging, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
-                      VK_ACCESS_TRANSFER_READ_BIT),
-      ImageTransition(color, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0u, VK_ACCESS_TRANSFER_WRITE_BIT),
-  };
-  functions_.vkCmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u, nullptr,
-                                  static_cast<uint32_t>(into_blit.size()), into_blit.data());
-  functions_.vkCmdBlitImage(buffer, staging, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &blit, VK_FILTER_NEAREST);
+  if (!direct_blit) functions_.vkCmdCopyImage(buffer, target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &copy);
+  if (needs_staging) {
+    const std::array<VkImageMemoryBarrier, 2> into_blit = {
+        ImageTransition(staging, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_ACCESS_TRANSFER_READ_BIT),
+        ImageTransition(color, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0u, VK_ACCESS_TRANSFER_WRITE_BIT),
+    };
+    functions_.vkCmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u, nullptr,
+                                    static_cast<uint32_t>(into_blit.size()), into_blit.data());
+    functions_.vkCmdBlitImage(buffer, staging, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &blit, VK_FILTER_NEAREST);
+  } else if (direct_blit) {
+    functions_.vkCmdBlitImage(buffer, target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &blit, VK_FILTER_NEAREST);
+  }
   const VkImageMemoryBarrier into_nr =
       ImageTransition(color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
                       VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-  functions_.vkCmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &into_nr);
+  functions_.vkCmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &into_nr);
 
-  // 2. The motion vectors, as Direct3D 12's Present path chooses them: DLSS's copy for this present, else Launchpad's UPLIFT_MV, else none. A stand-in
-  // that cannot be made leaves the motion empty, and RecordAfterDlss binds the set's zero motion as Direct3D 12's Evaluate does: NR runs, and the
-  // provider's change to none restarts its history.
+  // 2. Prefer DLSS, then Launchpad. Only the uniform grid reuses history on a zero stand-in.
   nr::FrameInputs inputs = {.ui_correction = config_.present_ui_correction, .reset_hint = reset_hint};
+  const bool foveated = work.foveation.active();
+  bool motion_is_canvas = false;
   MotionSource motion_source = MotionSource::NONE;
   if (target.dlss_motion != nullptr) {
     inputs.motion = {.resource = nr::AsResource(target.dlss_motion)};  // the full subrect, a scale of (1, 1)
     motion_source = MotionSource::PRESENT_COPY;
-  } else if (!target.dlss_motion_gap_size.Empty()) {
+  } else if (!foveated && !target.dlss_motion_gap_size.Empty()) {
     // DLSS's copy is this load's input but missed this present: zeros of the copies' own shape, so NR runs (no skip, no reload).
     if (const NVSDK_NGX_Resource_VK* stand_in = ZeroStandIn(buffer, target.dlss_motion_gap_size); stand_in != nullptr) {
       inputs.motion = {.resource = nr::AsResource(stand_in)};
@@ -1438,11 +1590,14 @@ PipelineResult VkNrPipeline::RecordPresent(VkCommandBuffer buffer, const VkPrese
   } else if (target.launchpad_motion.view != VK_NULL_HANDLE) {
     if (ConvertLaunchpadMotion(buffer, target, work)) {
       inputs.motion = {.resource = nr::AsResource(&present_.launchpad.ngx)};
+      motion_is_canvas = true;
       motion_source = MotionSource::LAUNCHPAD;
-    } else if (const NVSDK_NGX_Resource_VK* stand_in = ZeroStandIn(buffer, work.canvas); stand_in != nullptr) {
-      // A conversion that missed this present (a busy slot) runs on zeros of the conversion's own shape instead of skipping.
-      inputs.motion = {.resource = nr::AsResource(stand_in)};
-      motion_source = MotionSource::LAUNCHPAD;
+    } else if (!foveated) {
+      if (const NVSDK_NGX_Resource_VK* stand_in = ZeroStandIn(buffer, work.image); stand_in != nullptr) {
+        inputs.motion = {.resource = nr::AsResource(stand_in)};
+        motion_is_canvas = true;
+        motion_source = MotionSource::LAUNCHPAD;
+      }
     }
   }
   if (motion_source != MotionSource::LAUNCHPAD && present_.launchpad.image != VK_NULL_HANDLE) {
@@ -1452,13 +1607,16 @@ PipelineResult VkNrPipeline::RecordPresent(VkCommandBuffer buffer, const VkPrese
   present_motion_source_ = motion_source;
 
   // 3. NR in place on the intermediate, as on DLSS's Output (the encode, the passes, the change path and the look, the decode), with no game exposure.
-  PipelineResult result = RecordAfterDlss(buffer,
+  PipelineResult result = RecordAfterDlssImpl(buffer,
                                           {.resource = &present_.color.ngx,
                                            .encoding = target.encoding,
                                            .diffuse_white_nits = target.diffuse_white_nits,
                                            .transfer_strength = target.transfer_strength,
                                            .color_strength = target.color_strength},
-                                          inputs, controls, layout, part);
+                                          inputs, controls, layout, part, motion_is_canvas,
+                                          PresentChangeInput{.motion = {.source = motion_source,
+                                                                        .fresh = motion_source != MotionSource::PRESENT_COPY || target.dlss_motion_age == 0u,
+                                                                        .allow_gap = target.motion_enabled}, .reset = reset_hint});
   result.recorded = true;
   result.motion_source = motion_source;
 
@@ -1468,24 +1626,40 @@ PipelineResult VkNrPipeline::RecordPresent(VkCommandBuffer buffer, const VkPrese
                                        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
   VkImageLayout image_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
   if (result.nr_applied) {
-    const std::array<VkImageMemoryBarrier, 2> out_of_nr = {
-        ImageTransition(color, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT),
-        ImageTransition(staging, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
-                        VK_ACCESS_TRANSFER_WRITE_BIT),
-    };
-    functions_.vkCmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u, nullptr,
-                                    static_cast<uint32_t>(out_of_nr.size()), out_of_nr.data());
-    functions_.vkCmdBlitImage(buffer, color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &blit,
-                              VK_FILTER_NEAREST);
-    const std::array<VkImageMemoryBarrier, 2> into_image = {
-        ImageTransition(staging, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
-                        VK_ACCESS_TRANSFER_READ_BIT),
-        ImageTransition(target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
-                        VK_ACCESS_TRANSFER_WRITE_BIT),
-    };
-    functions_.vkCmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u, nullptr,
-                                    static_cast<uint32_t>(into_image.size()), into_image.data());
-    functions_.vkCmdCopyImage(buffer, staging, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &copy);
+    if (needs_staging) {
+      const std::array<VkImageMemoryBarrier, 2> out_of_nr = {
+          ImageTransition(color, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT),
+          ImageTransition(staging, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+                          VK_ACCESS_TRANSFER_WRITE_BIT),
+      };
+      functions_.vkCmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u, nullptr,
+                                      static_cast<uint32_t>(out_of_nr.size()), out_of_nr.data());
+      functions_.vkCmdBlitImage(buffer, color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &blit,
+                                VK_FILTER_NEAREST);
+      const std::array<VkImageMemoryBarrier, 2> into_image = {
+          ImageTransition(staging, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                          VK_ACCESS_TRANSFER_READ_BIT),
+          ImageTransition(target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+                          VK_ACCESS_TRANSFER_WRITE_BIT),
+      };
+      functions_.vkCmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u, nullptr,
+                                      static_cast<uint32_t>(into_image.size()), into_image.data());
+    } else {
+      const std::array<VkImageMemoryBarrier, 2> out_of_nr = {
+          ImageTransition(color, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT,
+                          VK_ACCESS_TRANSFER_READ_BIT),
+          ImageTransition(target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+                          VK_ACCESS_TRANSFER_WRITE_BIT),
+      };
+      functions_.vkCmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                      VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u, nullptr,
+                                      static_cast<uint32_t>(out_of_nr.size()), out_of_nr.data());
+    }
+    if (direct_blit) {
+      functions_.vkCmdBlitImage(buffer, color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &blit, VK_FILTER_NEAREST);
+    } else {
+      functions_.vkCmdCopyImage(buffer, staging, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &copy);
+    }
     image_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
   }
   const VkImageMemoryBarrier returned =

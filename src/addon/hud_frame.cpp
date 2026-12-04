@@ -5,7 +5,7 @@
 #include <atomic>
 #include <span>
 
-#include "addon/sl_tag_layout.hpp"
+#include <sl_core_types.h>
 #include "nr/log.hpp"
 #include "text/hudless_messages.hpp"
 
@@ -76,12 +76,12 @@ bool SingleSampledLayer(const TaggedImage& image) {
 
 HudReason DecideHudFrame(bool use_wanted, bool frame_generation_reads, const TakeResult& taken, const HudFrameFacts& back_buffer) {
   if (!use_wanted) return HudReason::CORRECTION_OFF;
-  if (!frame_generation_reads) return HudReason::NOT_READ;
+  if (!frame_generation_reads && !back_buffer.inputs_only) return HudReason::NOT_READ;
   if (!taken.frame) return (taken.reason == HudReason::USABLE ? HudReason::NOT_TAGGED : taken.reason);
   const TaggedImage& hudless = taken.frame->hudless;
   const TaggedImage& opacity = taken.frame->opacity;
   if (opacity.native == 0u) return HudReason::NO_OPACITY;
-  if (hudless.lifecycle != sl_layout::VALID_UNTIL_PRESENT || opacity.lifecycle != sl_layout::VALID_UNTIL_PRESENT) return HudReason::LIFECYCLE;
+  if (hudless.lifecycle != sl::eValidUntilPresent || opacity.lifecycle != sl::eValidUntilPresent) return HudReason::LIFECYCLE;
   if (!WholeExtent(hudless, back_buffer) || !WholeExtent(opacity, back_buffer)) return HudReason::EXTENT;
   if (!BackBufferSize(hudless, back_buffer) || !BackBufferSize(opacity, back_buffer)) return HudReason::SIZE;
   if (!SingleSampledLayer(hudless) || !SingleSampledLayer(opacity)) return HudReason::SAMPLES;
@@ -89,7 +89,7 @@ HudReason DecideHudFrame(bool use_wanted, bool frame_generation_reads, const Tak
   if (family == Family::NONE || FamilyOf(back_buffer.api, hudless.format) != family || !OpacityReadable(back_buffer.api, opacity.format)) {
     return HudReason::FORMAT;
   }
-  if (hudless.state == sl_layout::UNKNOWN_STATE || opacity.state == sl_layout::UNKNOWN_STATE) return HudReason::STATE;
+  if (hudless.state == UINT32_MAX || opacity.state == UINT32_MAX) return HudReason::STATE;
   if (back_buffer.api == TagApi::VULKAN) {
     const bool sampled = ((hudless.usage & VK_USAGE_SAMPLED) != 0u && (opacity.usage & VK_USAGE_SAMPLED) != 0u);
     if (!sampled || (hudless.usage & VK_USAGE_TRANSFER_SRC) == 0u) return HudReason::USAGE;
@@ -117,6 +117,7 @@ void NoteHudFormats(HudReason reason, const TakeResult& taken, const HudFrameFac
 }
 
 std::string_view HudReasonText(HudReason reason) {
+  static_assert(text::HUD_REASON_TEXTS.size() == static_cast<size_t>(HudReason::COUNT));
   const auto index = static_cast<size_t>(reason);
   return (index < text::HUD_REASON_TEXTS.size() ? text::HUD_REASON_TEXTS[index] : std::string_view{});
 }
@@ -126,7 +127,7 @@ bool HudSettle::Admit(HudReason reason) noexcept {
     usable_ = 0u;
     return false;
   }
-  usable_ = std::min(usable_ + 1u, HUD_SETTLE_PRESENTS);
+  if (usable_ < HUD_SETTLE_PRESENTS) ++usable_;
   return usable_ >= HUD_SETTLE_PRESENTS;
 }
 

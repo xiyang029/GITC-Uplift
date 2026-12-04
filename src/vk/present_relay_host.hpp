@@ -13,9 +13,11 @@ class PresentRelayHost final : public GameHost {
  public:
   static std::unique_ptr<PresentRelayHost> Create(const NrFunctions& functions, VkDevice device, VkQueue queue, uint32_t family, std::string* error);
   bool BeginFrame(std::span<const VkSemaphore> waits);
+  bool BeginOrdinaryFrame();
   VkResult FinishFrame();
   void Register(VkImage image, nr::Size size);
   void Destroy();
+  [[nodiscard]] VkQueue Queue() const override { return queue_; }
   bool Valid() const override { return failure_ == VK_SUCCESS; }
   void Barrier(VkImage image, Usage before, Usage after) override;
   void BarrierWithGlobal(VkImage image, Usage before, Usage after, Usage global_before, Usage global_after) override;
@@ -25,6 +27,7 @@ class PresentRelayHost final : public GameHost {
   bool FlushWithFence(VkFence fence) override;
   void DestroyImage(VkImage image) override;
  private:
+  bool Begin(std::span<const VkSemaphore> waits);
   PresentRelayHost(const NrFunctions& functions, VkDevice device, VkQueue queue) : functions_(functions), device_(device), queue_(queue) {}
   VkCommandBuffer Commands();
   bool Flush();

@@ -10,7 +10,6 @@
 #include "nr/types.hpp"
 #include "sources/look_plan.hpp"
 #include "state/compute_shadow.hpp"
-#include "ui/controls_coalescer.hpp"
 #include "ui/settings.hpp"
 
 namespace uplift::addon {
@@ -44,15 +43,19 @@ enum class FgPresentPath {
   return allowed ? FgPresentPath::ALL_PRESENTS : FgPresentPath::NORMAL;
 }
 
-// The settings one frame runs with on its route: BuildFrameSettings's output (the user's settings, the drag, the Defaults view and the controls'
-// coalescer at the present), which a route adjusts on its own copy only to drain at once (NO_GRACE), to run at Present (`source`, `pre_upscale`) or for
-// Before FG's outer inputs (ApplyOuterInputs: the three motion fields). Used by the evaluates until the next present.
-// HUD-less: whether NR may run on the game's HUD-less image before frame generation. Only UICorrection On uses it (owner, 23 November).
+// HUD-less: whether NR may run on the game's HUD-less image at Present. Only UICorrection On uses it.
 enum class HudlessUse : uint8_t { NEVER, USE };
 
+[[nodiscard]] inline bool HudInputsOnlyCorrection(const ui::Settings& settings) {
+  return settings.fg_hud_inputs_only && settings.ui_correction == ui::UiCorrection::ON;
+}
+
+// The settings one frame runs with on its route: BuildFrameSettings's output (the settings committed by the panel), which a route adjusts on its own copy only to drain at once (NO_GRACE), to run at Present (`source`, `pre_upscale`) or for
+// Before FG's outer inputs (ApplyOuterInputs: the three motion fields). Used by the evaluates until the next present.
 struct FrameSettings {
   ui::SessionOptions session;
   nr::Controls controls;
+  uint32_t pass_view_limit = 0u;  // Temporary Look preview: evaluate fewer live passes without changing the chain.
   color::Encoding encoding = color::Encoding::AUTO;
   float diffuse_white_nits = 0.f;  // 0 = automatic for the resolved encoding
   float transfer_strength = 1.f;
@@ -72,12 +75,24 @@ struct FrameSettings {
   state::RestoreMode restore = state::RestoreMode::FULL;     // StateRestore
   ui::ResolutionMode resolution = ui::ResolutionMode::FULL;
   float resolution_scale = 100.f;                            // Resolution = Custom: % of the output
-  bool resolution_slider_held = false;                       // the Custom slider is being dragged: the work size waits
+  // Custom width and height scale independently when enabled; otherwise height follows width.
+  // A height scale of 100 means the full output height.
+  bool resolution_asymmetric = false;
+  float resolution_scale_y = 100.f;                          // Resolution = Custom: % of the output's height
   color::Upsampling upsampling = color::Upsampling::EDGE_AWARE;
+  // Foveated edge scaling: NR works a grid that keeps the output's centre at full density and thins toward the edges, so the edges cost fewer
+  // NR pixels. The shares below are per cent of the output; MakePlanFromShares carries them onto every NR stage's working grid where the warp lands.
+  bool foveation = false;
+  uint32_t foveation_width = 55;      // the full-density centre's width, % of the output's width
+  uint32_t foveation_height = 55;     // and its height, % of the output's height
+  uint32_t foveation_falloff_x = 28;  // fall-off on the left/right sides, % of the output's height
+  uint32_t foveation_falloff_y = 15;  // fall-off on the top/bottom sides: short enough that the vertical ramp reaches the edge density
+  uint32_t foveation_edge_x = 50;     // density at the left/right edges, in percent (25 to 100, where 100 is off)
+  uint32_t foveation_edge_y = 50;     // density at the top/bottom edges
   bool pre_upscale = false;  // NR before DLSS-SR upscales
+  ui::NativeNrMode native_nr_mode = ui::NativeNrMode::OFF;
   sources::LookConfig look;  // the look stage, the colour fixes, Mask, UI correction, passes 2..10
   bool launchpad_motion = true;       // MotionVectors Auto, Launchpad or Lumenite: the Present path may bind UPLIFT_MV
-  uint32_t pass_view_limit = 0u;      // the Defaults view's passes on the live features; 0 = all
   uint64_t settings_generation = 0u;  // changes with every saved settings change; restarts the retry backoff
   // Passes 2..10's stored "Runs at" (Pass{n}Stage). Without FrameFacts::split_capable every pass runs at pass 1's stage.
   std::array<ui::PassStage, ui::MAX_PASSES - 1u> pass_stages = {};
@@ -86,7 +101,6 @@ struct FrameSettings {
   struct StageResolution {
     ui::ResolutionMode mode = ui::ResolutionMode::FULL;
     float scale = 100.f;  // Custom: % of the output
-    bool slider_held = false;  // its Custom slider is being dragged: the work size waits for the release
     friend bool operator==(const StageResolution&, const StageResolution&) = default;
   };
   std::array<StageResolution, 2> stage_resolution = {};
@@ -130,22 +144,13 @@ inline std::string_view NoUpliftMvReason(const FrameFacts& facts) {
   return (facts.uplift_mv_lumenite ? "no UPLIFT_MV this frame (Uplift.fx below Lumenite's Kernel)" : "no UPLIFT_MV this frame (Uplift.fx below Launchpad)");
 }
 
-// FrameSettings::look from `settings`, with passes 2..10's `later_controls` (ControlsCoalescer::LaterPasses);
-// the frame time is set per recording.
-[[nodiscard]] sources::LookConfig LookConfigFrom(const ui::Settings& settings,
-                                                 const std::array<std::optional<nr::Controls>, sources::LATER_PASSES>& later_controls);
-
-
-// The FrameSettings one present runs with, for the 64-bit add-on and the helper alike: a function of the settings, the drag, the Defaults view, the
-// settings generation and the coalescer's state at `now` (it advances the coalescer, as each present does).
+// The committed settings for a Present, shared by the add-on and helper.
 struct FrameSettingsInputs {
   const ui::Settings* settings = nullptr;
-  ui::DragState drag;
-  bool defaults_view = false;
   uint64_t settings_generation = 0u;
+  bool defaults_view = false;
 };
-[[nodiscard]] FrameSettings BuildFrameSettings(const FrameSettingsInputs& inputs, ui::ControlsCoalescer* coalescer,
-                                               std::chrono::steady_clock::time_point now);
+[[nodiscard]] FrameSettings BuildFrameSettings(const FrameSettingsInputs& inputs);
 // The FrameFacts a present starts from: the facts the caller observed, and the Present path the FgPresent setting asks for. The add-on and the helper set
 // the rest as they observe or decide it.
 struct FrameFactsInputs {

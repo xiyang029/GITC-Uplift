@@ -52,12 +52,20 @@ bool PresentRelayHost::Flush() {
   return Valid() && Note(ring_->Submit(queue_));
 }
 bool PresentRelayHost::BeginFrame(std::span<const VkSemaphore> waits) {
-  if (consumed_ || waits.empty()) return false;
+  return !waits.empty() && Begin(waits);
+}
+bool PresentRelayHost::BeginOrdinaryFrame() { return Begin({}); }
+bool PresentRelayHost::Begin(std::span<const VkSemaphore> waits) {
+  if (consumed_) return false;
   if (failure_ != VK_SUCCESS && failure_ != VK_NOT_READY) return false;
   failure_ = VK_SUCCESS;
   sizes_.clear();
   waits_.assign(waits.begin(), waits.end());
   if (!Commands()) return false;
+  if (waits.empty()) {
+    consumed_ = true;
+    return true;
+  }
   const std::vector<VkPipelineStageFlags> stages(waits.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
   const VkSubmitInfo submit{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = static_cast<uint32_t>(waits.size()),
                             .pWaitSemaphores = waits.data(), .pWaitDstStageMask = stages.data()};
@@ -71,7 +79,7 @@ VkResult PresentRelayHost::FinishFrame() {
   const VkResult result = functions_.vkQueueSubmit(queue_, 1u, &signal, VK_NULL_HANDLE);
   consumed_ = false;
   Note(result);
-  return result;
+  return waits_.empty() ? failure_ : result;
 }
 void PresentRelayHost::Register(VkImage image, nr::Size size) { if (image) sizes_[image] = size; }
 void PresentRelayHost::Barrier(VkImage image, Usage before, Usage after) {

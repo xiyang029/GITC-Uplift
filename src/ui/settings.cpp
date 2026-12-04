@@ -7,6 +7,7 @@
 #include <system_error>
 #include <utility>
 
+#include "ui/localization.hpp"
 #include "ui/settings_schema.hpp"
 
 namespace uplift::ui {
@@ -16,6 +17,7 @@ constexpr std::string_view BOOL_ONE = "1";
 constexpr std::string_view BOOL_ZERO = "0";
 constexpr std::string_view TEXT_TRUE = "true";
 constexpr std::string_view TEXT_FALSE = "false";
+constexpr std::string_view LEGACY_AUTO_EXPOSURE_MODE = "AutoExposureMode";
 constexpr std::string_view FG_PRESENT_KEY = "PresentWithFrameGen";
 constexpr char UNREADABLE_SETTING_WARNING[] = "{}: ignored the unreadable value '{}'";
 constexpr char OUT_OF_RANGE_SETTING_WARNING[] = "{}: '{}' is out of range; using the default {}";
@@ -54,6 +56,11 @@ std::errc ApplySettingText(Settings& settings, const SettingDescriptor& descript
     const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), parsed);
     if (error != std::errc{} || end != text.data() + text.size()) return std::errc::invalid_argument;
     value = parsed;
+    // The panel has Off/On indexes 0/1; the INI keeps 1=Off, 2=On and accepts legacy 0=Auto as Off.
+    if (descriptor.key == "UICorrection") {
+      if (parsed > 2u) return std::errc::result_out_of_range;
+      value = (parsed == 2u ? 1.0 : 0.0);
+    }
   }
   if (!InRange(descriptor, value)) return std::errc::result_out_of_range;
   descriptor.set(settings, value);
@@ -62,19 +69,33 @@ std::errc ApplySettingText(Settings& settings, const SettingDescriptor& descript
 
 Settings LoadSettings(const ConfigStore& store, std::vector<std::string>* warnings) {
   Settings settings;
-  const auto warn = [warnings](std::string line) {
-    if (warnings != nullptr) {
-      warnings->push_back(std::move(line));
-    }
+  struct RejectedValue {
+    const SettingDescriptor* descriptor;
+    std::string text;
+    std::errc error;
   };
+  std::vector<RejectedValue> rejected;
+  // Unknown keys are ignored.
   for (const SettingDescriptor& descriptor : SettingsSchema()) {
-    const std::optional<std::string> text = store.Get(descriptor.key);
+    std::optional<std::string> text = store.Get(descriptor.key);
     if (!text) continue;
     const auto error = ApplySettingText(settings, descriptor, *text);
-    if (error == std::errc::invalid_argument) {
-      warn(std::format(UNREADABLE_SETTING_WARNING, descriptor.key, *text));
-    } else if (error == std::errc::result_out_of_range) {
-      warn(std::format(OUT_OF_RANGE_SETTING_WARNING, descriptor.key, *text, FormatSettingValue(descriptor, DefaultSettings())));
+    if (warnings != nullptr && error != std::errc{}) {
+      rejected.push_back({&descriptor, std::move(*text), error});
+    }
+  }
+  // Switch used the game's exposure until invalid; the blend's zero endpoint now has that behavior.
+  if (store.Get(LEGACY_AUTO_EXPOSURE_MODE) == "1") settings.auto_exposure_blend = 0.f;
+  // The language is known now. Translate the template, not the literal INI key or rejected value.
+  if (warnings != nullptr) {
+    for (const auto& [descriptor, text, error] : rejected) {
+      const auto key = descriptor->key;
+      if (error == std::errc::invalid_argument) {
+        warnings->push_back(std::vformat(Localize(settings.language, UNREADABLE_SETTING_WARNING), std::make_format_args(key, text)));
+      } else if (error == std::errc::result_out_of_range) {
+        const auto fallback = Localize(settings.language, FormatSettingValue(*descriptor, DefaultSettings()));
+        warnings->push_back(std::vformat(Localize(settings.language, OUT_OF_RANGE_SETTING_WARNING), std::make_format_args(key, text, fallback)));
+      }
     }
   }
   if (settings.use_d3d9ex) settings.startup_latches &= ~Settings::LATCH_D3D9EX;
@@ -91,10 +112,17 @@ void MigrateSettings(Settings* settings) {
 }
 
 void SaveSettings(const Settings& settings, ConfigStore* store) {
+  // ConfigStore has no erase operation. Neutralize an existing legacy key so it cannot override future blend edits.
+  // New stores only receive live schema keys.
+  if (store->Get(LEGACY_AUTO_EXPOSURE_MODE)) store->Set(LEGACY_AUTO_EXPOSURE_MODE, BOOL_ZERO);
   for (const SettingDescriptor& descriptor : SettingsSchema()) {
     // A pass sharing its look still writes its look-sharing switch, stage and network selection (PASS_SWITCH rows).
     if (descriptor.pass != 0u && (descriptor.flags & setting_flags::PASS_SWITCH) == 0u
         && settings.passes[descriptor.pass - 2u].follow_pass1) {
+      continue;
+    }
+    if (descriptor.key == "UICorrection") {
+      store->Set(descriptor.key, settings.ui_correction == UiCorrection::ON ? "2" : "1");
       continue;
     }
     switch (descriptor.kind) {
@@ -176,12 +204,16 @@ nr::Controls ToControls(const Settings& settings) {
       .intensity = settings.intensity,
       .local_tone = settings.local_tone,
       .local_structure = settings.local_structure,
-      .global_tone = settings.global_tone,
       .auto_mask = settings.auto_mask,
       .skin_structure = settings.skin_structure,
       .style = settings.style,
       .mask_blend_mode = settings.mask_blend_mode,
   };
+}
+
+std::optional<nr::Controls> NativeNrParameterOverrides(const Settings& settings) {
+  if (!settings.enabled || settings.native_nr_mode != NativeNrMode::PARAMETERS) return std::nullopt;
+  return ToControls(settings);
 }
 
 SessionOptions ToSessionOptions(const Settings& settings) {

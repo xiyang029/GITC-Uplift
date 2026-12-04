@@ -10,6 +10,20 @@
 
 namespace uplift::ngx_hooks {
 
+// Optional inputs belonging to the game-owned DLSSNR.* evaluate, not DLSS-SR.
+struct NativeNrInputs {
+  nr::BoundResource control_mask;
+  nr::BoundResource backbuffer;
+  nr::BoundResource ui;
+  nr::BoundResource ui_alpha;
+  std::optional<bool> depth_inverted;
+  bool ui_correction = false;
+  bool enabled = true;
+  // Expected entry state from the NGX contract: shader-read for distinct Color, UAV when Color aliases Output.
+  // This is not queried from the resource; the barrier trace is diagnostic and incomplete.
+  D3D12_RESOURCE_STATES color_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+};
+
 // One DLSS evaluate as the After-DLSS placement needs it. Resources are the game's;
 // nothing here is dereferenced or kept past the evaluate.
 struct DlssFrame {
@@ -32,11 +46,21 @@ struct DlssFrame {
   nr::Size render;         // DLSS.Render.Subrect.Dimensions, else the create-time render size
   nr::Rect color_region;   // the Input.Color subrect base, render-sized
   nr::Rect motion_region;  // the Input.MV subrect base; render-sized for low-resolution MVs, else output-sized
+  nr::Rect depth_region;   // the Input.Depth subrect base, render-sized (DLSS reads depth at the render size)
   nr::Rect output_region;  // the Output subrect base, sized by the create-time output size (empty when unknown)
+  std::optional<NativeNrInputs> native_nr;
 };
+
+// An absent NativeNrInputs means this is not a game-owned NR call; a present one carrying ENABLED=false is a call the game disabled.
+[[nodiscard]] inline bool NativeNrEnabled(const DlssFrame& frame) noexcept {
+  return frame.native_nr.has_value() && frame.native_nr->enabled;
+}
 
 [[nodiscard]] DlssFrame CaptureDlssFrame(const NVSDK_NGX_Parameter& parameters, const NVSDK_NGX_Handle* handle,
                                          const FeatureRecord& record);
+// Capture a D3D12 game-owned DLSS-NR evaluate from its DLSSNR.* resource namespace.
+[[nodiscard]] DlssFrame CaptureNativeNrFrame(const NVSDK_NGX_Parameter& parameters, const NVSDK_NGX_Handle* handle,
+                                              const FeatureRecord& record);
 
 // CaptureDlssFrame for a Direct3D 11 block, whose resources NGX_D3D11_EVALUATE_DLSS_EXT sets as ID3D11Resource*: each is read as one
 // (else as a void*) and carried punned (nr/d3d11_handles.hpp), never dereferenced. Regions the block leaves unset stay at the create-time sizes; the

@@ -17,13 +17,14 @@ namespace uplift::addon {
 // before frame generation at the present point) call BeginHudD3D12 once, at the point where NR's target is chosen.
 struct HudPresentD3D12 {
   color::HudComposerD3D12* composer = nullptr;
-  HudTags* tags = nullptr;
   FgInput* input = nullptr;
   HudSettle* settle = nullptr;
   bool use_wanted = false;          // UICorrection On
   bool early = false;               // ReShade sits before frame generation
   bool effects_on = false;          // ReShade's effects (read before BeginFrame)
   bool technique_expected = false;  // an Uplift technique is expected this frame
+  bool inputs_only = false;  // Explicit HUD inputs only mode, independent of FG reads.
+  D3D12_RESOURCE_STATES back_buffer_state = D3D12_RESOURCE_STATE_PRESENT;
 };
 
 struct HudBegun {
@@ -33,9 +34,9 @@ struct HudBegun {
   std::shared_ptr<const void> hold;  // the taken images' references, until the Present's list is submitted
 };
 
-// Takes this Present's tags (always, so none outlive it), decides, and begins the composer on `list` when the frame is usable and
-// settled. Records nothing when it returns no N.
+// The caller consumes this Present's tags before validation; decides and begins the composer when the frame is usable.
+// Records nothing when it returns no N.
 HudBegun BeginHudD3D12(const HudPresentD3D12& present, ID3D12GraphicsCommandList* list, ID3D12Resource* back_buffer, uint64_t present_number,
-                       std::chrono::steady_clock::time_point now);
+                       std::chrono::steady_clock::time_point now, TakeResult taken);
 
 }  // namespace uplift::addon
