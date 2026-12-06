@@ -24,12 +24,6 @@ inline constexpr wchar_t RENODX_NR_MARKER[] = L"RENODX_DLSS5_NR_RUNTIME_LOADED";
 // The game's NR counts as running while it evaluated within this long, so turning it off in the game's menu gives NR back to Uplift within a second.
 inline constexpr std::chrono::milliseconds FOREIGN_NR_IDLE_MS{1000};
 
-// Evidence that another NR producer runs in this game.
-struct ForeignNrSignals {
-  bool foreign_nr_evaluating = false;     // a NGX feature-18 that Uplift did not make evaluated within FOREIGN_NR_IDLE_MS
-  bool renodx_marker = false;            // RENODX_NR_MARKER is set
-};
-
 struct SnippetSearch {
   std::filesystem::path configured;       // SnippetPath; used alone when set, resolved below
   std::filesystem::path addon_directory;  // the folder gitc-uplift.addon64 was loaded from
@@ -48,6 +42,8 @@ struct SnippetSearch {
 [[nodiscard]] std::vector<std::wstring> LoadedModuleFileNames();
 // True when the device's adapter is NVIDIA's. Init_Ext also succeeds on WARP, so this runs first.
 [[nodiscard]] bool IsNvidiaDevice(ID3D12Device* device);
+// Fallback when the graphics API exposes no adapter LUID.
+[[nodiscard]] bool FindNvidiaAdapterLuid(LUID* luid);
 
 // Converts UTF-8 to a path without throwing. std::filesystem::path's std::u8string constructor
 // converts with MB_ERR_INVALID_CHARS and throws std::system_error on invalid UTF-8: a
@@ -62,9 +58,5 @@ struct SnippetSearch {
 
 // True when the environment variable exists, whatever its value.
 [[nodiscard]] bool IsEnvironmentMarkerSet(const wchar_t* name);
-// Why another NR producer is running, or nullopt. With ForeignNr = Yield the caller stands down with
-// this text. A copy of the runtime mapped from another file is no evidence: Uplift loads its own beside it. One mapped from the
-// file Uplift would load is refused by nr::Snippet::Load whatever ForeignNr says.
-[[nodiscard]] std::optional<std::string> ForeignNrProducer(const ForeignNrSignals& signals);
 
 }  // namespace uplift::addon

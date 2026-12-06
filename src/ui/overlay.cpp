@@ -5,48 +5,36 @@
 #include <algorithm>
 #include <array>
 #include <format>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
-#include "addon/reshade_api.hpp"
 #include "memory_units.hpp"
 #include "ui/settings_schema.hpp"
+#include "nr/foveation.hpp"
 #include "sources/work_size.hpp"
-#include "ui/overlay_widgets.hpp"
 #include "text/hudless_messages.hpp"
+#include "ui/overlay_widgets.hpp"
 
 namespace uplift::ui {
 namespace {
-
-// A FLOAT slider's printf format when its descriptor names none.
-constexpr const char* DEFAULT_SLIDER_FORMAT = "%.2f";
-// Layout: the status card's least height (style units; it keeps the card from jumping as its lines change), the Details table's
-// narrowest five-column width (style units), and the widths of the warning popup, the language combo and the Compare choices (font heights).
-constexpr float STATUS_CARD_MIN_HEIGHT_UNITS = 22.f;
-constexpr float DETAILS_COLUMNS_MIN_WIDTH_UNITS = 112.f;
-constexpr float WARNING_POPUP_WIDTH_EM = 34.f;
-constexpr float LANGUAGE_COMBO_WIDTH_EM = 12.f;
-constexpr float COMPARE_CHOICES_WIDTH_EM = 12.f;
 
 // The tooltip line of a highlighted option while the highlight is not the stored preference (what runs differs from what ReShade.ini holds).
 std::string SavedNote(std::string_view preference) {
   return std::format("Saved: {}; it runs again by itself when it can.", preference);
 }
 
-bool HasReset(const SettingDescriptor& descriptor, const Settings& settings) {
-  return descriptor.section != SettingSection::TOP && !IsDefault(settings, descriptor);
-}
-
-// The reset button where the cursor is, its tooltip and its action.
-bool ResetHere(const SettingDescriptor& descriptor, Settings& settings, OverlayState& state, const SetupView& setup) {
-  const bool reset = gui::ResetButton();
-  if (gui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-    const std::string value = descriptor.key == "MotionVectors" ? "DLSS" : FormatSettingValue(descriptor, DefaultSettings());
-    gui::SetTooltip("Reset to default (%s)", value.c_str());
-  }
+bool DrawReset(const SettingDescriptor& descriptor, Settings& settings, OverlayState& state, const SetupView& setup) {
+  if (descriptor.section == SettingSection::TOP || IsDefault(settings, descriptor)) return false;
+  // The row's end slot as RowLabel measured it: an undo arrow in the secondary colour, the accent while the
+  // pointer is over its cell, so a panel with many changed rows does not read as a column of arrows.
+  const std::string default_text = descriptor.key == "MotionVectors" ? "DLSS" : FormatSettingValue(descriptor, DefaultSettings());
+  const bool reset = widgets::ResetButton(descriptor.key.data(), default_text.c_str());
   if (reset) {
+    state.numeric_edit.Cancel(descriptor);
     ResetSetting(&settings, descriptor);
     if (descriptor.key == "ResolutionMode") state.setup_settle.ClickedBest(SetupRow::RESOLUTION, static_cast<uint32_t>(DefaultSettings().resolution_mode), setup);
     if (descriptor.key == "MotionVectors") state.setup_settle.ClickedBest(SetupRow::MOTION, static_cast<uint32_t>(MotionPick::DLSS), setup, true);
@@ -54,104 +42,159 @@ bool ResetHere(const SettingDescriptor& descriptor, Settings& settings, OverlayS
   return reset;
 }
 
-bool DrawReset(const SettingDescriptor& descriptor, Settings& settings, OverlayState& state, bool align_right, const SetupView& setup) {
-  if (!HasReset(descriptor, settings)) return false;
-  gui::SameLine();
-  if (align_right) {
-    if (gui::GetContentRegionAvail().x + 1.f < gui::ResetButtonWidth()) gui::NewLine();
-    const float remaining = gui::GetContentRegionAvail().x - gui::ResetButtonWidth();
-    if (remaining > 0.f) gui::SetCursorPosX(gui::GetCursorPosX() + remaining);
+// The upsampling row is needed only when a stage uses a reduced working grid.
+bool UpsamplingRowHidden(std::string_view key, const SetupView& setup, const Settings& settings) {
+  if (key != "Upsampling") return false;
+  const auto reduced = [](ResolutionMode mode, float percent, float percent_y) {
+    return mode != ResolutionMode::FULL && (mode != ResolutionMode::CUSTOM || percent < 100.f || percent_y < 100.f);
+  };
+  const auto later_group_scaled = [&](const PassStageRow& row) {
+    return row.starts_group
+           && ((row.runs == SourcePick::AFTER_DLSS && reduced(settings.resolution_mode_after_dlss, settings.resolution_scale_after_dlss, settings.resolution_scale_after_dlss))
+               || (row.runs == SourcePick::PRESENT && reduced(settings.resolution_mode_present, settings.resolution_scale_present, settings.resolution_scale_present)));
+  };
+  const bool reduced_any =
+      settings.foveation || reduced(settings.resolution_mode, settings.resolution_scale,
+                                     AsymmetricAxes(settings) ? settings.resolution_scale_y : settings.resolution_scale)
+      || std::ranges::any_of(setup.pass_stages, later_group_scaled);
+  return !reduced_any;
+}
+
+// Only keys and input history survive the frame. The detail picker may capture this draw's local values.
+struct DetailFocus {
+  struct Option {
+    std::string label;
+    std::string why;
+  };
+  std::string key;
+  std::string title;
+  std::string body;
+  std::string why;
+  std::vector<Option> options;
+  int option_value = 0;
+  std::function<bool(int)> pick;
+};
+
+struct DetailFrame {
+  enum class Source { NONE, RETAINED, NAVIGATION, POINTER, ACTIVATION };
+  DetailFocus focus;
+  Source source = Source::NONE;
+  ImGuiID nav_choice = 0;
+  std::string_view hovered_row;
+
+  bool Select(const OverlayState& state, std::string_view key, bool hovered, ImGuiID nav_id = 0, bool activated = false) {
+    if (hovered) hovered_row = key;
+    if (nav_id != 0) nav_choice = nav_id;
+    const ImGuiIO& io = gui::GetIO();
+    const bool pointer_changed = hovered && (state.panel_hovered_row != key || io.MouseDelta.x != 0.f || io.MouseDelta.y != 0.f);
+    const bool nav_changed = nav_id != 0 && nav_id != state.panel_nav_choice && io.NavVisible;
+    const Source candidate = activated ? Source::ACTIVATION : pointer_changed ? Source::POINTER
+                             : nav_changed ? Source::NAVIGATION : key == state.panel_focus ? Source::RETAINED : Source::NONE;
+    if (candidate <= source) return false;
+    source = candidate;
+    return true;
   }
-  return ResetHere(descriptor, settings, state, setup);
+};
+
+DetailFrame& PendingDetail() {
+  static thread_local DetailFrame frame;
+  return frame;
 }
 
-// Whether a grouped row draws `descriptor` with RailSlider: every FLOAT, and a UINT up to 100 but the native mask blend mode (four buttons).
-// The dispatch in DrawRow and its caption read this one rule.
-[[nodiscard]] bool UsesRailSlider(const SettingDescriptor& descriptor) {
-  if (descriptor.kind == SettingKind::FLOAT) return true;
-  return descriptor.kind == SettingKind::UINT && descriptor.max <= 100.0 && descriptor.key != "MaskBlendMode";
+void FocusDetailRow(const OverlayState& state, std::string_view key, const char* title,
+                    std::string_view body, ImVec2 top, bool activated) {
+  const bool hovered = gui::IsWindowHovered() && gui::IsMouseHoveringRect(
+      top, ImVec2(widgets::row_slot_x, gui::GetCursorScreenPos().y - gui::GetStyle().ItemSpacing.y));
+  auto& frame = PendingDetail();
+  const ImGuiID nav = gui::IsItemFocused() ? gui::GetItemID() : 0;
+  if (frame.Select(state, key, hovered, nav, activated)) {
+    frame.focus = {std::string(key), title, std::string(body), {}, {}, 0, {}};
+  }
 }
 
-// A rail slider's value text at both ends of its range, as FormatSettingValue writes it: its row's value column fits the wider.
-[[nodiscard]] std::array<std::string, 2> SliderBounds(const SettingDescriptor& descriptor) {
-  Settings low = DefaultSettings(), high = DefaultSettings();
-  descriptor.set(low, descriptor.min);
-  descriptor.set(high, SliderMax(descriptor));
-  return {FormatSettingValue(descriptor, low), FormatSettingValue(descriptor, high)};
-}
-
-// A grouped row's caption with its value and reset button: on one line with its rail slider where they fit (`row` says where the slider
-// goes; the next item is the slider), else above the control.
-bool DrawCaption(const SettingDescriptor& descriptor, const char* caption, const std::string& value, bool dimmed, Settings& settings,
-                 OverlayState& state, const SetupView& setup, widgets::SliderRowPlan& row) {
-  row = UsesRailSlider(descriptor) ? widgets::PlanSliderRow(caption, value, SliderBounds(descriptor)) : widgets::SliderRowPlan{};
-  gui::BeginDisabled(dimmed);
-  if (row.one_line) widgets::SliderRowCaption(row, value);
-  else widgets::SettingCaption(caption, value, !IsDefault(settings, descriptor));
+// Both columns use the same setter. Choice details are rebuilt from this row's live value and
+// availability, including when the pointer has moved over to the right column.
+bool DrawChoice(OverlayState& state, std::string_view key, const char* title, const char* const* names,
+                int count, int value, const std::string_view* reasons, std::string_view body,
+                std::string_view disabled, std::function<bool(int)> apply) {
+  const bool blocked = !disabled.empty();
+  gui::BeginDisabled(blocked);
+  const auto hit = widgets::ChoiceRow(key, title, names, count, value, reasons, blocked);
   gui::EndDisabled();
-  if (!row.one_line) {
-    const bool reset = DrawReset(descriptor, settings, state, true, setup);
-    widgets::NextGap(style::LabelGap());
-    return reset;
+  auto& frame = PendingDetail();
+  const bool focused = frame.Select(state, key, hit.hovered, hit.nav_id, hit.activated);
+  if (focused) {
+    auto& detail = frame.focus;
+    detail = {std::string(key), gui::Visible(title), std::string(body), std::string(disabled), {}, value, {}};
+    detail.options.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+      const auto reason = blocked ? disabled : reasons != nullptr ? reasons[i] : std::string_view();
+      detail.options.push_back({names[i], std::string(reason)});
+    }
   }
-  bool reset = false;
-  if (HasReset(descriptor, settings)) {
-    widgets::ToSliderRowControl(row, row.reset_x);
-    reset = ResetHere(descriptor, settings, state, setup);
-  }
-  widgets::ToSliderRowControl(row, row.slider_x);
-  gui::SetNextItemWidth(row.slider_width);
-  return reset;
+  const bool changed = !blocked && hit.picked >= 0 && apply(hit.picked);
+  if (focused && !blocked) frame.focus.pick = std::move(apply);
+  return changed;
 }
 
 // Draw a settings-schema row with its normal availability, reset and commit rules.
-bool DrawRow(const SettingDescriptor& descriptor, const OverlayView& view, Settings* settings, OverlayState* state, bool grouped = false) {
-  std::string label(descriptor.label);
+bool DrawRow(const SettingDescriptor& descriptor, const OverlayView& view, Settings* settings, OverlayState* state,
+             const char* label_override = nullptr) {
+  if (descriptor.key == "BeforeFGMotion" && ((settings->fg_present != Settings::FgPresent::BEFORE
+      && !(settings->fg_multiplier == FgMultiplierOverride::OFF && settings->ui_correction == UiCorrection::ON))
+      || (settings->motion_vectors != MotionVectorSource::LAUNCHPAD && settings->motion_vectors != MotionVectorSource::LUMENITE))) return false;
+  std::string label(label_override ? std::string_view(label_override) : descriptor.label);
   if (descriptor.key == "ResolutionPresent") label = std::format("Resolution at {}", view.SharedPresentName(*settings));
-  if (descriptor.key == "ResolutionScalePresent") label = std::format("Custom scale at {} (%)", view.SharedPresentName(*settings));
-  // With Compare = Built-in, a look-group row shows its built-in value, read-only: edits never reach `settings`.
-  const bool read_only = (state->defaults_view && InDefaultsView(descriptor));
-  Settings built_in;
-  if (read_only) {
-    built_in = DefaultsView(*settings);
-    settings = &built_in;
-  }
+  if (descriptor.key == "ResolutionScalePresent") label = std::format("Custom scale at {}", view.SharedPresentName(*settings));
   // Not `follows`: the SkinStructure branch below declares one (C4456).
   const bool pass_follows = (descriptor.pass != 0u && (descriptor.flags & setting_flags::PASS_SWITCH) == 0u
                              && settings->passes[descriptor.pass - 2u].follow_pass1);
+  // The change field's own stabiliser is not part of shaping: it runs with Shape result off, so its rows stay (LIMITS section or not).
   const bool shaping_off = ((descriptor.section == SettingSection::RESULT || descriptor.section == SettingSection::LIMITS)
-                            && descriptor.key != "ShapeResult" && !settings->look.enabled);
-  // Split chain: Upsampling is shown also while a later stage group works below Full.
-  const auto reduced = [](ResolutionMode mode, float percent) {
-    return mode != ResolutionMode::FULL && (mode != ResolutionMode::CUSTOM || percent < 100.f);
-  };
-  const auto later_group_scaled = [&](const PassStageRow& row) {
-    return row.starts_group && ((row.runs == SourcePick::AFTER_DLSS && reduced(settings->resolution_mode_after_dlss, settings->resolution_scale_after_dlss))
-                                || (row.runs == SourcePick::PRESENT && reduced(settings->resolution_mode_present, settings->resolution_scale_present)));
-  };
-  const bool upsampling_hidden = (descriptor.key == "Upsampling" && !reduced(settings->resolution_mode, settings->resolution_scale)
-                                  && std::ranges::none_of(view.setup.pass_stages, later_group_scaled));
+                            && descriptor.key != "ShapeResult" && descriptor.key != "StabilizeChange" && !settings->look.enabled);
+  const bool stabilize_off = ((descriptor.key == "StabilizeMs" || descriptor.key == "StabilizeDetail")
+                              && settings->look.stabilize == look::StabilizeMode::OFF);
+  // The Adaptation rows only where the meter can be used; Auto's own rows only under Auto.
+  const bool exposure_hidden = ExposureRowHidden(descriptor, *settings);
+  // Split chain: a later stage group's Custom scale as Setup's.
+  const bool resolution_scale_hidden =
+      ((descriptor.key == "ResolutionScale" && settings->resolution_mode != ResolutionMode::CUSTOM)
+       || (descriptor.key == "ResolutionScaleAfterDlss" && settings->resolution_mode_after_dlss != ResolutionMode::CUSTOM)
+       || (descriptor.key == "ResolutionScalePresent" && settings->resolution_mode_present != ResolutionMode::CUSTOM));
+  // Keep faces' own rows, and (fix round 1 addendum) its mask's tuning in Advanced, only while it is on.
+  const bool keep_faces_tuning = descriptor.key.starts_with("FaceMask") || descriptor.key.starts_with("FaceFill") || descriptor.key == "FaceEdgeFalloff"
+                                 || descriptor.key == "FaceLightingDensity" || descriptor.key == "FaceSpeckSize";
+  // Split chain: a later stage's Keep faces here too.
+  const bool keep_faces_here = (descriptor.key == "KeepFacesAfterDlss" || descriptor.key == "KeepFacesPresent");
+  const bool keep_faces_off =
+      ((descriptor.key == "FaceProtection" || descriptor.key == "LightingScale" || keep_faces_tuning || keep_faces_here) && !settings->keep_faces);
+  // The fill's radius and tolerance only while it is on.
+  const bool fill_off = ((descriptor.key == "FaceFillRadius" || descriptor.key == "FaceFillTolerance") && !settings->face_tuning.fill_skin);
   // These rows matter only after a choice in the row just above them, so they
   // are hidden -- not merely greyed -- until that choice is made.
-  if (pass_follows || shaping_off || RowHidden(descriptor, *settings) || upsampling_hidden) {
+  if (pass_follows || shaping_off || stabilize_off || exposure_hidden || resolution_scale_hidden || UpsamplingRowHidden(descriptor.key, view.setup, *settings)
+      || keep_faces_off || fill_off) {
     return false;
   }
 
-  gui::PushID(label.c_str());
-  // Game state after NR only matters once NR can run inside the
+  gui::PushID(descriptor.key.data());
+  const ImVec2 row_top = gui::GetCursorScreenPos();  // the row's own top: its tooltip is asked for over the whole row
+  // On the press frame the control can start blocking window hover: sample before submitting it as well.
+  const bool mouse_in_column = descriptor.kind != SettingKind::CHOICE && gui::IsWindowHovered();
+  // ui-review.md §3 rule 1 / §2 finding 5: Game state after NR only matters once NR can run inside the
   // game's frame; while no DLSS placement can run this session, it is greyed and says why.
   // The Direct3D 9Ex row is greyed the same way where it does nothing (every game but a Direct3D 9 one).
   // The VulkanNr row likewise, everywhere but a 64-bit Vulkan game.
   // The Diffuse white row on an sRGB image, where it does nothing (and the Manual exposure choice with it, below), and the Colour conversion rows
   // that do nothing on the shown encoding (ColorFixUnavailable).
   // Keep faces: its rows where it cannot run, and the face mask's view (in Advanced, far from the switch) while it is off.
-  const bool keep_faces_row =
-      ((descriptor.flags & (setting_flags::KEEP_FACES_ROW | setting_flags::KEEP_FACES_OWN | setting_flags::KEEP_FACES_TUNING | setting_flags::KEEP_FACES_HERE)) != 0u);
+  const bool keep_faces_row = (descriptor.key == "KeepFaces" || descriptor.key == "FaceProtection" || descriptor.key == "LightingScale"
+                               || descriptor.key == "ShowFaceMask" || keep_faces_tuning || keep_faces_here);
   const std::string_view white_unavailable = DiffuseWhiteUnavailable(view.encoding);
   const std::string_view fix_unavailable = ColorFixUnavailable(descriptor.key, view.encoding);
   const std::string_view disabled_reason =
       ((descriptor.flags & setting_flags::NETWORK_PRESET) != 0u && view.legacy_runtime)                   ? std::string_view("NR 310.8 only provides the Legacy network.")
-      : (descriptor.key == "MaskBlendMode" && view.legacy_runtime)            ? std::string_view("NR 310.8 does not support native mask blend mode.")
+      : (descriptor.key == "MaskBlendMode" && view.legacy_runtime)           ? std::string_view("NR 310.8 does not support native mask blend mode.")
       : (descriptor.key == "StateRestore" && !view.dlss_unavailable.empty())   ? std::string_view(view.dlss_unavailable)
       : (descriptor.key == "UseD3D9Ex" && !view.d3d9ex_unavailable.empty())    ? std::string_view(view.d3d9ex_unavailable)
       : (descriptor.key == "VulkanNr" && !view.vulkan_nr_unavailable.empty()) ? std::string_view(view.vulkan_nr_unavailable)
@@ -161,79 +204,80 @@ bool DrawRow(const SettingDescriptor& descriptor, const OverlayView& view, Setti
       : (keep_faces_row && !view.keep_faces_unavailable.empty())               ? std::string_view(view.keep_faces_unavailable)
       : (descriptor.key == "ShowFaceMask" && !settings->keep_faces)            ? std::string_view("Turn on Keep faces (Look) first")
                                                                                : std::string_view();
-  gui::BeginDisabled(!disabled_reason.empty() || read_only);
+  // Contextual notes belong to the detail pane; unavailable reasons are shown separately there.
+  const std::string_view detail_note =
+      descriptor.key == "UICorrection" ? std::string_view(view.ui_correction_note)
+      : descriptor.key == "UseD3D9Ex" && disabled_reason.empty() ? std::string_view(view.d3d9ex_readout)
+      : descriptor.key == "VulkanNr" && disabled_reason.empty() ? std::string_view(view.vulkan_nr_note)
+      : descriptor.key == "PassCount" ? std::string_view(view.frame_generation_warning)
+                                       : std::string_view();
+  const std::string_view tooltip = SettingTooltip(descriptor, *settings);
+  const std::string detail_body = detail_note.empty() ? std::string(tooltip)
+                                                     : std::format("{}\n\n{}", tooltip, detail_note);
+  gui::BeginDisabled(!disabled_reason.empty());
   bool changed = false;
   if (descriptor.key == "SkinStructure") {
     bool follows = (settings->skin_structure < 0.f);
-    if (gui::Checkbox("Skin follows Structure", &follows)) {
+    constexpr const char* title = "Skin follows Structure";
+    const ImVec2 top = gui::GetCursorScreenPos();
+    const bool edited = widgets::SwitchRow(title, "##SkinFollows", &follows);
+    if (edited) {
+      state->numeric_edit.Cancel(descriptor);
       settings->skin_structure = (follows ? SKIN_SAME_AS_STRUCTURE : settings->local_structure);
       changed = true;
     }
+    FocusDetailRow(*state, "SkinFollows", title, descriptor.tooltip, top, edited);
   }
   if (descriptor.key == "DiffuseWhiteNits") {
     bool automatic = (settings->diffuse_white_nits <= 0.f);
-    if (gui::Checkbox("Automatic diffuse white", &automatic)) {
+    constexpr const char* title = "Automatic diffuse white";
+    const ImVec2 top = gui::GetCursorScreenPos();
+    const bool edited = widgets::SwitchRow(title, "##AutoDiffuseWhite", &automatic);
+    if (edited) {
+      state->numeric_edit.Cancel(descriptor);
       settings->diffuse_white_nits = (automatic ? 0.f : std::clamp(view.effective_diffuse_white_nits, 48.f, 500.f));
       changed = true;
     }
+    FocusDetailRow(*state, "AutoDiffuseWhite", title, descriptor.tooltip, top, edited);
   }
-  const bool captioned = grouped && descriptor.kind != SettingKind::BOOL;
-  widgets::SliderRowPlan slider_row;  // where a one-line row put its slider
+  // A choice row draws its own caption inside ChoiceRow, so it needs no caption line of its own.
+  const bool captioned = descriptor.kind != SettingKind::BOOL && descriptor.kind != SettingKind::CHOICE;
+  const std::string caption = descriptor.key == "ResolutionMode" ? "Working resolution"
+                            : descriptor.key == "ResolutionScale" ? "Custom scale"
+                                                                  : label;
   if (captioned) {
-    const char* caption = descriptor.key == "ResolutionMode" ? "Working resolution" : descriptor.key == "ResolutionScale" ? "Custom scale" : label.c_str();
-    std::string value;
-    const bool inherited_skin = descriptor.key == "SkinStructure" && settings->skin_structure < 0.f;
-    if (descriptor.key == "ResolutionScale") value = std::format("{:.0f}%", settings->resolution_scale);
-    else if (descriptor.key == "DiffuseWhiteNits") {
-      const float nits = settings->diffuse_white_nits <= 0.f ? view.effective_diffuse_white_nits : settings->diffuse_white_nits;
-      value = nits > 0.f ? std::format("{:.0f}", nits) : gui::Display("Unknown");
-    }
-    else if (descriptor.key == "AutoExposureBlend") value = std::format("{:.0f}%", settings->auto_exposure_blend * 100.f);
-    else if (inherited_skin) value = std::format("{:.2f}", settings->local_structure);
-    else if (descriptor.kind == SettingKind::FLOAT) value = FormatSettingValue(descriptor, *settings);
-    else if (UsesRailSlider(descriptor))
-      value = state->pending_key == descriptor.key && state->pending_release ? std::to_string(*state->pending_release) : FormatSettingValue(descriptor, *settings);
-    changed |= DrawCaption(descriptor, caption, value, inherited_skin, *settings, *state, view.setup, slider_row);
+    // Two rows (Skin follows Structure, Automatic diffuse white) drew their own label and switch just above:
+    // their control goes on the line under it, from the row's control column to its end slot, and still names
+    // itself there -- the switch's words say "follows", the number below has to say what it is.
+    // Nothing is disabled around that label: the only row that can be inherited is SkinStructure, whose own
+    // switch already carried the disable when it was drawn above.
+    widgets::RowLabel(caption.c_str());
     label = "##value";
   }
-  std::string saved_note;  // the Resolution combo's tooltip, while the mode that runs is not the stored one
-  if (grouped && descriptor.key == "MaskBlendMode") {
-    static constexpr std::array<const char*, 4> modes{"0", "1", "2", "3"};
-    const std::array<std::string_view, 4> why{disabled_reason, disabled_reason, disabled_reason, disabled_reason};
-    const std::array<std::string_view, 4> tips{descriptor.tooltip, descriptor.tooltip, descriptor.tooltip, descriptor.tooltip};
-    const int clicked = widgets::SegmentedControl(nullptr, modes, why, tips, static_cast<int>(settings->mask_blend_mode));
-    if (clicked >= 0) {
-      descriptor.set(*settings, clicked);
-      changed = true;
-    }
-  } else if (descriptor.key == "SkinStructure") {
+  if (descriptor.key == "SkinStructure") {
     const bool follows = settings->skin_structure < 0.f;
     gui::BeginDisabled(follows);
-    float skin = (follows ? settings->local_structure : settings->skin_structure);
-    const bool edited = grouped && UsesRailSlider(descriptor) ? widgets::RailSlider(label.c_str(), skin, static_cast<float>(descriptor.min), static_cast<float>(SliderMax(descriptor)), "%.2f")
-                                : gui::SliderFloat(label.c_str(), &skin, 0.f, 1.f);
-    if (edited) {
-      settings->skin_structure = skin;
-      changed = true;
-    }
-    state->drag.skin_structure = gui::IsItemActive();
+    float skin = follows ? settings->local_structure : static_cast<float>(state->numeric_edit.Preview(descriptor, settings->skin_structure));
+    bool active = false;
+    const bool edited = widgets::Slider(label.c_str(), &skin, static_cast<float>(descriptor.min),
+                                        static_cast<float>(SliderMax(descriptor)), "%.2f", &active);
+    if (!follows) changed |= state->numeric_edit.Update(*settings, descriptor, skin, edited, active);
     gui::EndDisabled();
   } else if (descriptor.key == "DiffuseWhiteNits") {
     // An Automatic checkbox, the control greyed at the value
     // in use -- shown, not hidden, so the effective value always reads even while it is automatic.
     const bool automatic = settings->diffuse_white_nits <= 0.f;
     gui::BeginDisabled(automatic);
-    float nits = (automatic ? view.effective_diffuse_white_nits : settings->diffuse_white_nits);
-    if (widgets::RailSlider(label.c_str(), nits, 48.f, 500.f, "%.0f") && !automatic) {
-      settings->diffuse_white_nits = nits;
-      changed = true;
-    }
+    float nits = automatic ? view.effective_diffuse_white_nits : static_cast<float>(state->numeric_edit.Preview(descriptor, settings->diffuse_white_nits));
+    bool active = false;
+    const bool edited = widgets::Slider(label.c_str(), &nits, 48.f, 500.f, "%.0f", &active);
+    if (!automatic) changed |= state->numeric_edit.Update(*settings, descriptor, nits, edited, active);
     gui::EndDisabled();
   } else {
     switch (descriptor.kind) {
       case SettingKind::BOOL: {
         bool value = (descriptor.get(*settings) != 0.0);
-        if (widgets::Checkbox(label.c_str(), &value, !IsDefault(*settings, descriptor) && descriptor.section != SettingSection::TOP)) {
+        if (widgets::SwitchRow(descriptor.label.data(), label.c_str(), &value)) {
           if (value && !descriptor.enable_warning.empty()) {
             state->enable_warning_key = descriptor.key;
           } else {
@@ -244,188 +288,95 @@ bool DrawRow(const SettingDescriptor& descriptor, const OverlayView& view, Setti
         break;
       }
       case SettingKind::UINT: {
-        const int applied = static_cast<int>(descriptor.get(*settings));
-        const bool on_release = ((descriptor.flags & setting_flags::APPLY_ON_RELEASE) != 0u);
-        const bool held_here = (on_release && state->pending_release.has_value() && state->pending_key == descriptor.key);
-        int value = (held_here ? *state->pending_release : applied);
+        int value = static_cast<int>(state->numeric_edit.Preview(descriptor, descriptor.get(*settings)));
         const int low = static_cast<int>(descriptor.min), high = static_cast<int>(descriptor.max);
-        const bool edited = descriptor.max > 100.0 ? gui::InputInt(label.c_str(), &value, 64, 512)
-            : grouped && UsesRailSlider(descriptor) ? widgets::RailSlider(label.c_str(), value, low, high, "%d")
-                      : gui::SliderInt(label.c_str(), &value, low, high);
-        if (!on_release) {
-          if (edited) {
-            descriptor.set(*settings, std::clamp(static_cast<double>(value), descriptor.min, descriptor.max));
-            changed = true;
-          }
-        } else {
-          // Pass Count: while held the slider shows the value under the mouse; the setting, NR's features and the
-          // Pass 2+ rows below change once, on release (also after a Ctrl+click typed value is confirmed).
-          if (edited) {
-            state->pending_release = value;
-            state->pending_key = descriptor.key;
-          }
-          if (gui::IsItemDeactivatedAfterEdit() && state->pending_key == descriptor.key && state->pending_release) {
-            const int released = *std::exchange(state->pending_release, std::nullopt);
-            if (released != applied) {
-              descriptor.set(*settings, std::clamp(static_cast<double>(released), descriptor.min, descriptor.max));
-              changed = true;
-            }
-          } else if (gui::IsItemDeactivated() && state->pending_key == descriptor.key) {
-            state->pending_release.reset();  // released without an edit
-          }
-        }
-        if (descriptor.key == "PassCount" && !view.frame_generation_warning.empty()) {
-          gui::PushTextWrapPos(0.f);
-          gui::TextDisabled("%s", view.frame_generation_warning.c_str());
-          gui::PopTextWrapPos();
-        }
+        bool active = false;
+        const bool typed = descriptor.max > 100.0 && (descriptor.flags & setting_flags::SLIDER) == 0u;
+        // The render scales are shares of the output, so their number carries the sign: the label names the row
+        // ("Quality render scale"), the value says what it is in.
+        const char* const format = IntPercentSetting(descriptor.key) ? "%d %%" : "%d";
+        const bool edited = typed ? widgets::NumberField(label.c_str(), &value, descriptor.step, descriptor.fast_step, &active)
+                                  : widgets::SliderInt(label.c_str(), &value, low, high, &active, format);
+        changed |= state->numeric_edit.Update(*settings, descriptor, value, edited, active);
         break;
       }
       case SettingKind::FLOAT: {
+        // Slider converts the stored value; its bounds are in display units.
         const float shown_scale = static_cast<float>(descriptor.display_scale);
-        float value = static_cast<float>(descriptor.get(*settings)) * shown_scale;
+        float value = static_cast<float>(state->numeric_edit.Preview(descriptor, descriptor.get(*settings)));
         const float high = static_cast<float>(SliderMax(descriptor)) * shown_scale;  // Ctrl+click may type past it (DescriptorMax)
-        const bool always_clamp = ((descriptor.flags & setting_flags::SLIDER_ALWAYS_CLAMP) != 0u);
-        const char* const format = (descriptor.slider_format != nullptr ? descriptor.slider_format : DEFAULT_SLIDER_FORMAT);
-        const bool edited = grouped && UsesRailSlider(descriptor)
-            ? widgets::RailSlider(label.c_str(), value, static_cast<float>(descriptor.min) * shown_scale, high, format, always_clamp ? ImGuiSliderFlags_AlwaysClamp : ImGuiSliderFlags_None)
-            : gui::SliderFloat(label.c_str(), &value, static_cast<float>(descriptor.min) * shown_scale, high, format);
-        if (edited) {
-          descriptor.set(*settings, static_cast<double>(value / shown_scale));
-          changed = true;
-        }
-        const bool active = gui::IsItemActive();
-        if (descriptor.key == "LocalStructure") {
-          state->drag.local_structure = active;
-        } else if (descriptor.key == "LocalTone") {
-          state->drag.local_tone = active;
-        } else if (descriptor.key == "ResolutionScale") {
-          state->drag.resolution_scale = active;
-        } else if (descriptor.key == "ResolutionScaleAfterDlss") {
-          state->drag.resolution_scale_after_dlss = active;  // split chain: the work size waits for the release, as Setup's
-        } else if (descriptor.key == "ResolutionScalePresent") {
-          state->drag.resolution_scale_present = active;
-        } else if (descriptor.key == "FaceProtection") {
-          state->drag.face_protection = active;
-        }
-        if (descriptor.pass != 0u && (descriptor.flags & setting_flags::RESTARTS_HISTORY) != 0u) {
-          state->drag.pass_slider |= active;
-        }
+        const bool percent = FloatPercentSetting(descriptor.key) || descriptor.key == "AutoExposureBlend";
+        const char* const format = (percent ? "%.0f %%" : descriptor.key == "GraceSeconds" ? "%.1f"
+                                                      : descriptor.key == "StabilizeMs" ? "%.0f ms" : "%.2f");
+        bool active = false;
+        const bool edited =
+            widgets::Slider(label.c_str(), &value, static_cast<float>(descriptor.min) * shown_scale, high, format, &active, shown_scale);
+        changed |= state->numeric_edit.Update(*settings, descriptor, value, edited, active);
         break;
       }
       case SettingKind::CHOICE: {
         int value = static_cast<int>(descriptor.get(*settings));
         if ((descriptor.flags & setting_flags::NETWORK_PRESET) != 0u && view.legacy_runtime) value = 1;
-        if (descriptor.choices.size() <= 3u) {
-          // User decision: at most three short choices draws as the RadioRow segmented control above,
-          // never a Combo (Model, Upsampling, Stabilise, NR mask, UI correction and the like).
-          std::array<const char*, 3> labels = {};
-          std::array<std::string_view, 3> why = {};
-          if (!disabled_reason.empty()) {
-            why.fill(disabled_reason);  // e.g. Game state after NR, greyed while no DLSS placement can run
+        const int count = static_cast<int>(descriptor.choices.size());
+        if (count > 0) {
+          std::vector<const char*> choices(static_cast<size_t>(count));
+          for (int index = 0; index < count; ++index) {
+            choices[static_cast<size_t>(index)] = descriptor.choices[static_cast<size_t>(index)].data();  // literals: NUL-terminated
           }
-          if (descriptor.key == "PresentWithFrameGen") why[static_cast<size_t>(Settings::FgPresent::BEFORE)] = view.before_fg_unavailable;
-          if (descriptor.key == "VulkanNr" && disabled_reason.empty()) {
+          // One reason per option; an option with one is stepped over, never landed on (the schema carries no
+          // per-option text, so the column's radio list says what each choice is and this says which can run).
+          std::vector<std::string_view> why(static_cast<size_t>(count));
+          int shown = std::clamp(value, 0, count - 1);
+          std::string note;
+          if (descriptor.key == "ResolutionMode" || descriptor.key == "ResolutionAfterDlss" || descriptor.key == "ResolutionPresent") {
+            // The entries that cannot run now carry their reason, and the preview is the mode that runs.
+            // Split chain: a later stage group's Resolution greys the same entries (Match game reads the same DLSS render size),
+            // but its preview is its own stored mode, since Setup's highlight is pass 1's.
+            const bool setup_row = (descriptor.key == "ResolutionMode");
+            const size_t stored_index = std::min(static_cast<size_t>(value), static_cast<size_t>(count - 1));
+            const size_t highlighted = std::min(setup_row ? static_cast<size_t>(view.setup.resolution) : stored_index,
+                                               static_cast<size_t>(count - 1));
+            shown = static_cast<int>(highlighted);
+            const OptionState& stored = view.setup.resolution_options[stored_index];
+            if (highlighted != stored_index && (stored.why.empty() || stored.temporary)) {  // a fixed cause never clears: no promise
+              note = SavedNote(choices[stored_index]);
+            }
+            for (int index = 0; index < count; ++index) {
+              const OptionState& option = view.setup.resolution_options[static_cast<size_t>(index)];
+              if (!option.why.empty() && (setup_row || static_cast<size_t>(index) != highlighted)) {
+                why[static_cast<size_t>(index)] = option.why;
+              }
+            }
+          } else if (descriptor.key == "PresentWithFrameGen") {
+            why[static_cast<size_t>(Settings::FgPresent::BEFORE)] = view.before_fg_unavailable;
+          } else if (descriptor.key == "VulkanNr" && disabled_reason.empty()) {
             // Native greyed where it cannot run, with why; the highlight is the route that runs. Direct3D 12 too.
             why[static_cast<size_t>(VulkanNrMode::NATIVE)] = view.vulkan_native_unavailable;
             why[static_cast<size_t>(VulkanNrMode::DIRECT3D_12)] = view.vulkan_d3d12_unavailable;
             if (view.vulkan_nr_running) {
-              value = static_cast<int>(*view.vulkan_nr_running);
+              shown = static_cast<int>(*view.vulkan_nr_running);
             }
           }
-          std::array<std::string_view, 3> tips = {};
-          tips.fill(descriptor.tooltip);
-          for (size_t index = 0u; index < descriptor.choices.size(); ++index) {
-            labels[index] = descriptor.choices[index].data();  // literals: NUL-terminated
-          }
-          const std::span<const char* const> options(labels.data(), descriptor.choices.size());
-          const std::span<const std::string_view> why_span(why.data(), descriptor.choices.size());
-          const std::span<const std::string_view> tips_span(tips.data(), descriptor.choices.size());
-          // Show FG placements in pipeline order while retaining the stored values used by existing presets.
-          static constexpr size_t fg_order[]{static_cast<size_t>(Settings::FgPresent::OFF), static_cast<size_t>(Settings::FgPresent::BEFORE), static_cast<size_t>(Settings::FgPresent::AFTER)};
-          const std::span<const size_t> order = descriptor.key == "PresentWithFrameGen" ? std::span<const size_t>{fg_order} : std::span<const size_t>{};
-          if (const int clicked = widgets::SegmentedControl(grouped ? nullptr : label.c_str(), options, why_span, tips_span, value, order); clicked >= 0) {
-            if (descriptor.key == "PresentWithFrameGen" && clicked == static_cast<int>(Settings::FgPresent::AFTER)) {
-              state->confirm_present_stage = false;
-              state->enable_warning_key = descriptor.key;
-            } else {
-              descriptor.set(*settings, static_cast<double>(clicked));
-              changed = true;
-            }
-          }
-        } else if (descriptor.key == "ResolutionMode" || descriptor.key == "ResolutionAfterDlss" || descriptor.key == "ResolutionPresent") {
-          // The entries that cannot run now are greyed, each with its reason, and the preview is the mode that runs.
-          // Split chain: a later stage group's Resolution greys the same entries (Match game reads the same DLSS render size); its preview is its
-          // stored mode, since Setup's highlight is pass 1's.
-          const bool setup_row = (descriptor.key == "ResolutionMode");
-          std::array<const char*, 6> labels = {};
-          for (size_t index = 0u; index < labels.size(); ++index) {
-            labels[index] = descriptor.choices[index].data();  // literals: NUL-terminated
-          }
-          const size_t stored_index = std::min(static_cast<size_t>(value), labels.size() - 1u);
-          const size_t shown = (setup_row ? static_cast<size_t>(view.setup.resolution) : stored_index);
-          const OptionState& stored = view.setup.resolution_options[stored_index];
-          if (shown != stored_index && (stored.why.empty() || stored.temporary)) {  // a fixed cause never clears: no promise
-            saved_note = SavedNote(labels[stored_index]);
-          }
-          if (gui::BeginCombo(label.c_str(), labels[shown])) {
-            for (size_t index = 0u; index < labels.size(); ++index) {
-              const OptionState& option = view.setup.resolution_options[index];
-              // Setup's row greys every entry that cannot run, its highlight included (as before the split chain); a later stage's row
-              // keeps its stored mode selectable, since its preview is that mode and not what runs.
-              gui::BeginDisabled(!option.why.empty() && (setup_row || index != shown));
-              if (gui::Selectable(labels[index], shown == index)) {
-                descriptor.set(*settings, static_cast<double>(index));
-                if (setup_row) {
-                  state->setup_settle.Clicked(SetupRow::RESOLUTION, static_cast<uint32_t>(index));
+          const std::string body = note.empty() ? detail_body : std::format("{}\n{}", detail_body, note);
+          changed |= DrawChoice(*state, descriptor.key, caption.c_str(), choices.data(), count, shown, why.data(), body,
+              disabled_reason,
+              [settings, state, row = &descriptor](int picked) {
+                if (row->key == "PresentWithFrameGen" && picked == static_cast<int>(Settings::FgPresent::AFTER)) {
+                  state->confirm_present_stage = false;
+                  state->enable_warning_key = row->key;
+                  return false;
                 }
-                changed = true;
-              }
-              gui::EndDisabled();
-              if (!option.why.empty() && gui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                gui::SetTooltip("Unavailable here: %s", std::string(option.why).c_str());
-              }
-            }
-            gui::EndCombo();
-          }
-        } else {
-          std::array<const char*, 8> labels = {};
-          const size_t count = std::min(descriptor.choices.size(), labels.size());
-          for (size_t index = 0u; index < count; ++index) {
-            labels[index] = descriptor.choices[index].data();  // literals: NUL-terminated
-          }
-          // A choice that does nothing on the shown image is greyed with why, the stored one included (as Setup's Resolution row does): Manual
-          // exposure on an sRGB image. A row with no such choice keeps the plain combo.
-          std::array<std::string_view, 8> why = {};
-          if (descriptor.key == "InputExposure") why[static_cast<size_t>(color::InputExposure::MANUAL)] = white_unavailable;
-          const size_t shown = std::min(static_cast<size_t>(std::max(value, 0)), count - 1u);
-          if (std::ranges::all_of(why, [](std::string_view reason) { return reason.empty(); })) {
-            if (gui::Combo(label.c_str(), &value, labels.data(), static_cast<int>(count))) {
-              descriptor.set(*settings, static_cast<double>(value));
-              changed = true;
-            }
-          } else if (gui::BeginCombo(label.c_str(), labels[shown])) {
-            for (size_t index = 0u; index < count; ++index) {
-              gui::BeginDisabled(!why[index].empty());
-              if (gui::Selectable(labels[index], shown == index)) {
-                descriptor.set(*settings, static_cast<double>(index));
-                changed = true;
-              }
-              gui::EndDisabled();
-              if (!why[index].empty() && gui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                gui::SetTooltip("Unavailable here: %s", std::string(why[index]).c_str());
-              }
-            }
-            gui::EndCombo();
-          }
+                row->set(*settings, static_cast<double>(picked));
+                if (row->key == "ResolutionMode") state->setup_settle.Clicked(SetupRow::RESOLUTION, static_cast<uint32_t>(picked));
+                return true;
+              });
         }
         break;
       }
       case SettingKind::TEXT: {
-        std::array<char, 1024> text = {};
-        descriptor.get_text(*settings).copy(text.data(), text.size() - 1u);
-        if (gui::InputText(label.c_str(), text.data(), text.size())) {
-          descriptor.set_text(*settings, text.data());
+        std::string text(descriptor.get_text(*settings));
+        if (widgets::TextField(label.c_str(), &text)) {
+          descriptor.set_text(*settings, text);
           changed = true;
         }
         break;
@@ -433,113 +384,71 @@ bool DrawRow(const SettingDescriptor& descriptor, const OverlayView& view, Setti
       case SettingKind::KEY: break;  // the Enable hotkey is drawn beside Enable
     }
   }
-  if (gui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && (!descriptor.tooltip.empty() || !disabled_reason.empty())) {
-    std::string tooltip;
-    if (!disabled_reason.empty()) {
-      tooltip = std::format("Greyed: {}", disabled_reason);
-      if (!descriptor.tooltip.empty()) {
-        tooltip += "\n";
-      }
-    }
-    tooltip += descriptor.tooltip;
-    if (!saved_note.empty()) {
-      tooltip += "\n" + saved_note;
-    }
-    gui::SetTooltip("%s", tooltip.c_str());
-  }
-  if (descriptor.key == "Mask" && !view.mask_note.empty()) {
-    gui::TextDisabled("%s", view.mask_note.c_str());
-  }
-  if (descriptor.key == "UICorrection" && !view.ui_correction_note.empty()) {
-    gui::TextDisabled("%s", view.ui_correction_note.c_str());
-  }
-  if (descriptor.key == "UseD3D9Ex") {
-    const std::string& note = (view.d3d9ex_unavailable.empty() ? view.d3d9ex_readout : view.d3d9ex_unavailable);
-    if (!note.empty()) {
-      gui::TextDisabled("%s", note.c_str());
+  if (descriptor.kind != SettingKind::CHOICE) {
+    // Test the full row: the last ImGui item may only be the slider value. Exclude the reset cell.
+    const float row_bottom = gui::GetCursorScreenPos().y - gui::GetStyle().ItemSpacing.y;
+    const float row_right = (std::min)(widgets::row_slot_x, gui::GetWindowPos().x + gui::GetWindowSize().x);
+    const bool over_row = (mouse_in_column || gui::IsWindowHovered())
+                          && gui::IsMouseHoveringRect(ImVec2(gui::GetWindowPos().x, row_top.y), ImVec2(row_right, row_bottom));
+    auto& frame = PendingDetail();
+    if (frame.Select(*state, descriptor.key, over_row)) {
+      frame.focus = {std::string(descriptor.key), gui::Visible(caption), detail_body,
+                     std::string(disabled_reason), {}, 0, {}};
     }
   }
-  if (descriptor.key == "VulkanNr" && view.vulkan_nr_unavailable.empty() && !view.vulkan_nr_note.empty()) {
-    gui::TextDisabled("%s", view.vulkan_nr_note.c_str());
-  }
-  if (grouped && descriptor.key == "ResolutionScale") widgets::PercentTicks(descriptor.min, descriptor.max, slider_row);
-  if (!captioned) changed |= DrawReset(descriptor, *settings, *state, grouped, view.setup);
+  // The reset arrow here, on the control's own line: RowLabel reserved its slot before the control was drawn, so
+  // drawing it earlier moved the cursor to the row's end and the control itself wrapped to a new line. It has to
+  // stay after the control so the arrow remains on the same line.
+  changed |= DrawReset(descriptor, *settings, *state, view.setup);
   gui::EndDisabled();
   gui::PopID();
-  return changed && !read_only;
+  return changed;
 }
 
-bool DrawEnableWarning(const SettingDescriptor& descriptor, Settings* settings, OverlayState* state, bool explicit_dlss) {
-  const std::string title = std::format("{} - performance warning", descriptor.label);
-  if (state->enable_warning_key == descriptor.key) {
-    state->enable_warning_key = {};
-    gui::OpenPopup(title.c_str());
-  }
-  if (!gui::IsPopupOpen(title.c_str())) return false;
-  gui::SetNextWindowSize(ImVec2(gui::GetFontSize() * WARNING_POPUP_WIDTH_EM, 0.f), ImGuiCond_Appearing);
+bool DrawEnableWarning(Settings* settings, OverlayState* state, bool explicit_dlss) {
+  if (state->enable_warning_key.empty()) return false;
+  const auto& descriptor = *FindSetting(state->enable_warning_key);
+  const bool frame_gen = descriptor.key == "PresentWithFrameGen";
+  // The visible title can be translated without changing the ImGui ID.
+  const std::string title = std::format("{} - performance warning###enable_warning_{}", descriptor.label, descriptor.key);
   bool open = true;
-  if (!gui::BeginPopupModal(title.c_str(), &open, ImGuiWindowFlags_AlwaysAutoResize)) return false;
-  gui::TextWrapped("%s", descriptor.enable_warning.data());
-  gui::Separator();
-  const bool cancel = gui::Button(descriptor.key == "PresentWithFrameGen" ? "Keep current mode" : "Keep disabled");
-  gui::SetItemDefaultFocus();
-  gui::SameLine();
-  const bool enable = gui::Button("Enable anyway");
-  if (cancel || enable || gui::IsKeyPressed(ImGuiKey_Escape)) {
-    gui::CloseCurrentPopup();
-  }
+  const bool enable = widgets::ConfirmDialog(title.c_str(), descriptor.enable_warning,
+      frame_gen ? "Keep current mode" : "Keep disabled", "Enable anyway", open, style::tokens::kDialogWidth);
+  if (!open) state->enable_warning_key = {};
   if (enable) {
     descriptor.set(*settings, 1.0);
-    if (descriptor.key == "PresentWithFrameGen" && state->confirm_present_stage) {
+    if (frame_gen && state->confirm_present_stage) {
       SetSourcePick(settings, SourcePick::PRESENT, explicit_dlss);
       state->setup_settle.Clicked(SetupRow::STAGE, static_cast<uint32_t>(SourcePick::PRESENT));
     }
   }
-  gui::EndPopup();
   return enable;
 }
 
-// Split chain: pass n's Runs at row, as the NR stage row but a combo (four long choices): a choice that cannot run is greyed with why,
-// the preview is where the pass runs, and the stored pick is named while it runs elsewhere. Where every pass runs at one stage the whole row is greyed.
-// Not folded into DrawRow: its choices' states come from Setup's pass rows, not from the schema.
+// Later passes get their stage and availability from the resolved chain.
 bool DrawPassStageRow(const SettingDescriptor& descriptor, const OverlayView& view, Settings* settings, OverlayState* state) {
-  const size_t later = descriptor.pass - 2u;
-  const PassStageRow& row = view.setup.pass_stages[later];
-  const std::string label(descriptor.label);
-  gui::PushID(label.c_str());
-  gui::BeginDisabled(!view.setup.split_capable || view.setup.stopped);  // greyed with Setup's other rows once NR stopped
-  const auto stored = static_cast<size_t>(settings->passes[later].stage);
+  const auto& row = view.setup.pass_stages[descriptor.pass - 2u];
+  const auto stored = static_cast<size_t>(settings->passes[descriptor.pass - 2u].stage);
   const auto shown = static_cast<size_t>(row.shown);
   const std::array names{descriptor.choices[0].data(), NR_STAGE_NAMES[0], NR_STAGE_NAMES[1], view.SharedPresentName(*settings)};
-  bool changed = false;
-  gui::AlignTextToFramePadding();
-  gui::TextUnformatted(label.c_str());
-  changed |= DrawReset(descriptor, *settings, *state, true, view.setup);
-  widgets::NextGap(style::LabelGap());
-  if (gui::BeginCombo("##stage", names[shown])) {  // literals and static strings: NUL-terminated
-    for (size_t index = 0u; index < row.options.size(); ++index) {
-      const PassStageOption& option = row.options[index];
-      gui::BeginDisabled(!option.why.empty());
-      if (gui::Selectable(names[index], shown == index) && index != stored) {
-        descriptor.set(*settings, static_cast<double>(index));
-        changed = true;
-      }
-      gui::EndDisabled();
-      if (!option.why.empty() && gui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        gui::SetTooltip("Unavailable here: %s", option.why.c_str());
-      }
-    }
-    gui::EndCombo();
+  const std::string label(descriptor.label);
+  std::string tooltip(descriptor.tooltip);
+  if (shown != stored && (row.options[stored].why.empty() || row.options[stored].temporary)) {
+    tooltip += "\n" + SavedNote(names[stored]);
   }
-  if (gui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-    std::string tooltip(descriptor.tooltip);
-    if (!view.setup.split_capable) {
-      tooltip = std::format("Greyed: {}\n{}", ONE_STAGE_REASON, descriptor.tooltip);
-    } else if (shown != stored && (row.options[stored].why.empty() || row.options[stored].temporary)) {  // a fixed cause never clears: no promise
-      tooltip += "\n" + SavedNote(names[stored]);
-    }
-    gui::SetTooltip("%s", tooltip.c_str());
-  }
+  std::array<std::string_view, 4> why{};
+  for (size_t i = 0; i < why.size(); ++i) why[i] = row.options[i].why;
+  const std::string_view blocked = !view.setup.split_capable ? ONE_STAGE_REASON : view.setup.stopped ? "NR has stopped" : "";
+  gui::PushID(descriptor.key.data());
+  bool changed = DrawChoice(*state, descriptor.key, label.c_str(), names.data(), static_cast<int>(names.size()),
+                            static_cast<int>(shown), why.data(), tooltip, blocked,
+      [settings, row = &descriptor, stored](int picked) {
+        if (static_cast<size_t>(picked) == stored) return false;
+        row->set(*settings, static_cast<double>(picked));
+        return true;
+      });
+  gui::BeginDisabled(!blocked.empty());
+  changed |= DrawReset(descriptor, *settings, *state, view.setup);
   gui::EndDisabled();
   gui::PopID();
   return changed;
@@ -562,24 +471,98 @@ bool DrawMotionRow(const OverlayView& view, Settings* settings, OverlayState* st
   }
   const MotionPick preferred = MotionPickOf(*settings);
   const int shown = static_cast<int>(view.setup.motion);
-  std::string saved_tip;
+  std::string tip_note;
   const OptionState& stored_motion = view.setup.motion_options[static_cast<size_t>(preferred)];
   if (view.setup.motion != preferred && (stored_motion.why.empty() || stored_motion.temporary)) {  // a fixed cause never clears: no promise
     const std::string_view stored = (settings->motion_vectors == MotionVectorSource::AUTO ? std::string_view("Auto") : std::string_view(OPTIONS[static_cast<size_t>(preferred)]));
-    saved_tip = std::format("{}\n{}", tips[static_cast<size_t>(shown)], SavedNote(stored));
-    tips[static_cast<size_t>(shown)] = saved_tip;
+    tip_note = SavedNote(stored);
   }
-  gui::AlignTextToFramePadding();
-  gui::TextUnformatted("Motion vectors");
-  bool changed = DrawReset(*FindSetting("MotionVectors"), *settings, *state, true, view.setup);
-  widgets::NextGap(style::LabelGap());
-  if (const int clicked = widgets::SegmentedControl(nullptr, OPTIONS, why, tips, shown); clicked >= 0) {
-    SetMotionPick(settings, static_cast<MotionPick>(clicked));
-    state->setup_settle.Clicked(SetupRow::MOTION, static_cast<uint32_t>(clicked));
-    changed = true;
+  if (!tip_note.empty()) {
+    tip_note = std::format("{}\n{}", tips[static_cast<size_t>(shown)], tip_note);
+    tips[static_cast<size_t>(shown)] = tip_note;
+  }
+  bool changed = DrawChoice(*state, "MotionVectors", "Motion vectors", OPTIONS.data(), static_cast<int>(OPTIONS.size()),
+                            shown, why.data(), tips[static_cast<size_t>(shown)], {},
+      [settings, state](int picked) {
+        SetMotionPick(settings, static_cast<MotionPick>(picked));
+        state->setup_settle.Clicked(SetupRow::MOTION, static_cast<uint32_t>(picked));
+        return true;
+      });
+  changed |= DrawReset(*FindSetting("MotionVectors"), *settings, *state, view.setup);
+  gui::PopID();
+  return changed;
+}
+
+// The NR stage row -- Pre-DLSS / After DLSS / Before Framegen / On Present -- as one ordinary choice row.
+// It replaced the pipeline diagram (2026-11-23): the six drawn nodes said nothing these four names do not,
+// and the diagram took a third of the card. The last two names share SourcePick::PRESENT, so Present while
+// frame generation is on goes through the same warning dialog the diagram opened, because it changes what
+// the generated frames see.
+bool DrawStageRow(const OverlayView& view, Settings* settings, OverlayState* state) {
+  static constexpr std::array<const char*, 4> TIPS = {
+      "Run pass 1 on the game's render-resolution input before DLSS upscales it.",
+      "Run pass 1 on the upscaled image before the game's remaining post-processing.",
+      "Run Present passes on the finished real frame before Streamline frame generation.",
+      "Run Present passes at ReShade's Present placement. With downstream ReShade this includes generated frames."};
+  gui::PushID("Source");
+  bool changed = false;
+  const bool before_framegen = (view.frame_generation_active && settings->fg_present == Settings::FgPresent::BEFORE)
+      || (settings->fg_multiplier == FgMultiplierOverride::OFF && settings->ui_correction == UiCorrection::ON
+          && view.before_fg_unavailable.empty());
+  const SourcePick preferred = SourcePickOf(*settings, view.dlss_explicit);
+  const size_t shown = preferred == SourcePick::PRESENT ? (before_framegen ? 2u : 3u) : static_cast<size_t>(preferred);
+  std::array<std::string_view, 4> why = {};
+  for (size_t index = 0u; index < why.size(); ++index) {
+    const auto source = static_cast<SourcePick>((std::min)(index, size_t{2}));
+    std::string_view reason = view.setup.stage_options[static_cast<size_t>(source)].why;
+    // Present's "turn Present with frame generation on" note explains a switch, not this row's own choice.
+    if (source == SourcePick::PRESENT && reason == FG_PRESENT_OFF_REASON) reason = {};
+    // Before Framegen has no setting of its own: what blocks it is the game's Streamline integration.
+    if (index == 2u && !view.before_fg_unavailable.empty()) reason = view.before_fg_unavailable;
+    why[index] = reason;
+  }
+  std::string tip = shown == 0u && view.setup.before_upscaling_on_rr ? "NR works on Ray Reconstruction's input." : TIPS[shown];
+  // What runs differs from what is stored (a temporary fallback): say what is stored, as the Motion row does.
+  const OptionState& stored = view.setup.stage_options[static_cast<size_t>(preferred)];
+  if (view.setup.stage != preferred && (stored.why.empty() || stored.temporary)) {
+    tip += '\n';
+    tip += SavedNote(StageLabel(preferred, before_framegen));
+  }
+  changed |= DrawChoice(*state, "Source", "NR stage", NR_STAGE_NAMES.data(), static_cast<int>(NR_STAGE_NAMES.size()),
+                        static_cast<int>(shown), why.data(), tip, view.setup.stopped ? "NR has stopped" : "",
+      [&view, settings, state](int picked) {
+        const auto source = static_cast<SourcePick>((std::min)(picked, 2));
+        if (picked == 3 && view.frame_generation_active && settings->fg_present != Settings::FgPresent::AFTER) {
+          state->confirm_present_stage = true;
+          state->enable_warning_key = "PresentWithFrameGen";
+          return false;
+        }
+        SetSourcePick(settings, source, view.dlss_explicit);
+        if (picked == 2) settings->fg_present = Settings::FgPresent::BEFORE;
+        state->setup_settle.Clicked(SetupRow::STAGE, static_cast<uint32_t>(source));
+        return true;
+      });
+  if (!IsDefault(*settings, *FindSetting("Source")) || !IsDefault(*settings, *FindSetting("PreUpscale"))) {
+    if (widgets::ResetButton("Source", view.dlss_explicit ? "Present on Vulkan" : "After DLSS")) {
+      const SourcePick pick = view.dlss_explicit ? SourcePick::PRESENT : SourcePick::AFTER_DLSS;
+      SetSourcePick(settings, pick, view.dlss_explicit);
+      state->setup_settle.ClickedBest(SetupRow::STAGE, static_cast<uint32_t>(pick), view.setup);
+      changed = true;
+    }
   }
   gui::PopID();
   return changed;
+}
+
+// The target row shows the grid that will actually run: with edge scaling on, the warped extent.
+nr::Size FovAdjustedSize(nr::Size uniform, const OverlayView& view, const Settings& settings) {
+  const nr::Size out = view.output_size.Empty() ? view.first_stage_input : view.output_size;
+  if (out.Empty()) return uniform;
+  const nr::foveation::Plan plan = sources::FoveatedWorkPlan(
+      settings.foveation,
+      {settings.foveation_width, settings.foveation_height, settings.foveation_falloff_x, settings.foveation_falloff_y, settings.foveation_edge_x, settings.foveation_edge_y},
+      out, uniform);
+  return {plan.width, plan.height};
 }
 
 void DrawWorkingSize(const OverlayView& view, const Settings& settings) {
@@ -587,98 +570,117 @@ void DrawWorkingSize(const OverlayView& view, const Settings& settings) {
   if (input.Empty() && view.setup.stage == SourcePick::PRESENT) input = view.output_size;
   nr::Size size = view.first_stage_canvas;
   if (settings.resolution_mode == ResolutionMode::CUSTOM && !input.Empty()) {
+    // WorkSize scales the target it is given, and `input` is already that target (SetupFacts::frame, what the mode
+    // scales), so it belongs in the first two arguments unscaled; scaling it here too made a 50 % Custom read as the
+    // NR floor instead of the size that runs.
     const double scale = settings.resolution_scale / 100.0;
-    size = sources::WorkSize(input.width * scale, input.height * scale, input);
-    if (view.setup.stage == SourcePick::BEFORE_UPSCALING) size = sources::CanvasSize(size);
+    const double scale_y = (settings.resolution_asymmetric ? settings.resolution_scale_y / 100.0 : scale);
+    size = sources::WorkSize(input.width * scale, input.height * scale_y, input);
+    size = FovAdjustedSize(size, view, settings);
   } else if (size.Empty() && settings.resolution_mode == ResolutionMode::FULL && view.setup.stage == SourcePick::PRESENT) {
     size = input;
+    size = FovAdjustedSize(size, view, settings);
   }
+  if (view.setup.stage == SourcePick::BEFORE_UPSCALING) size = sources::PreSrCanvasSize(size);
   const bool pending = !size.Empty() && !view.first_stage_canvas.Empty() && size != view.first_stage_canvas;
-  widgets::GroupRule();
-  gui::TextUnformatted(pending ? "Target NR size" : "NR working size");
+  widgets::NextGap(style::BlockGap());
   const std::string dimensions = size.Empty() ? gui::Display("Unknown") : std::format("{} × {}", size.width, size.height);
-  const float remaining = gui::GetContentRegionAvail().x - ImGui::CalcTextSize(dimensions.c_str()).x;
-  const float x = gui::GetCursorPosX() + remaining;
-  if (remaining >= gui::CalcTextSize(pending ? "Target NR size" : "NR working size").x + gui::GetStyle().ItemSpacing.x) {
-    gui::SameLine(); gui::SetCursorPosX(x);
-  }
-  ImGui::TextUnformatted(dimensions.c_str());
+  const float right = gui::GetCursorScreenPos().x + gui::GetContentRegionAvail().x - style::BlockGap();
+  widgets::Readout(pending ? "Target NR size" : "NR working size", dimensions.c_str(), right);
   if (!view.output_size.Empty()) {
-    const std::string output = std::format("{}  {} × {}", gui::Display("Output"), view.output_size.width, view.output_size.height);
-    widgets::NextGap(style::LabelGap());
-    gui::TextDisabled("%s", output.c_str());
+    const std::string output = std::format("{} × {}", view.output_size.width, view.output_size.height);
+    widgets::NextGap(style::RowGap());
+    widgets::Readout("Output", output.c_str(), right);
   }
+}
+
+// The DLSS / Reflex tab's sub-captions: the first row of each group names the group. The rows are drawn in
+// schema order, so these keys are where a group begins.
+constexpr const char* DlssReflexGroup(std::string_view key) {
+  if (key == "DLSSPresetDLAA") return "DLSS presets";
+  if (key == "DLSSRenderScaleDLAA") return "DLSS render scale";
+  if (key == "DLSSFGPreset") return "Frame generation";
+  if (key == "ReflexMode") return "Reflex";
+  if (key == "RayReconstructionPreset") return "Ray Reconstruction";
+  if (key == "XmxGenerator") return "XMX";
+  return nullptr;
+}
+
+bool DrawDlssReflexTab(const OverlayView& view, Settings* settings, OverlayState* state) {
+  bool changed = false;
+  const char* group = nullptr;
+  for (const SettingDescriptor& descriptor : SettingsSchema()) {
+    if (descriptor.section != SettingSection::DLSS_REFLEX || descriptor.kind == SettingKind::KEY) continue;
+    if (sizeof(void*) != 8 && descriptor.key == "ReflexFpsCapEnabled") continue;
+    if (const char* const next = DlssReflexGroup(descriptor.key); next != nullptr && next != group) {
+      if (group != nullptr) widgets::NextGap(style::BlockGap());
+      widgets::GroupHeading(next);
+      group = next;
+    }
+    const char* label = nullptr;
+    if (descriptor.key == "XmxGenerator") label = "Intel XeFG generator";
+    if (descriptor.key == "ReflexMode") label = "Mode";
+    if (descriptor.key == "ReflexFpsCap") label = "FPS cap";
+    changed |= DrawRow(descriptor, view, settings, state, label);
+  }
+  // What actually runs, gathered in one place at the bottom: a row says what was asked for, these say what the
+  // runtime is doing with it.
+  const std::array<const std::string*, 10> live = {&view.dlss_live_line,     &view.rr_live_line,     &view.fg_live_line,
+                                                  &view.fg_hud_inputs_line, &view.fg_hud_tags_line,
+                                                  &view.fg_multiplier_line, &view.dynamic_mfg_line, &view.frame_rate_line,
+                                                  &view.reflex_live_line,   &view.xmx_live_line};
+  if (std::ranges::any_of(live, [](const std::string* line) { return !line->empty(); })) {
+    widgets::NextGap(style::BlockGap());
+    widgets::GroupHeading("Currently");
+    for (const std::string* line : live) {
+      if (!line->empty()) widgets::SecondaryWrapped(line->c_str());
+    }
+  }
+  return changed;
 }
 
 bool DrawSetupGroups(const OverlayView& view, Settings* settings, OverlayState* state) {
   bool changed = false;
-  widgets::PairedGroups("##setup_groups", [&] {
-    widgets::GroupHeading("Frame inputs");
-    changed |= DrawMotionRow(view, settings, state);
-    changed |= DrawRow(*FindSetting("MaskBlendMode"), view, settings, state, true);
-    widgets::NextGap(style::BlockGap());
-    widgets::GroupHeading("Passes");
-    changed |= DrawRow(*FindSetting("PassCount"), view, settings, state, true);
-  }, [&] {
-    widgets::GroupHeading("NR processing", "Pass 1 defaults");
-    changed |= DrawRow(*FindSetting("Preset"), view, settings, state, true);
-    changed |= DrawRow(*FindSetting("ResolutionMode"), view, settings, state, true);
-    changed |= DrawRow(*FindSetting("ResolutionScale"), view, settings, state, true);
-    DrawWorkingSize(view, *settings);
-    changed |= DrawRow(*FindSetting("Upsampling"), view, settings, state, true);
-  });
+  changed |= DrawMotionRow(view, settings, state);
+  widgets::NextGap(style::BlockGap());
+  changed |= DrawRow(*FindSetting("PassCount"), view, settings, state);
+  widgets::NextGap(style::BlockGap());
+  widgets::GroupHeading("NR processing", "Pass 1 defaults");
+  changed |= DrawRow(*FindSetting("Preset"), view, settings, state);
+  changed |= DrawRow(*FindSetting("ResolutionMode"), view, settings, state);
+  changed |= DrawRow(*FindSetting("ResolutionScale"), view, settings, state);
+  // Anamorphic (2026-10-29): Custom's two axes apart, under the mode they belong to.
+  if (settings->resolution_mode == ResolutionMode::CUSTOM) {
+    changed |= DrawRow(*FindSetting("ResolutionAsymmetric"), view, settings, state);
+    if (settings->resolution_asymmetric) changed |= DrawRow(*FindSetting("ResolutionScaleY"), view, settings, state);
+  }
+  changed |= DrawRow(*FindSetting("Upsampling"), view, settings, state);
+  // The rows stay at every Resolution mode: edge scaling acts on whichever grid the axes land on.
+  changed |= DrawRow(*FindSetting("Foveation"), view, settings, state);
+  if (settings->foveation) {
+    changed |= DrawRow(*FindSetting("FoveationWidth"), view, settings, state);
+    changed |= DrawRow(*FindSetting("FoveationHeight"), view, settings, state);
+    changed |= DrawRow(*FindSetting("FoveationFalloffX"), view, settings, state);
+    changed |= DrawRow(*FindSetting("FoveationFalloffY"), view, settings, state);
+    changed |= DrawRow(*FindSetting("FoveationEdgeX"), view, settings, state);
+    changed |= DrawRow(*FindSetting("FoveationEdgeY"), view, settings, state);
+  }
   return changed;
 }
 
 bool DrawLookGroups(const OverlayView& view, Settings* settings, OverlayState* state) {
-  static constexpr std::array<const char*, 2> options{"Mine", "Built-in"};
-  static constexpr std::array<std::string_view, 2> why{}, tips{"", "The built-in look, read-only; your own settings are kept."};
-  {
-    if (gui::BeginTable("##compare", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoSavedSettings)) {
-      gui::TableSetupColumn("##label", ImGuiTableColumnFlags_WidthFixed, gui::CalcTextSize("Compare").x);
-      const float choices_width = gui::CalcTextSize(options[0]).x + gui::CalcTextSize(options[1]).x + 4.f * gui::GetStyle().FramePadding.x + gui::GetStyle().ItemInnerSpacing.x;
-      gui::TableSetupColumn("##choices", ImGuiTableColumnFlags_WidthFixed, std::max(choices_width, COMPARE_CHOICES_WIDTH_EM * gui::GetFontSize()));
-      gui::TableNextRow();
-      gui::TableSetColumnIndex(0);
-      gui::AlignTextToFramePadding();
-      gui::TextUnformatted("Compare");
-      gui::TableSetColumnIndex(1);
-      gui::PushID("Compare");
-      const int pick = widgets::SegmentedControl(nullptr, options, why, tips, state->defaults_view ? 1 : 0);
-      if (pick >= 0) state->defaults_view = pick == 1;
-      gui::PopID();
-      gui::EndTable();
-    }
-  }
-
   bool changed = false;
-  const auto row = [&](const char* key, bool grouped = true) { changed |= DrawRow(*FindSetting(key), view, settings, state, grouped); };
   widgets::NextGap(style::BlockGap());
-  widgets::PairedGroups("##look_groups", [&] {
-    widgets::GroupHeading("Image", "Pass 1");
-    row("Style");
-    row("Intensity");
-    row("LocalStructure");
-    row("LocalTone");
-  }, [&] {
-    widgets::GroupHeading("Characters");
-    row("AutoMask");
-    row("SkinStructure");
-    widgets::GroupRule();
-    row("KeepFaces");
-    row("FaceProtection");
-    row("LightingScale");
-  });
-  return changed;
-}
-
-// The VRAM line of the Details header and of the working status card.
-std::string VramLine(const OverlayView& view) {
-  if (view.runtime_bytes) {
-    return std::format("VRAM: NR runtime {:.0f} MiB, Uplift intermediates {:.0f} MiB", static_cast<double>(*view.runtime_bytes) / BYTES_PER_MIB,
-                       static_cast<double>(view.intermediate_bytes) / BYTES_PER_MIB);
+  widgets::GroupHeading("Image", "Pass 1");
+  for (const char* key : {"Style", "Intensity", "LocalStructure", "LocalTone"}) {
+    changed |= DrawRow(*FindSetting(key), view, settings, state);
   }
-  return std::format("VRAM: Uplift intermediates {:.0f} MiB", static_cast<double>(view.intermediate_bytes) / BYTES_PER_MIB);
+  widgets::NextGap(style::BlockGap());
+  widgets::GroupHeading("Characters");
+  for (const char* key : {"AutoMask", "SkinStructure", "KeepFaces", "FaceProtection", "LightingScale"}) {
+    changed |= DrawRow(*FindSetting(key), view, settings, state);
+  }
+  return changed;
 }
 
 }  // namespace
@@ -686,9 +688,9 @@ std::string VramLine(const OverlayView& view) {
 void FinishSetup(OverlayView* view, OverlayState* state, const void* device, const SetupFacts& facts, std::chrono::steady_clock::time_point now) {
   if (state->setup_device != device) {
     state->setup_device = device;
-    state->setup_settle.Reset();
     state->activity_since = {};
     state->activity_seconds = 0.0;
+    state->setup_settle.Reset();
   }
   view->first_stage_input = facts.frame;
   view->first_stage_canvas = facts.canvas.Empty() ? facts.work : facts.canvas;
@@ -697,124 +699,6 @@ void FinishSetup(OverlayView* view, OverlayState* state, const void* device, con
     view->live = BuildLiveCard(facts, view->setup);
   }
 }
-
-namespace {
-void DrawDetails(const OverlayView& view, const Settings& settings, OverlayState& state) {
-  gui::PushStyleVar(ImGuiStyleVar_CellPadding, {0.f, style::LabelGap() * 0.5f});
-  const auto fact = [](const char* key, const std::string& value) {
-    gui::TableNextRow();
-    gui::TableSetColumnIndex(0); gui::TextDisabled("%s", gui::Display(key).c_str());
-    gui::TableSetColumnIndex(1); ImGui::TextWrapped("%s", value.c_str());
-  };
-  if (gui::BeginTable("##runtime_facts", 2, ImGuiTableFlags_NoSavedSettings | ImGuiTableFlags_SizingStretchProp)) {
-    gui::TableSetupColumn("##name", ImGuiTableColumnFlags_WidthFixed, std::max({gui::CalcTextSize("Backend").x, gui::CalcTextSize("Display output").x, gui::CalcTextSize("Frame generation").x}) + style::BlockGap());
-    gui::TableSetupColumn("##value", ImGuiTableColumnFlags_WidthStretch);
-    if (!view.details_backend.empty()) fact("Backend", gui::Display(view.details_backend));
-    if (!view.output_size.Empty()) {
-      const char* space = "";
-      switch (view.output_space) {
-        case color::ColorSpace::SRGB_NONLINEAR: space = "sRGB"; break;
-        case color::ColorSpace::EXTENDED_SRGB_LINEAR: space = "scRGB"; break;
-        case color::ColorSpace::HDR10_ST2084: space = "HDR10"; break;
-        case color::ColorSpace::HDR10_HLG: space = "HLG"; break;
-        default: break;
-      }
-      fact("Display output", std::format("{} × {}  {}", view.output_size.width, view.output_size.height, space));
-    }
-    if (view.frame_generation_active || !view.frame_generation_line.empty())
-      fact("Frame generation", gui::Display(view.frame_generation_active ? "On" : "Off"));
-    if (!view.hudless_line.empty()) fact(text::HUDLESS_DETAILS_LABEL.data(), gui::Display(view.hudless_line));
-    gui::EndTable();
-  }
-
-  gui::PopStyleVar();
-  widgets::NextGap(style::BlockGap());
-  const bool compact = gui::GetContentRegionAvail().x < style::Units(DETAILS_COLUMNS_MIN_WIDTH_UNITS);
-  gui::PushStyleVar(ImGuiStyleVar_CellPadding, {style::RowGap(), style::LabelGap()});
-  if (gui::BeginTable("##executed_passes", compact ? 2 : 5, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoSavedSettings)) {
-    const auto column = [](const char* label, float weight) { gui::TableSetupColumn(gui::Display(label).c_str(), ImGuiTableColumnFlags_WidthStretch, weight); };
-    column("Pass", 0.5f);
-    if (compact) column("NR evaluation", 3.f);
-    else {
-      column("Ran at", 1.15f); column("Network / style", 1.3f); column("NR size", 1.f); column("Motion used", 1.25f);
-    }
-    if (!compact) gui::TableHeadersRow();
-    bool any = false;
-    for (size_t i = 0; i < view.stage_runs.size(); ++i) {
-      const auto& group = view.stage_runs[i];
-      for (uint32_t n = 0; n < group.count && group.first + n < view.pass_models.size(); ++n) {
-        const uint32_t pass = group.first + n;
-        const auto& model = view.pass_models[pass];
-        const char* network = "Unconfirmed";
-        switch (model.network) {
-          case nr::RecordedNetwork::LEGACY: network = "Legacy"; break;
-          case nr::RecordedNetwork::SMALL_FP8: network = "Small FP8"; break;
-          case nr::RecordedNetwork::OTHER: network = "Other network"; break;
-          default: break;
-        }
-        const std::string name = model.style < 3u ? std::format("{} / {}", gui::Display(network), static_cast<char>('A' + model.style)) : gui::Display(network);
-        const char* motion = "None";
-        switch (group.motion) {
-          case sources::MotionSource::DIRECT: motion = "DLSS"; break;
-          case sources::MotionSource::PRESENT_COPY: motion = "DLSS copy"; break;
-          case sources::MotionSource::LAUNCHPAD: motion = view.lumenite_motion ? "Lumenite" : "Launchpad"; break;
-          default: break;
-        }
-        gui::TableNextRow();
-        gui::TableNextColumn(); gui::Text("P%u", pass + 1u);
-        const auto record = [compact](const char* label, const std::string& value) {
-          if (!compact) gui::TableNextColumn();
-          if (compact) ImGui::TextWrapped("%s  %s", gui::Display(label).c_str(), value.c_str());
-          else ImGui::TextWrapped("%s", value.c_str());
-        };
-        if (compact) gui::TableNextColumn();
-        record("Ran at", gui::Display(NR_STAGE_NAMES[i]));
-        record("Network / style", name);
-        record("NR size", group.resolution.Empty() ? gui::Display("Unknown") : std::format("{} × {}", group.resolution.width, group.resolution.height));
-        record("Motion used", gui::Display(motion));
-        any = true;
-      }
-    }
-    gui::EndTable();
-    if (!any) gui::TextDisabled("No pass recorded.");
-  }
-  gui::PopStyleVar();
-  if (!view.details_note.empty()) gui::TextWrapped("%s", view.details_note.c_str());
-  for (const auto& group : view.stage_runs) {
-    if (group.skip.empty() || group.planned <= group.count) continue;
-    const uint32_t first = group.first + group.count + 1u, last = group.first + group.planned;
-    const std::string passes = first == last ? std::format("P{}", first) : std::format("P{}-{}", first, last);
-    ImGui::TextWrapped("%s: %s", passes.c_str(), gui::Display(group.skip).c_str());
-  }
-  const auto now = std::chrono::steady_clock::now();
-  const double elapsed = std::chrono::duration<double>(now - state.activity_since).count();
-  if (view.activity) {
-    const auto& v = *view.activity;
-    const auto& base = state.activity_start;
-    if (state.activity_mode != settings.fg_present || elapsed > 2.5 || v.real < base.real || v.reshade < base.reshade || v.passes < base.passes) {
-      state.activity_since = now;
-      state.activity_start = v;
-      state.activity_seconds = 0.0;
-      state.activity_mode = settings.fg_present;
-    } else if (elapsed >= 1.0) {
-      state.activity_delta = {v.real-base.real, v.reshade-base.reshade, v.passes-base.passes};
-      state.activity_seconds = elapsed;
-      state.activity_start = v;
-      state.activity_since = now;
-    }
-    if (state.activity_seconds > 0 && state.activity_delta.real > 0) {
-      const auto& delta = state.activity_delta;
-      const auto line = std::format("{} {:.1f} s: {} {} / {} {} / {} {}", gui::Display("FG activity over"), state.activity_seconds,
-          delta.real, gui::Display("real frames"), delta.reshade, gui::Display("ReShade Presents"), delta.passes, gui::Display("Present-pass runs"));
-      ImGui::TextWrapped("%s", line.c_str());
-    }
-  } else {
-    state.activity_since = {};
-    state.activity_seconds = 0.0;
-  }
-  gui::TextWrapped("%s", VramLine(view).c_str());
-}
-}  // namespace
 
 void OverlayView::AddStartupLocks(const Settings& settings, bool vulkan, bool d3d9) {
   if (d3d9 && (settings.startup_latches & Settings::LATCH_D3D9EX)) {
@@ -828,376 +712,783 @@ void OverlayView::AddStartupLocks(const Settings& settings, bool vulkan, bool d3
   }
 }
 
-static bool DrawOverlayContent(const OverlayView& view, Settings* settings, OverlayState* state) {
-  state->drag.pass_slider = false;  // the rows OR into it
-  state->language_changed = false;
-  const gui::LanguageScope language_scope(settings->language);
+// ---------------------------------------------------------------------------------------------------------
+// The panel (2026-11-23). One window with its own chrome: a title row, capsule tabs, a column of settings and a
+// column that explains whatever the pointer is on.
+// The tabs are the panel's jobs, not new settings -- every row is still drawn by DrawRow from the schema, so a
+// row on this tab and a row on that one cannot drift apart, and no setting exists here that is not in ReShade.ini.
+// ---------------------------------------------------------------------------------------------------------
+namespace panel {
+enum Tab : int { GENERAL, LOOK, LAYERS, FIXES, DLSS_REFLEX, ADVANCED, COUNT };
+inline constexpr std::array<const char*, COUNT> kNames{"General", "Look", "Layers", "Fixes", "DLSS / Reflex", "Advanced"};
+// What the detail column says before the pointer rests on a row.
+inline constexpr std::array<const char*, COUNT> kBlurb{
+    "Turns NR on, sets hotkeys and the language, and shows the current status.",
+    "Where the passes run, the size they work at, and the look of pass 1 and of every additional pass.",
+    "Result shaping, NR change stabilisation, and mask and HUD settings.",
+    "Colour, exposure and motion repair.",
+    "DLSS and Reflex overrides, frame generation, and their current runtime status.",
+    "Routing, memory, logging, and recorded passes."};
+}  // namespace panel
+
+// One schema row group: the rows every tab body draws, in schema order, grouped so the label column is shared.
+bool DrawRows(const OverlayView& view, Settings* settings, OverlayState* state, std::initializer_list<std::string_view> keys) {
   bool changed = false;
+  for (const auto key : keys) changed |= DrawRow(*FindSetting(key), view, settings, state);
+  return changed;
+}
 
-  changed |= DrawRow(*FindSetting(ENABLED_KEY), view, settings, state);
-  gui::SameLine();
+// A virtual-key code as the name the keyboard gave it, so both hotkeys and the footer print the same words.
+std::string KeyName(uint32_t key) {
+  if (key >= VK_F1 && key <= VK_F24) return std::format("F{}", key - VK_F1 + 1u);
+  if (key == 0u) return {};
+  std::array<wchar_t, 64> key_name = {};
+  const auto scan_code = static_cast<LONG>(MapVirtualKeyW(key, MAPVK_VK_TO_VSC) << 16u);
+  const int length = GetKeyNameTextW(scan_code, key_name.data(), static_cast<int>(key_name.size()));
+  if (length <= 0) return std::format("key {:#04x}", key);
+  const int bytes = WideCharToMultiByte(CP_UTF8, 0, key_name.data(), length, nullptr, 0, nullptr, nullptr);
+  std::string utf8(static_cast<size_t>(bytes), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, key_name.data(), length, utf8.data(), bytes, nullptr, nullptr);
+  return utf8;
+}
 
-  // 1.1.0 (a player's report): Esc also closes ReShade's overlay, so it cannot be the way to clear the hotkey. A right-click on the button clears it
-  // (capturing or not); Esc only cancels a capture. A capture whose overlay closed ends by itself (ExpireKeyCapture), so the hotkey never stays off.
-  if (state->capturing_key) {
-    state->capture_seen = std::chrono::steady_clock::now();
-    if (gui::CalcTextSize("Press a key (right-click clears)").x + 2.f * gui::GetStyle().FramePadding.x > gui::GetContentRegionAvail().x) gui::NewLine();
-    gui::Button("Press a key (right-click clears)");
-    if (gui::IsItemClicked(ImGuiMouseButton_Right)) {
-      settings->enable_key = 0u;
-      state->capturing_key = false;
+// The key capture button shared by the hotkey rows. Returns true when the captured key changed.
+bool DrawHotkeyButton(const OverlayView& view, const SettingDescriptor& descriptor,
+                      uint32_t* key, OverlayState* state, uint32_t other_key, uint32_t third_key) {
+  const bool capturing = state->capturing_hotkey == descriptor.key;
+  const char* label = descriptor.label.data();
+  const ImVec2 top = gui::GetCursorScreenPos();
+  widgets::RowLabel(label, descriptor.tooltip.data());
+  std::string key_label;
+  if (!capturing) {
+    const std::string name = KeyName(*key);
+    key_label = name.empty() ? "Hotkey: none" : "Hotkey: " + name;
+  }
+  const auto hit = widgets::KeyCaptureButton(label, key_label.c_str(), capturing);
+  FocusDetailRow(*state, descriptor.key, label, descriptor.tooltip, top, hit.clicked || hit.right_clicked);
+  bool changed = false;
+  if (capturing) {
+    state->capture_seen = std::chrono::steady_clock::now();  // a capture the tab stops drawing ends on its own
+    if (hit.right_clicked) {
+      *key = 0u;
+      state->capturing_hotkey = {};
       changed = true;
     } else if (view.last_key_pressed != 0u) {
-      if (view.last_key_pressed != VK_ESCAPE) {
-        settings->enable_key = view.last_key_pressed;
-        changed = true;
-      }
-      state->capturing_key = false;
       state->key_captured_this_frame = true;
+      if (view.last_key_pressed == VK_ESCAPE) {
+        state->capturing_hotkey = {};
+      } else if (HotkeyInUse(view.last_key_pressed, other_key, third_key)) {
+        state->hotkey_conflict = true;
+      } else {
+        *key = view.last_key_pressed;
+        changed = true;
+        state->capturing_hotkey = {};
+      }
     }
+    if (!state->capturing_hotkey.empty() && state->hotkey_conflict) {
+      style::StyleScope scope;
+      scope.Color(ImGuiCol_Text, style::tokens::kBad);
+      gui::TextWrapped("Hotkey already in use.");
+    }
+    return changed;
+  }
+  if (hit.clicked) {
+    state->capturing_hotkey = descriptor.key;
+    state->hotkey_conflict = false;
+    state->capture_seen = std::chrono::steady_clock::now();
+  } else if (hit.right_clicked && *key != 0u) {
+    *key = 0u;
+    changed = true;
+  }
+  widgets::ItemTooltip("Click, then press a key. Right-click clears it.");
+  return changed;
+}
+
+// The title row: the name, what it is doing, and the cross. Dragging it moves the window by the mouse delta,
+// which DrawPanelHeader reads back into the position the window is placed at next frame.
+bool DrawPanelHeader(OverlayState* state) {
+  const float height = style::HeaderHeight();
+  const ImVec2 at = gui::GetCursorScreenPos();
+  const float width = (std::max)(1.f, gui::GetContentRegionAvail().x);
+  const float cross = (std::min)(width, style::CloseSize());
+  // The grab area is the whole band above the close button, not just the content line: the window's padding strip
+  // (the very top of the panel, before the header's cursor) is part of it too, or dragging there does nothing.
+  const ImVec2 drag_min = gui::GetWindowPos();
+  const ImVec2 drag_max(at.x + (std::max)(1.f, width - cross - style::RowGap()), at.y + height);
+  gui::SetCursorScreenPos(drag_min);
+  ImGui::InvisibleButton("##panel_drag", ImVec2((std::max)(1.f, drag_max.x - drag_min.x), (std::max)(1.f, drag_max.y - drag_min.y)));
+  gui::SetCursorScreenPos(at);
+  if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+    const ImVec2 delta = gui::GetIO().MouseDelta;
+    // Position bounds are applied by DrawOverlayWindow. Allow the panel to cross the display edge while dragging;
+    // its visible title strip remains the grab handle so it can always be brought back.
+    state->panel_x += delta.x;
+    state->panel_y += delta.y;
+  }
+  ImDrawList* draw = gui::GetWindowDrawList();
+  const float center_y = at.y + height * 0.5f;
+  const float close_x = at.x + width - cross;
+  const float title_limit = close_x - style::RowGap();
+  ImGui::PushFont(PanelBoldFont(), ImGui::GetStyle().FontSizeBase * style::tokens::kTitleScale);
+  const std::string title = widgets::Ellipsize(gui::Display("GITC Uplift").c_str(), title_limit - at.x);
+  widgets::DrawAlignedText(draw, {at.x, center_y}, style::ToU32(style::tokens::kTextPrimary), title.c_str(), false);
+  ImGui::PopFont();
+  gui::SetCursorScreenPos(ImVec2(close_x, at.y + (height - cross) * 0.5f));
+  if (widgets::ActionButton(style::icons::Action::Close, "###panel_close", {cross, cross})) return true;
+  gui::SetCursorScreenPos({at.x, at.y + height + style::RowGap()});
+  return false;
+}
+
+// The columns carry NoScrollWithMouse so a wheel notch is handled once, by the column under the pointer.
+void ScrollColumnWithWheel() {
+  const ImGuiIO& io = gui::GetIO();
+  if (io.MouseWheel == 0.f || io.WantTextInput || !gui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) return;
+  const float range = gui::GetScrollMaxY();
+  if (range <= 0.f) return;
+  const float step = gui::GetTextLineHeight() * style::tokens::kScrollLines;
+  gui::SetScrollY(std::clamp(gui::GetScrollY() - io.MouseWheel * step, 0.f, range));
+}
+
+// The tab bar owns reset commands so the content can start directly with its first control or group.
+std::span<const SettingSection> PanelSections(int tab) {
+  static constexpr SettingSection look[] = {SettingSection::PLACEMENT, SettingSection::LOOK, SettingSection::PASSES};
+  static constexpr SettingSection layers[] = {SettingSection::RESULT, SettingSection::LIMITS, SettingSection::HUD};
+  static constexpr SettingSection fixes[] = {SettingSection::FIXES_COLOR, SettingSection::FIXES_GUIDES};
+  static constexpr SettingSection dlss[] = {SettingSection::DLSS_REFLEX};
+  static constexpr SettingSection advanced[] = {SettingSection::ADVANCED};
+  switch (tab) {
+    case panel::LOOK: return look;
+    case panel::LAYERS: return layers;
+    case panel::FIXES: return fixes;
+    case panel::DLSS_REFLEX: return dlss;
+    case panel::ADVANCED: return advanced;
+    default: return {};
+  }
+}
+
+bool DrawPanelTabs(const OverlayView& view, Settings* settings, OverlayState* state) {
+  int tab = state->panel_tab;
+  const auto sections = PanelSections(tab);
+  const char* label = "Reset";
+  bool enabled = false;
+  if (tab == panel::GENERAL) {
+    label = "Restore all defaults";
+    enabled = true;
   } else {
-    std::string key_label = "Hotkey: none";
-    if (settings->enable_key >= VK_F1 && settings->enable_key <= VK_F24) {
-      key_label = std::format("Hotkey: F{}", settings->enable_key - VK_F1 + 1u);
-    } else if (settings->enable_key != 0u) {
-      std::array<wchar_t, 64> key_name = {};
-      const auto scan_code = static_cast<LONG>(MapVirtualKeyW(settings->enable_key, MAPVK_VK_TO_VSC) << 16u);
-      const int length = GetKeyNameTextW(scan_code, key_name.data(), static_cast<int>(key_name.size()));
-      if (length > 0) {
-        const int bytes = WideCharToMultiByte(CP_UTF8, 0, key_name.data(), length, nullptr, 0, nullptr, nullptr);
-        std::string utf8(static_cast<size_t>(bytes), '\0');
-        WideCharToMultiByte(CP_UTF8, 0, key_name.data(), length, utf8.data(), bytes, nullptr, nullptr);
-        key_label = std::format("Hotkey: {}", utf8);
-      } else {
-        key_label = std::format("Hotkey: key {:#04x}", settings->enable_key);
-      }
-    }
-    if (gui::CalcTextSize(key_label.c_str()).x + 2.f * gui::GetStyle().FramePadding.x > gui::GetContentRegionAvail().x) gui::NewLine();
-    if (gui::Button(key_label.c_str())) {
-      state->capturing_key = true;
-      state->capture_seen = std::chrono::steady_clock::now();
-    } else if (gui::IsItemClicked(ImGuiMouseButton_Right) && settings->enable_key != 0u) {
-      settings->enable_key = 0u;
-      changed = true;
-    }
-    if (gui::IsItemHovered()) {
-      gui::SetTooltip("Click, then press a key. Right-click clears it.");
-    }
+    enabled = std::ranges::any_of(sections, [settings](SettingSection section) { return SectionChanged(*settings, section); });
   }
 
-  gui::SameLine();
-  const float min_language_width = ImGui::CalcTextSize(settings->language == Language::ENGLISH ? "English" : "简体中文 / Chinese").x + gui::GetFrameHeight() + style::RowGap();
-  if (gui::GetContentRegionAvail().x < min_language_width) gui::NewLine();
-  const float language_width = std::min(gui::GetContentRegionAvail().x, std::max(min_language_width, LANGUAGE_COMBO_WIDTH_EM * gui::GetFontSize()));
-  gui::SetCursorPosX(gui::GetCursorPosX() + gui::GetContentRegionAvail().x - language_width);
-  gui::SetNextItemWidth(language_width);
-  int selected_language = static_cast<int>(settings->language);
-  const char* languages[] = {"English", "简体中文 / Chinese"};
-  if (ImGui::Combo("##UpliftLanguage", &selected_language, languages, 2)) {
-    FindSetting("Language")->set(*settings, selected_language);
-    state->language_changed = true;
+  bool reset = false;
+  if (widgets::TabBar("##panel_tabs", panel::kNames, &tab, label, enabled, &reset)) {
+    state->panel_tab = tab;
+    state->panel_focus.clear();
+    if (tab == panel::LOOK) state->panel_focus = "Source";
   }
-  if (ImGui::IsItemHovered()) {
-    const gui::LanguageScope tooltip_language(settings->language);
-    gui::SetTooltip("Choose language. If Chinese not visible, choose a Chinese-capable Global font in ReShade Settings (for example C:\\Windows\\Fonts\\msyh.ttc)");
-  }
-
   widgets::NextGap(style::BlockGap());
-  if (!view.safety_locks.empty()) {
-    const ImVec4 red = style::SafetyRed();
-    const ImVec2 warning_start = gui::GetCursorScreenPos();
-    const float inset = style::PanelInset();
-    widgets::Inset("##safety_locks", {inset, inset}, [&] {
-      gui::PushStyleColor(ImGuiCol_Text, red);
-      gui::SeparatorText("SAFETY LATCH ACTIVE");
-      gui::PopStyleColor();
-      for (const auto& lock : view.safety_locks) {
-        gui::PushID(lock.feature.data());
-        gui::TextColored(red, "%s", lock.feature.data());
-        gui::TextWrapped("%s", lock.reason.c_str());
-        if (lock.setting != nullptr) {
-          if (settings->*(lock.setting) == lock.restore_value) {
-            gui::TextWrapped("Latch cleared for next launch. Restart the game to retry.");
-          } else if (gui::Button("Clear latch for next launch")) {
-            settings->*(lock.setting) = lock.restore_value;
-            changed = true;
-          }
-        } else if (lock.retry_now) {
-          if (gui::Button("Retry now")) state->retry_now = true;
-        } else {
-          gui::TextWrapped("Restart the game to retry this feature.");
-        }
-        gui::PopID();
-      }
-    }, gui::GetColorU32(style::Tint(red, 0.075f)));
-    const float bottom = gui::GetCursorScreenPos().y - gui::GetStyle().ItemSpacing.y;
-    gui::GetWindowDrawList()->AddRectFilled(warning_start, {warning_start.x + 0.75f * style::LabelGap(), bottom}, gui::GetColorU32(red));
-    widgets::NextGap(style::BlockGap());
+  if (!reset) return false;
+  if (tab == panel::GENERAL) {
+    state->confirm_restore = true;
+    return false;
   }
+  state->numeric_edit.Cancel();
+  for (SettingSection section : sections) ResetSection(settings, section);
+  if (tab == panel::LOOK) {
+    const Settings& defaults = DefaultSettings();
+    state->setup_settle.ClickedBest(SetupRow::STAGE, static_cast<uint32_t>(SourcePickOf(defaults, view.dlss_explicit)), view.setup);
+    state->setup_settle.ClickedBest(SetupRow::MOTION, static_cast<uint32_t>(MotionPickOf(defaults)), view.setup, true);
+    state->setup_settle.ClickedBest(SetupRow::RESOLUTION, static_cast<uint32_t>(defaults.resolution_mode), view.setup);
+  }
+  return true;
+}
 
+// The status card: what the panel says about the running frames, in the same words it used before the tabs.
+// Prefer recorded stages to the live estimate in both status summaries.
+std::string RunningStages(const OverlayView& view) {
+  std::string recorded;
+  for (size_t i = 0; i < view.stage_runs.size(); ++i) {
+    if (view.stage_runs[i].count == 0) continue;
+    if (!recorded.empty()) recorded += " · ";
+    recorded += gui::Display(NR_STAGE_NAMES[i]);
+  }
+  return recorded.empty() ? view.live.stage : recorded;
+}
+
+void DrawStatusPanel(const OverlayView& view, OverlayState* state) {
   const StatusCard& card = view.card;
-  const float card_inset = style::PanelInset();
-  gui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {style::RowGap(), style::LabelGap()});
-  widgets::Inset("##status_card", {card_inset, card_inset}, [&] {
+  // The standalone preview has no runtime card.
+  if (card.title.empty() && card.reason.empty() && card.before_fg_note.empty() && card.fixes.empty()
+      && !card.working && card.button == CardButton::NONE) return;
+  widgets::NextGap(style::BlockGap());
+  constexpr auto flags = ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_NavFlattened;
+  if (gui::BeginChild("##status_card", {}, flags, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+    if (!card.title.empty()) {
+      widgets::Heading(card.title.c_str());
+      widgets::NextGap(style::RowGap());
+    }
     if (card.working) {
-      // Green while NR works, three rows that say what Setup highlights (keys muted on the left, values in normal text from one column),
-      // one muted Why line for a temporary fallback (else the note), and the footer. The height above is unchanged; whatever does not fit is left out.
-      gui::TextColored(gui::GetStyleColorVec4(ImGuiCol_CheckMark), "%s", card.title.c_str());
-      const float value_x = gui::GetCursorPosX() + gui::CalcTextSize("Motion vectors").x + 2.f * gui::GetStyle().ItemSpacing.x;
-      const auto row = [value_x](const char* key, const std::string& value) {
-        gui::TextDisabled("%s", key);
-        gui::SameLine(value_x);
-        gui::TextWrapped("%s", value.c_str());
+      const bool show_hudless = view.hudless_on_card && !view.hudless_line.empty();
+      const std::string stages = RunningStages(view);
+      const std::pair<const char*, const std::string*> rows[] = {
+          {"Running at", &stages},
+          {"Motion vectors", &view.live.motion},
+          {"Backend", view.details_backend.empty() ? nullptr : &view.details_backend},
+          {"Resolution", &view.live.resolution},
+          {text::HUDLESS_DETAILS_LABEL.data(), show_hudless ? &view.hudless_line : nullptr},
       };
-      std::string recorded;
-      for (size_t i = 0; i < view.stage_runs.size(); ++i) {
-        if (view.stage_runs[i].count == 0) continue;
-        if (!recorded.empty()) recorded += " · ";
-        recorded += gui::Display(NR_STAGE_NAMES[i]);
+      float label_width = 0.f;
+      for (const auto& [label, value] : rows) {
+        if (value) label_width = (std::max)(label_width, gui::CalcTextSize(label).x);
       }
-      row("Running at", recorded.empty() ? view.live.stage : recorded);
-      row("Motion vectors", view.live.motion);
-      if (!view.details_backend.empty()) row("Backend", view.details_backend);
-      row("Resolution", view.live.resolution);
-      if (view.hudless_on_card && !view.hudless_line.empty()) row(text::HUDLESS_DETAILS_LABEL.data(), gui::Display(view.hudless_line));
-      if (!view.setup.why.empty()) {
-        const std::string why = "Why: " + view.setup.why;
-        gui::PushStyleColor(ImGuiCol_Text, gui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-        gui::TextWrapped("%s", why.c_str());
-        gui::PopStyleColor();
-        if (gui::IsItemHovered()) {
-          gui::SetTooltip("%s", why.c_str());
+      label_width = style::SnapUp(label_width) + style::BlockGap();
+      const bool two_columns = gui::GetContentRegionAvail().x >=
+          label_width + gui::GetFontSize() * style::tokens::kStatusValueMinEm;
+      {
+        style::StyleScope readouts;
+        readouts.Var(ImGuiStyleVar_CellPadding, {0.f, style::RowGap()});
+        constexpr auto table_flags = ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoSavedSettings
+            | ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_NoPadInnerX;
+        if (gui::BeginTable("##status_readouts", two_columns ? 2 : 1, table_flags)) {
+          if (two_columns) gui::TableSetupColumn("##label", ImGuiTableColumnFlags_WidthFixed, label_width);
+          gui::TableSetupColumn("##value", ImGuiTableColumnFlags_WidthStretch);
+          for (const auto& [label, value] : rows) {
+            if (!value) continue;
+            gui::TableNextRow();
+            gui::TableNextColumn();
+            widgets::SecondaryWrapped(label);
+            if (two_columns) gui::TableNextColumn();
+            gui::TextWrapped("%s", value->c_str());
+          }
+          gui::EndTable();
         }
-      } else {
-        if (!view.live.note.empty()) gui::TextDisabled("%s", view.live.note.c_str());
-        if (!card.before_fg_note.empty()) gui::TextDisabled("%s", card.before_fg_note.c_str());
       }
-      if (!view.live.footer.empty()) gui::TextDisabled("%s", view.live.footer.c_str());
+      const bool has_notes = !view.setup.why.empty() || !view.live.note.empty() || !card.before_fg_note.empty();
+      if (has_notes) widgets::NextGap(style::BlockGap());
+      if (!view.setup.why.empty()) {
+        const std::string why = gui::Display("Why: ") + gui::Display(view.setup.why);
+        widgets::SecondaryWrapped(why.c_str());
+      } else {
+        if (!view.live.note.empty()) {
+          widgets::SecondaryWrapped(view.live.note.c_str());
+        }
+        if (!card.before_fg_note.empty()) {
+          widgets::SecondaryWrapped(card.before_fg_note.c_str());
+        }
+      }
+      if (!view.live.footer.empty()) {
+        widgets::NextGap(style::BlockGap());
+        style::StyleScope footer;
+        footer.Color(ImGuiCol_Text, style::tokens::kTextTertiary);
+        gui::TextWrapped("%s", view.live.footer.c_str());
+      }
     } else {
-      gui::TextColored(gui::GetStyleColorVec4(ImGuiCol_PlotHistogram), "%s", card.title.c_str());
       if (!card.reason.empty()) {
         gui::TextWrapped("%s", card.reason.c_str());
       }
-      if (!card.before_fg_note.empty()) gui::TextDisabled("%s", card.before_fg_note.c_str());
+      if (!card.before_fg_note.empty()) {
+        widgets::SecondaryWrapped(card.before_fg_note.c_str());
+      }
       for (const std::string& fix : card.fixes) {
         gui::BulletText("%s", fix.c_str());
       }
     }
     switch (card.button) {
       case CardButton::NONE: break;
-      case CardButton::TURN_ON:
-        if (gui::Button("Turn on")) {
-          settings->enabled = true;
-          changed = true;
-        }
-        break;
       case CardButton::RETRY_NOW:
-        if (gui::Button("Retry now")) state->retry_now = true;
+        widgets::NextGap(style::BlockGap());
+        if (widgets::PrimaryButton("Retry now")) state->retry_now = true;
         break;
-      case CardButton::CLEAR_LATCH:  // Each blocked feature has its own explicit recovery action above the card.
-        break;
-    }
-  }, style::GroupSurface(), style::Units(STATUS_CARD_MIN_HEIGHT_UNITS));
-  gui::PopStyleVar();
-
-  const auto rows = [&](std::initializer_list<std::string_view> keys) {
-    for (const auto key : keys) changed |= DrawRow(*FindSetting(key), view, settings, state, true);
-  };
-  // The NR stage and Motion vectors toggles, in pipeline order, at the top
-  // of the panel -- the decisions that shape everything else, because they determine which later controls apply.
-  widgets::NextGap(style::SectionGap());
-  const bool placement_changed = SectionChanged(*settings, SettingSection::PLACEMENT);
-  if (widgets::SectionHeading(placement_changed ? "Setup (changed)" : "Setup", "placement", placement_changed && !state->defaults_view)) {
-    ResetSection(settings, SettingSection::PLACEMENT);
-    const Settings defaults = DefaultSettings();  // the three highlights follow at once, each to the best option that can run (the stage first)
-    state->setup_settle.ClickedBest(SetupRow::STAGE, static_cast<uint32_t>(SourcePickOf(defaults, view.dlss_explicit)), view.setup);
-    state->setup_settle.ClickedBest(SetupRow::MOTION, static_cast<uint32_t>(MotionPickOf(defaults)), view.setup, true);
-    state->setup_settle.ClickedBest(SetupRow::RESOLUTION, static_cast<uint32_t>(defaults.resolution_mode), view.setup);
-    changed = true;
-  }
-  widgets::NextGap(style::BlockGap());
-  changed |= DrawStagePicker(view, settings, state);
-  widgets::NextGap(style::BlockGap());
-  changed |= DrawSetupGroups(view, settings, state);
-
-  // Compare (Mine/Built-in) is the first row of Look.
-  widgets::NextGap(style::SectionGap());
-  const bool look_changed = SectionChanged(*settings, SettingSection::LOOK);
-  if (widgets::SectionHeading(look_changed ? "Look (changed)" : "Look", "look", look_changed && !state->defaults_view)) {
-    ResetSection(settings, SettingSection::LOOK);
-    changed = true;
-  }
-  widgets::NextGap(style::BlockGap());
-  changed |= DrawLookGroups(view, settings, state);
-  if (settings->pass_count > 1u) {
-    widgets::NextGap(style::SectionGap());
-    gui::SeparatorText("Passes");
-    widgets::NextGap(style::BlockGap());
-  }
-  // Pass 2..pass_count, each its own collapsible tree, so the per-pass rows do not
-  // flood the panel for the common one-pass case. The tree's own label shows its state.
-  // Split chain: Runs at first; on the first pass of a later stage group, that stage's Resolution (and Custom scale) and, while Keep
-  // faces is on, its Keep faces here; while the chain is split the tree's label names where the pass runs.
-  for (uint32_t pass = 2u; pass <= settings->pass_count; ++pass) {
-    const bool follows = settings->passes[pass - 2u].follow_pass1;
-    const PassStageRow& stage_row = view.setup.pass_stages[pass - 2u];
-    const char* stage = view.RecordedStageName(pass - 1u);
-    if (!stage) stage = stage_row.runs == SourcePick::PRESENT ? view.SharedPresentName(*settings) : StageLabel(stage_row.runs);
-    const std::string summary = gui::Display(stage) + " · " + gui::Display(follows ? "Same look as pass 1" : "Own look");
-    const std::string label = std::format("{}###pass{}", gui::Display(std::format("Pass {}", pass)), pass);
-    if (widgets::Disclosure(label.c_str(), summary.c_str())) {
-      gui::PushID(static_cast<int>(pass));
-      widgets::Inset("##pass_body", {style::PanelInset(), style::PanelInset()}, [&] {
-        widgets::PairedGroups("##pass_groups", [&] {
-          widgets::GroupHeading("Placement and network");
-          changed |= DrawPassStageRow(*FindSetting(std::format("Pass{}Stage", pass)), view, settings, state);
-          changed |= DrawRow(*FindSetting(std::format("Pass{}Preset", pass)), view, settings, state, true);
-          if (stage_row.starts_group && stage_row.runs != SourcePick::BEFORE_UPSCALING) {
-            if (stage_row.runs == SourcePick::AFTER_DLSS) rows({"ResolutionAfterDlss", "ResolutionScaleAfterDlss", "KeepFacesAfterDlss"});
-            else rows({"ResolutionPresent", "ResolutionScalePresent", "KeepFacesPresent"});
-          }
-        }, [&] {
-          widgets::GroupHeading("Pass look");
-          for (const SettingDescriptor& descriptor : SettingsSchema()) {
-            if (descriptor.pass == pass && (descriptor.flags & (setting_flags::PASS_STAGE | setting_flags::NETWORK_PRESET)) == 0u)
-              changed |= DrawRow(descriptor, view, settings, state, true);
-          }
-        }, style::WellSurface());
-      }, style::GroupSurface());
-      gui::PopID();
     }
   }
+  gui::EndChild();
+}
 
-  widgets::NextGap(style::SectionGap());
-  bool reset = false;
-  const bool shaping_changed = SectionChanged(*settings, SettingSection::RESULT) || SectionChanged(*settings, SettingSection::LIMITS);
-  const bool shaping_enabled = state->defaults_view ? DefaultSettings().look.enabled : settings->look.enabled;
-  gui::SetNextItemOpen(shaping_enabled, ImGuiCond_Once);
-  const bool shaping = widgets::Disclosure(shaping_changed ? "Result shaping (changed)###shaping" : "Result shaping###shaping",
-                                           shaping_enabled ? "On" : "Off", "shaping", shaping_changed && !state->defaults_view ? &reset : nullptr);
-  if (reset) {
-    ResetSection(settings, SettingSection::RESULT);
-    ResetSection(settings, SettingSection::LIMITS);
-    changed = true;
-  }
-  if (shaping) widgets::Panel("##shaping_body", [&] {
-    rows({"ShapeResult"});
-    if (shaping_enabled) {
-      widgets::NextGap(style::BlockGap());
-      widgets::PairedGroups("##result_groups", [&] {
-        widgets::GroupHeading("Strength and colour");
-        rows({"EditStrength", "Brighten", "Darken", "ResultColor", "HueShift"});
-      }, [&] {
-        widgets::GroupHeading("Tonal range");
-        rows({"Shadows", "Midtones", "Highlights"});
-      }, style::WellSurface());
-      widgets::NextGap(style::BlockGap());
-      widgets::PairedGroups("##limit_groups", [&] {
-        widgets::GroupHeading("Limits");
-        rows({"MaxBrighten", "MaxDarken", "MaxColorChange"});
-      }, [&] {
-        widgets::GroupHeading("Detail and stability");
-        rows({"LargeScaleTone", "FineDetail", "DetailRadius", "HaloSuppression", "Stabilize", "StabilizeMs", "StabilizeDetail"});
-      }, style::WellSurface());
+void DrawSafetyPanel(const OverlayView& view, Settings* settings, OverlayState* state, bool* changed) {
+  if (view.safety_locks.empty()) return;
+  widgets::NextGap(style::BlockGap());
+  gui::PushID("##safety_locks");
+  widgets::Heading("SAFETY LATCH ACTIVE", style::tokens::kBad);
+  for (const auto& lock : view.safety_locks) {
+    gui::PushID(lock.feature.data());
+    widgets::NextGap(style::BlockGap());
+    widgets::GroupHeading(lock.feature.data());
+    gui::TextWrapped("%s", lock.reason.c_str());
+    if (lock.setting != nullptr) {
+      if (settings->*(lock.setting) == lock.restore_value) {
+        gui::TextWrapped("Latch cleared for next launch. Restart the game to retry.");
+      } else if (widgets::QuietButton("Clear latch for next launch")) {
+        settings->*(lock.setting) = lock.restore_value;
+        *changed = true;
+      }
+    } else if (lock.retry_now) {
+      if (widgets::QuietButton("Retry now")) state->retry_now = true;
+    } else {
+      gui::TextWrapped("Restart the game to retry this feature.");
     }
-  });
-
-  reset = false;
-  const bool mask_changed = SectionChanged(*settings, SettingSection::MASK);
-  const bool mask = widgets::Disclosure(mask_changed ? "Mask and HUD (changed)###mask" : "Mask and HUD###mask",
-                                        nullptr, "mask", mask_changed && !state->defaults_view ? &reset : nullptr);
-  if (reset) { ResetSection(settings, SettingSection::MASK); changed = true; }
-  if (mask) widgets::Panel("##mask_body", [&] {
-    widgets::PairedGroups("##mask_groups", [&] { widgets::GroupHeading("Mask"); rows({"Mask"}); },
-                                         [&] { widgets::GroupHeading("HUD"); rows({"UICorrection"}); }, style::WellSurface());
-  });
-
-  reset = false;
-  const bool fixes_changed = SectionChanged(*settings, SettingSection::FIXES_COLOR) || SectionChanged(*settings, SettingSection::FIXES_GUIDES);
-  const bool fixes = widgets::Disclosure(fixes_changed ? "Fixes (changed)###fixes" : "Fixes###fixes", "Colour · Exposure · Motion",
-                                         "fixes", fixes_changed && !state->defaults_view ? &reset : nullptr);
-  if (reset) {
-    ResetSection(settings, SettingSection::FIXES_COLOR);
-    ResetSection(settings, SettingSection::FIXES_GUIDES);
-    changed = true;
+    gui::PopID();
   }
-  if (fixes) widgets::Panel("##fixes_body", [&] {
-    gui::TextDisabled("Only change these if you know what you are doing.");
-    // Manual exposure is Diffuse white alone: its row moves under Input exposure then (DiffuseWhiteInExposureGroup), so the control sits with the choice.
-    widgets::PairedGroups("##colour_groups", [&] {
-      widgets::GroupHeading("Colour");
-      if (DiffuseWhiteInExposureGroup(*settings)) rows({"Encoding", "TransferStrength", "ColorStrength"});
-      else rows({"Encoding", "DiffuseWhiteNits", "TransferStrength", "ColorStrength"});
-    }, [&] {
-      widgets::GroupHeading("Exposure");
-      rows({"InputExposure"});
-      if (DiffuseWhiteInExposureGroup(*settings)) rows({"DiffuseWhiteNits"});
-      rows({"AutoExposureMode", "AutoExposureBlend", "ExposureAdapt", "AdaptBrighterStops", "AdaptDarkerStops"});
-    }, style::WellSurface());
-    widgets::NextGap(style::BlockGap());
-    widgets::PairedGroups("##guide_groups", [&] {
-      widgets::GroupHeading("Colour conversion");
-      rows({"LinearUnitNits", "SourcePrimaries", "NeuralTransfer", "ChromaClamp", "NearBlackGuard"});
-    }, [&] {
-      widgets::GroupHeading("Motion and game state");
-      rows({"MotionScaleX", "MotionScaleY", "ChainedHistory", "StateRestore"});
-    }, style::WellSurface());
-  });
+  gui::PopID();
+}
 
-  if (widgets::Disclosure("Advanced", "Routing · Runtime · Diagnostics")) widgets::Panel("##advanced_body", [&] {
-    widgets::PairedGroups("##advanced_groups", [&] {
-      widgets::GroupHeading("Routing");
-      rows({"PresentWithFrameGen", "BeforeFGMotion", "HideHudless", "VulkanNr", "AllowCrossQueuePasses", "UseD3D9Ex"});
-    }, [&] {
-      widgets::GroupHeading("Memory and recovery");
-      rows({"VramCheck", "BudgetMarginMB", "GraceSeconds", "AutoResume", "AutoRetry"});
-    }, style::WellSurface());
+bool DrawGeneralTab(const OverlayView& view, Settings* settings, OverlayState* state) {
+  bool changed = false;
+  gui::PushID("##general_body");
+  changed |= DrawRow(*FindSetting(ENABLED_KEY), view, settings, state);
+  widgets::NextGap(style::BlockGap());
+  const uint32_t reflex_key = sizeof(void*) == 8 ? settings->reflex_fps_cap_key : 0u;
+  changed |= DrawHotkeyButton(view, *FindSetting("EnableKey"), &settings->enable_key, state, settings->panel_key, reflex_key);
+  widgets::NextGap(style::BlockGap());
+  changed |= DrawHotkeyButton(view, *FindSetting("PanelKey"), &settings->panel_key, state, settings->enable_key, reflex_key);
+  if (settings->panel_key == 0x24u) {
+    // ReShade consumes its own overlay key before an add-on sees the press, so Home can never reach this panel.
+    style::StyleScope scope;
+    scope.Color(ImGuiCol_Text, style::tokens::kBad);
+    gui::TextWrapped("Home is ReShade's own overlay key, so it cannot open this panel. Pick another key here.");
+  }
+  if constexpr (sizeof(void*) == 8) {
     widgets::NextGap(style::BlockGap());
-    widgets::Panel("##runtime_group", [&] {
-      widgets::GroupHeading("Runtime and logging");
-      rows({"SnippetPath", "NgxHooks", "ForeignNr", "LogLevel", "ShowNvIndicator"});
-    }, style::WellSurface());
-    if (settings->keep_faces) {
-      widgets::NextGap(style::BlockGap());
-      if (widgets::Disclosure("Face mask tuning", "Keep faces")) widgets::Panel("##face_controls", [&] {
-        rows({"ShowFaceMask", "FaceMaskThreshold", "FaceMaskFull", "FaceMaskStrength", "FaceMaskSoftness", "FaceEdgeFalloff",
-              "FaceLightingDensity", "FaceSpeckSize", "FaceFillSkin", "FaceFillRadius", "FaceFillTolerance"});
+    changed |= DrawHotkeyButton(view, *FindSetting("ReflexFpsCapKey"), &settings->reflex_fps_cap_key, state, settings->enable_key, settings->panel_key);
+    if (HotkeyInUse(settings->reflex_fps_cap_key, settings->enable_key, settings->panel_key)) {
+      style::StyleScope scope;
+      scope.Color(ImGuiCol_Text, style::tokens::kBad);
+      gui::TextWrapped("Reflex hotkey conflicts with another binding.");
+    }
+  }
+  widgets::NextGap(style::BlockGap());
+  const auto& language = *FindSetting("Language");
+  std::array<const char*, 2> names{};
+  std::ranges::transform(language.choices, names.begin(), [](std::string_view choice) { return choice.data(); });
+  changed |= DrawChoice(*state, language.key, language.label.data(), names.data(), static_cast<int>(names.size()),
+                        static_cast<int>(language.get(*settings)), nullptr, language.tooltip, {},
+      [settings, row = &language](int picked) {
+        row->set(*settings, static_cast<double>(picked));
+        return true;
       });
-    }
-  });
-  if (widgets::Disclosure("Details", "Recorded passes")) widgets::Panel("##details_body", [&] { DrawDetails(view, *settings, *state); });
-  widgets::NextGap(style::SectionGap());
-
-  // Restore all defaults, confirmed once before it takes effect.
-  gui::Separator();
-  if (gui::Button("Restore all defaults")) {
-    state->confirm_restore = true;
+  gui::PopID();
+  DrawSafetyPanel(view, settings, state, &changed);
+  DrawStatusPanel(view, state);
+  if (widgets::ConfirmDialog("Restore all defaults###restore_defaults",
+                             "Every setting returns to its default, including hotkeys; Enable stays as it is.",
+                             "Keep my settings", "Restore all", state->confirm_restore, style::tokens::kRestoreDialogWidth)) {
+    state->numeric_edit.Cancel();
+    RestoreAllDefaults(settings);
+    changed = true;
   }
-  if (state->confirm_restore) {
-    gui::TextWrapped("Every setting returns to its default, the hotkey included; Enable stays as it is.");
-    if (gui::Button("Restore all")) {
-      RestoreAllDefaults(settings);
-      changed = true;
-      state->confirm_restore = false;
-    }
-    gui::SameLine();
-    if (gui::Button("Keep my settings")) {
-      state->confirm_restore = false;
-    }
-  }
-
-  changed |= DrawEnableWarning(*FindSetting("PresentWithFrameGen"), settings, state, view.dlss_explicit);
-  changed |= DrawEnableWarning(*FindSetting("AllowCrossQueuePasses"), settings, state, view.dlss_explicit);
   return changed;
 }
 
-bool DrawOverlay(const OverlayView& view, Settings* settings, OverlayState* state) {
-  const style::OverlayStyle theme;
-  const auto host = gui::GetStyle().WindowPadding;
-  const ImVec2 inset{std::max(0.f, style::BlockGap() - host.x), std::max(0.f, style::BlockGap() - host.y)};
+bool DrawLayersTab(const OverlayView& view, Settings* settings, OverlayState* state) {
+  widgets::GroupHeading("Result");
   bool changed = false;
-  widgets::Inset("##uplift_sheet", inset, [&] { changed = DrawOverlayContent(view, settings, state); });
+  changed |= DrawRows(view, settings, state, {"ShapeResult"});
+  if (settings->look.enabled) {
+    widgets::NextGap(style::BlockGap());
+    widgets::GroupHeading("Strength and colour");
+    changed |= DrawRows(view, settings, state, {"EditStrength", "Brighten", "Darken", "ResultColor", "HueShift"});
+    widgets::NextGap(style::BlockGap());
+    widgets::GroupHeading("Tonal range");
+    changed |= DrawRows(view, settings, state, {"Shadows", "Midtones", "Highlights"});
+    widgets::NextGap(style::BlockGap());
+    widgets::GroupHeading("Limits");
+    changed |= DrawRows(view, settings, state, {"MaxBrighten", "MaxDarken", "MaxColorChange"});
+    widgets::NextGap(style::BlockGap());
+    widgets::GroupHeading("Detail and stability");
+    changed |= DrawRows(view, settings, state, {"LargeScaleTone", "FineDetail", "DetailRadius", "HaloSuppression", "Stabilize", "StabilizeMs", "StabilizeDetail"});
+  }
+  widgets::NextGap(style::BlockGap());
+  widgets::GroupHeading("NR change");
+  changed |= DrawRows(view, settings, state, {"StabilizeChange"});
+  widgets::NextGap(style::BlockGap());
+  widgets::GroupHeading("Mask and HUD");
+  changed |= DrawRows(view, settings, state, {"Mask", "UICorrection"});
   return changed;
+}
+
+// Setup and Look are one tab: where the passes run, at what size, and how pass 1 and every
+// additional pass look. The reset button in the tab bar restores all three sections at once.
+bool DrawLookTab(const OverlayView& view, Settings* settings, OverlayState* state) {
+  bool changed = false;
+  changed |= DrawRows(view, settings, state, {"MaskBlendMode"});
+  changed |= DrawStageRow(view, settings, state);
+  changed |= DrawSetupGroups(view, settings, state);
+  changed |= DrawLookGroups(view, settings, state);
+  if (settings->pass_count < 2u) return changed;
+
+  const uint32_t count = std::clamp(settings->pass_count, 2u, MAX_PASSES);
+  for (uint32_t pass = 2u; pass <= count; ++pass) {
+    const auto pass_key = [pass](const char* suffix) { return std::format("Pass{}{}", pass, suffix); };
+    const PassStageRow& stage_row = view.setup.pass_stages[pass - 2u];
+    gui::PushID(static_cast<int>(pass));
+    widgets::NextGap(style::BlockGap());
+    const std::string label = std::format("Pass {}", pass);
+    widgets::GroupHeading(label.c_str());
+    changed |= DrawPassStageRow(*FindSetting(pass_key("Stage")), view, settings, state);
+    changed |= DrawRow(*FindSetting(pass_key("Preset")), view, settings, state);
+    if (stage_row.starts_group && stage_row.runs != SourcePick::BEFORE_UPSCALING) {
+      widgets::SecondaryWrapped("Resolution and face protection are shared within this stage.");
+      if (stage_row.runs == SourcePick::AFTER_DLSS) {
+        changed |= DrawRows(view, settings, state, {"ResolutionAfterDlss", "ResolutionScaleAfterDlss", "KeepFacesAfterDlss"});
+      } else {
+        changed |= DrawRows(view, settings, state, {"ResolutionPresent", "ResolutionScalePresent", "KeepFacesPresent"});
+      }
+    }
+    for (const SettingDescriptor& descriptor : SettingsSchema()) {
+      if (descriptor.pass == pass && (descriptor.flags & (setting_flags::PASS_STAGE | setting_flags::NETWORK_PRESET)) == 0u) {
+        changed |= DrawRow(descriptor, view, settings, state);
+      }
+    }
+    gui::PopID();
+  }
+  return changed;
+}
+
+bool DrawFixesTab(const OverlayView& view, Settings* settings, OverlayState* state) {
+  bool changed = false;
+  widgets::GroupHeading("Colour");
+  changed |= DrawRows(view, settings, state, {"Encoding"});
+  const bool white_in_exposure = DiffuseWhiteInExposureGroup(*settings);
+  if (!white_in_exposure) changed |= DrawRows(view, settings, state, {"DiffuseWhiteNits"});
+  changed |= DrawRows(view, settings, state, {"TransferStrength", "ColorStrength"});
+  widgets::NextGap(style::BlockGap());
+  widgets::GroupHeading("Exposure");
+  changed |= DrawRows(view, settings, state, {"InputExposure"});
+  if (white_in_exposure) changed |= DrawRows(view, settings, state, {"DiffuseWhiteNits"});
+  changed |= DrawRows(view, settings, state, {"AutoExposureBlend", "ExposureAdapt", "AdaptBrighterStops", "AdaptDarkerStops"});
+  widgets::NextGap(style::BlockGap());
+  widgets::GroupHeading("Colour conversion");
+  changed |= DrawRows(view, settings, state, {"LinearUnitNits", "SourcePrimaries", "NeuralTransfer", "ChromaClamp", "NearBlackGuard"});
+  widgets::NextGap(style::BlockGap());
+  widgets::GroupHeading("Motion and game state");
+  changed |= DrawRows(view, settings, state, {"MotionScaleX", "MotionScaleY", "ChainedHistory", "StateRestore"});
+  return changed;
+}
+
+void DrawFgActivity(const OverlayView& view, const Settings& settings, OverlayState& state) {
+  if (!view.activity) {
+    state.activity_since = {};
+    state.activity_seconds = 0.0;
+    return;
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  const double elapsed = std::chrono::duration<double>(now - state.activity_since).count();
+  const auto& current = *view.activity;
+  const auto& start = state.activity_start;
+  if (state.activity_mode != settings.fg_present || elapsed > 2.5 || current.real < start.real
+      || current.reshade < start.reshade || current.passes < start.passes) {
+    state.activity_since = now;
+    state.activity_start = current;
+    state.activity_seconds = 0.0;
+    state.activity_mode = settings.fg_present;
+  } else if (elapsed >= 1.0) {
+    state.activity_delta = {current.real - start.real, current.reshade - start.reshade, current.passes - start.passes};
+    state.activity_seconds = elapsed;
+    state.activity_start = current;
+    state.activity_since = now;
+  }
+  const auto& delta = state.activity_delta;
+  if (state.activity_seconds > 0.0 && delta.real > 0u) {
+    const auto line = std::format("{} {:.1f} s: {} {} / {} {} / {} {}", gui::Display("FG activity over"), state.activity_seconds,
+                                  delta.real, gui::Display("real frames"), delta.reshade, gui::Display("ReShade Presents"),
+                                  delta.passes, gui::Display("Present-pass runs"));
+    widgets::SecondaryWrapped(line.c_str());
+  }
+}
+
+void DrawRuntimeDiagnostics(const OverlayView& view, const Settings& settings, OverlayState& state) {
+  widgets::GroupHeading("Runtime diagnostics");
+  const auto readout = [](const char* label, const std::string& value) {
+    widgets::Readout(label, value.c_str(), widgets::MeasureRow().control_right);
+  };
+  if (!view.details_backend.empty()) readout("Backend", view.details_backend);
+  if (!view.output_size.Empty()) {
+    const char* space = "";
+    switch (view.output_space) {
+      case color::ColorSpace::SRGB_NONLINEAR: space = "sRGB"; break;
+      case color::ColorSpace::EXTENDED_SRGB_LINEAR: space = "scRGB"; break;
+      case color::ColorSpace::HDR10_ST2084: space = "HDR10"; break;
+      case color::ColorSpace::HDR10_HLG: space = "HLG"; break;
+      default: break;
+    }
+    readout("Display output", std::format("{} × {}  {}", view.output_size.width, view.output_size.height, space));
+  }
+  if (view.frame_generation_active || !view.frame_generation_line.empty()) {
+    readout("Frame generation", gui::Display(view.frame_generation_active ? "On" : "Off"));
+  }
+  if (!view.hudless_line.empty()) readout(text::HUDLESS_DETAILS_LABEL.data(), view.hudless_line);
+  bool any = false;
+  for (size_t i = 0; i < view.stage_runs.size(); ++i) {
+    const auto& group = view.stage_runs[i];
+    const char* motion = "None";
+    switch (group.motion) {
+      case sources::MotionSource::DIRECT: motion = "DLSS"; break;
+      case sources::MotionSource::PRESENT_COPY: motion = "DLSS copy"; break;
+      case sources::MotionSource::LAUNCHPAD: motion = view.lumenite_motion ? "Lumenite" : "Launchpad"; break;
+      default: break;
+    }
+    for (uint32_t n = 0; n < group.count && group.first + n < view.pass_models.size(); ++n) {
+      const uint32_t pass = group.first + n;
+      widgets::NextGap(style::BlockGap());
+      const auto label = std::format("Pass {}", pass + 1u);
+      widgets::GroupHeading(label.c_str(), NR_STAGE_NAMES[i]);
+      const auto& model = view.pass_models[pass];
+      const char* network = model.network == nr::RecordedNetwork::LEGACY ? "Legacy"
+          : model.network == nr::RecordedNetwork::SMALL_FP8 ? "Small FP8"
+          : model.network == nr::RecordedNetwork::OTHER ? "Other network" : "Unconfirmed";
+      const auto name = model.style < 3u ? std::format("{} / {}", gui::Display(network), static_cast<char>('A' + model.style))
+          : gui::Display(network);
+      readout("Network / style", name);
+      const auto size = group.resolution.Empty() ? gui::Display("Unknown")
+          : std::format("{} × {}", group.resolution.width, group.resolution.height);
+      readout("NR size", size);
+      readout("Motion used", gui::Display(motion));
+      any = true;
+    }
+  }
+  if (!any) widgets::SecondaryWrapped("No pass recorded.");
+  if (!view.details_note.empty()) widgets::SecondaryWrapped(view.details_note.c_str());
+  for (const auto& group : view.stage_runs) {
+    if (group.skip.empty() || group.planned <= group.count) continue;
+    const uint32_t first = group.first + group.count + 1u, last = group.first + group.planned;
+    const auto passes = first == last ? std::format("P{}", first) : std::format("P{}-{}", first, last);
+    const auto line = std::format("{}: {}", passes, gui::Display(group.skip));
+    widgets::SecondaryWrapped(line.c_str());
+  }
+  DrawFgActivity(view, settings, state);
+  const double intermediates_mib = static_cast<double>(view.intermediate_bytes) / BYTES_PER_MIB;
+  const std::string vram = view.runtime_bytes
+      ? std::format("VRAM: NR runtime {:.0f} MiB, Uplift intermediates {:.0f} MiB",
+                    static_cast<double>(*view.runtime_bytes) / BYTES_PER_MIB, intermediates_mib)
+      : std::format("VRAM: Uplift intermediates {:.0f} MiB", intermediates_mib);
+  widgets::SecondaryWrapped(vram.c_str());
+}
+
+bool DrawAdvancedTab(const OverlayView& view, Settings* settings, OverlayState* state) {
+  bool changed = false;
+  const auto next_group = [](const char* title) {
+    widgets::NextGap(style::CardInset());
+    widgets::GroupHeading(title);
+  };
+  widgets::GroupHeading("Routing");
+  changed |= DrawRows(view, settings, state, {"NativeNrMode", "PresentWithFrameGen", "BeforeFGMotion", "HideHudless", "VulkanNr", "AllowCrossQueuePasses", "UseD3D9Ex"});
+  next_group("Memory and recovery");
+  changed |= DrawRows(view, settings, state, {"VramCheck", "BudgetMarginMB", "GraceSeconds", "AutoResume", "AutoRetry"});
+  next_group("Runtime and logging");
+  changed |= DrawRows(view, settings, state, {"SnippetPath", "NgxHooks", "ForeignNr", "LogLevel", "ShowNvIndicator"});
+  if (settings->keep_faces) {
+    next_group("Face mask tuning");
+    changed |= DrawRows(view, settings, state, {"ShowFaceMask", "FaceMaskThreshold", "FaceMaskFull", "FaceMaskStrength", "FaceMaskSoftness", "FaceEdgeFalloff",
+                                               "FaceLightingDensity", "FaceSpeckSize", "FaceFillSkin", "FaceFillRadius", "FaceFillTolerance"});
+  }
+  widgets::NextGap(style::BlockGap());
+  DrawRuntimeDiagnostics(view, *settings, *state);
+  return changed;
+}
+
+// A choice row's metadata and setter stay alive until the detail pane consumes them in this draw.
+bool DrawDetailColumn(const OverlayView& view, const Settings& settings, const OverlayState& state) {
+  const int tab = std::clamp(state.panel_tab, 0, static_cast<int>(panel::COUNT) - 1);
+  const auto& focus = PendingDetail().focus;
+  bool changed = false;
+  widgets::Heading(focus.title.empty() ? panel::kNames[tab] : focus.title.c_str());
+  widgets::NextGap(style::BlockGap());
+  if (focus.title.empty()) {
+    widgets::DetailText(panel::kBlurb[tab]);
+  } else {
+    if (!focus.options.empty()) {
+      gui::PushID(focus.key.c_str());
+      for (size_t index = 0; index < focus.options.size(); ++index) {
+        const auto& option = focus.options[index];
+        const int value = static_cast<int>(index);
+        if (widgets::DetailOption(option.label.c_str(), option.why, value, value == focus.option_value) && focus.pick) {
+          changed |= focus.pick(value);
+        }
+      }
+      gui::PopID();
+    }
+    if (focus.key == "ResolutionMode" || focus.key == "ResolutionScale" || focus.key == "ResolutionScaleY" ||
+        focus.key == "ResolutionAsymmetric") {
+      DrawWorkingSize(view, settings);
+    }
+    if (!focus.body.empty()) {
+      widgets::NextGap(style::BlockGap());
+      widgets::DetailText(focus.body);
+    }
+    if (!focus.why.empty()) {
+      widgets::NextGap(style::RowGap());
+      widgets::DetailText(focus.why, style::tokens::kBad);
+    }
+  }
+  return changed;
+}
+
+bool DrawPanel(const OverlayView& view, Settings* settings, OverlayState* state) {
+  const gui::LanguageScope language_scope(settings->language);
+  bool changed = false;
+  if (DrawPanelHeader(state)) return ClosePanel(settings, state);
+  // A focused modal or typed value handles Escape itself.
+  constexpr auto panel_focus_flags = ImGuiFocusedFlags_RootAndChildWindows | ImGuiFocusedFlags_NoPopupHierarchy;
+  const bool close_on_escape = gui::IsWindowFocused(panel_focus_flags) && gui::IsKeyPressed(ImGuiKey_Escape)
+                              && state->capturing_hotkey.empty() && !gui::GetIO().WantTextInput;
+  auto& detail = PendingDetail();
+  detail = {};
+  changed |= DrawPanelTabs(view, settings, state);
+  const double now = ImGui::GetTime();
+  const float tab_progress = state->panel_tab_transition_started < 0.0
+                                 ? 1.f
+                                 : std::clamp(static_cast<float>((now - state->panel_tab_transition_started) / style::tokens::motion::kTabSlide), 0.f, 1.f);
+  const float tab_eased = style::EaseOut(tab_progress);
+  {
+    style::StyleScope transition;
+    transition.Var(ImGuiStyleVar_Alpha, gui::GetStyle().Alpha * tab_eased);
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + style::Units(style::tokens::motion::kTabOffset) * (1.f - tab_eased));
+    const float total = (std::max)(1.f, style::SnapDown(gui::GetContentRegionAvail().x));
+    const float gutter = style::BlockGap();
+    const float body_height = (std::max)(1.f, style::SnapDown(gui::GetContentRegionAvail().y));
+    const bool stacked = total < style::tokens::kColumnStackEm * gui::GetFontSize();
+    const float settings_height = stacked ? (std::max)(1.f, style::SnapDown((body_height - gutter) * style::tokens::kSettingsHeightShare)) : body_height;
+    const float detail_height = stacked ? (std::max)(1.f, body_height - gutter - settings_height) : body_height;
+    const float right_width = stacked ? total : style::SnapDown((total - gutter) * style::tokens::kDetailWidthShare);
+    const float left_width = stacked ? total : total - right_width - gutter;
+
+    // The wheel is handled by hand inside each column (ScrollColumnWithWheel); NoScrollWithMouse keeps ImGui from
+    // scrolling them a second time under the pointer.
+    {
+      style::StyleScope column;
+      column.Var(ImGuiStyleVar_WindowPadding, {style::CardInset(), style::CardInset()});
+      constexpr auto flags = ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_NavFlattened;
+      gui::PushID(state->panel_tab);  // each tab keeps its own scroll offset and navigation history
+      if (gui::BeginChild("##panel_left", ImVec2(left_width, settings_height), flags,
+                          ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse)) {
+        ScrollColumnWithWheel();
+        switch (state->panel_tab) {
+          case panel::GENERAL: changed |= DrawGeneralTab(view, settings, state); break;
+          case panel::LOOK: changed |= DrawLookTab(view, settings, state); break;
+          case panel::LAYERS: changed |= DrawLayersTab(view, settings, state); break;
+          case panel::FIXES: changed |= DrawFixesTab(view, settings, state); break;
+          case panel::DLSS_REFLEX: changed |= DrawDlssReflexTab(view, settings, state); break;
+          case panel::ADVANCED: changed |= DrawAdvancedTab(view, settings, state); break;
+          default: break;
+        }
+      }
+      gui::EndChild();
+      gui::PopID();
+    }
+    // Resolve once after all rows have offered their detail. A stale nav cursor and a mouse exit are not new hits.
+    state->panel_focus = detail.focus.key;
+    state->panel_hovered_row = detail.hovered_row;
+    state->panel_nav_choice = detail.nav_choice;
+    if (stacked) widgets::NextGap(gutter);
+    else gui::SameLine(0.f, gutter);
+    {
+      style::StyleScope column;
+      column.Var(ImGuiStyleVar_WindowPadding, {style::CardInset(), style::CardInset()});
+      constexpr auto flags = ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_NavFlattened;
+      const ImVec2 pane_min = gui::GetCursorScreenPos();
+      const float pane_bottom = pane_min.y + detail_height;
+      float background_bottom = pane_bottom;
+      if (gui::BeginChild("##panel_right", ImVec2(right_width, detail_height), flags,
+                          ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse)) {
+        ScrollColumnWithWheel();
+        changed |= DrawDetailColumn(view, *settings, *state);
+        if (gui::GetScrollY() == 0.f) {
+          const float content_bottom = gui::GetCursorScreenPos().y - gui::GetStyle().ItemSpacing.y;
+          background_bottom = (std::min)(pane_bottom, content_bottom + style::CardInset());
+        }
+      }
+      gui::EndChild();
+      // The parent's draw list is rendered before its child. Size the surface to the content without
+      // changing the scroll viewport or moving a control as the focused setting changes.
+      style::PanelSurface(gui::GetWindowDrawList(), pane_min, {pane_min.x + right_width, background_bottom});
+    }
+    detail = {};
+    changed |= DrawEnableWarning(settings, state, view.dlss_explicit);
+  }
+  if (close_on_escape) changed |= ClosePanel(settings, state);
+  return changed;
+}
+
+bool DrawOverlayWindow(const OverlayView& view, Settings* settings, OverlayState* state, void* window_handle) {
+  state->numeric_edit.BeginFrame();
+  state->text_input_this_frame = false;
+  // Resolve at runtime so the panel can still load on Windows versions without GetDpiForWindow.
+  using GetWindowDpi = UINT(WINAPI*)(HWND);
+  static const auto get_window_dpi = reinterpret_cast<GetWindowDpi>(
+      GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+  const UINT dpi = get_window_dpi && window_handle ? get_window_dpi(static_cast<HWND>(window_handle)) : 0u;
+  // Panel coordinates are relative to the input display, whose origin is (0, 0).
+  const ImVec2 room = gui::GetIO().DisplaySize;
+  const style::PanelStyle panel_style(style::PanelFontSize(room.y, dpi));
+  const double now = ImGui::GetTime();
+  if (state->panel_intro_started < 0.0) state->panel_intro_started = now;
+  if (state->panel_animation_tab < 0) {
+    state->panel_animation_tab = state->panel_tab;  // the tab it opens on is already in place, under the intro
+  } else if (state->panel_animation_tab != state->panel_tab) {
+    state->panel_animation_tab = state->panel_tab;
+    state->panel_tab_transition_started = now;
+  }
+  const float intro_progress = std::clamp(static_cast<float>((now - state->panel_intro_started) / style::tokens::motion::kIntro), 0.f, 1.f);
+  const float intro_eased = style::EaseOut(intro_progress);
+  // Wide enough for both columns at the panel's font size, bounded by the available display area.
+  const float width = std::clamp(room.x - style::Units(style::tokens::kPanelMargin), 1.f, style::Units(style::tokens::kPanelWidth));
+  const float height = std::clamp(room.y - style::Units(style::tokens::kPanelMargin), 1.f, style::Units(style::tokens::kPanelHeight));
+  if (!state->panel_position_set) {
+    state->panel_x = std::clamp((room.x - width) * 0.5f, 0.f, style::Units(style::tokens::kPanelOffsetX));
+    state->panel_y = std::clamp((room.y - height) * 0.5f, 0.f, style::Units(style::tokens::kPanelOffsetY));
+    state->panel_position_set = true;
+  }
+  // Keep a useful piece of the draggable title band reachable, rather than requiring the whole panel to stay on-screen.
+  const float header_height = style::HeaderHeight();
+  const float close_width = style::CloseSize();
+  const float title_grab = (std::min)(style::Units(style::tokens::kTitleGrab), (std::max)(1.f, width - close_width - style::RowGap()));
+  const float min_x = close_width + style::RowGap() + title_grab - width;
+  const float max_x = room.x - title_grab;
+  state->panel_x = std::clamp(state->panel_x, (std::min)(0.f, min_x), (std::max)(0.f, max_x));
+  state->panel_y = std::clamp(state->panel_y, 0.f, (std::max)(0.f, room.y - header_height));
+  gui::SetNextWindowPos(ImVec2(state->panel_x, state->panel_y + style::Units(style::tokens::motion::kIntroOffset) * (1.f - intro_eased)), ImGuiCond_Always);
+  gui::SetNextWindowSize(ImVec2(width, height), ImGuiCond_Always);
+  bool changed = false;
+  {
+    style::StyleScope window;
+    window.Var(ImGuiStyleVar_WindowBorderSize, style::Hairline())
+        .Var(ImGuiStyleVar_WindowPadding, ImVec2(style::CardGap(), style::CardInset()))
+        .Var(ImGuiStyleVar_Alpha, intro_eased);
+    const bool visible = gui::Begin("GITC Uplift###UpliftPanel", nullptr,
+                                    ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove
+                                        | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings
+                                        | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    if (visible) {
+      state->panel_drew = true;  // the present handler blocks the game's input only while this window really draws
+      // Sample both sides of the draw: Enter or Escape can close an input that consumed this press.
+      state->text_input_this_frame = ImGui::GetInputTextState(ImGui::GetActiveID()) != nullptr;
+      changed = DrawPanel(view, settings, state);
+      state->text_input_this_frame |= ImGui::GetInputTextState(ImGui::GetActiveID()) != nullptr;
+    }
+    gui::End();
+  }
+  changed |= state->numeric_edit.EndFrame(*settings);
+  return changed;
+}
+
+static void ResetPanelChrome(OverlayState* state) {
+  state->panel_open = false;
+  state->panel_drew = false;  // nothing is on screen from this frame on: the present handler must not block the game's input
+  state->capturing_hotkey = {};
+  // The next open starts over: the intro replays and its first tab arrives without a tab transition.
+  state->panel_intro_started = -1.0;
+  state->panel_tab_transition_started = -1.0;
+  state->panel_animation_tab = -1;
+}
+
+bool ClosePanel(Settings* settings, OverlayState* state) {
+  ResetPanelChrome(state);
+  return state->numeric_edit.Commit(*settings);
+}
+
+void OpenPanel(OverlayState* state) {
+  // The same clean slate a close leaves: an open never inherits a half-finished animation from the last one.
+  ResetPanelChrome(state);
+  state->reshade_overlay_open = false;
+  state->panel_open = true;
 }
 
 }  // namespace uplift::ui

@@ -133,11 +133,6 @@ SetupView ResolveSetup(const SetupFacts& facts) {
   } else if (facts.dlss_off) {
     match_game = {.why = DLSS_OFF_REASON, .temporary = true};  // it reads DLSS's render size, which is off too
   }
-  if (!facts.below_full_fixed.empty()) {
-    for (size_t index = 1u; index < view.resolution_options.size(); ++index) {
-      view.resolution_options[index] = {.why = facts.below_full_fixed};
-    }
-  }
   const OptionState resolution_wish = at(view.resolution_options, facts.preferred_resolution);
   view.resolution = facts.resolution.value_or(selectable(resolution_wish) ? facts.preferred_resolution : ResolutionMode::FULL);
 
@@ -168,7 +163,6 @@ SetupView ResolveSetup(const SetupFacts& facts) {
     const SourcePick pass_before = runs[pass - 1u];
     row.runs = runs[pass];
     row.starts_group = (facts.split_capable && runs[pass] != pass_before);
-    view.chain_split = view.chain_split || (runs[pass] != runs[0]);
     const PassStage stored = facts.stored_stages[pass - 1u];
     const auto runs_pick = static_cast<PassStage>(static_cast<uint32_t>(runs[pass]) + 1u);
     const bool runs_as_stored = (stored == runs_pick || (stored == PassStage::SAME && runs[pass] == pass_before));
@@ -302,7 +296,11 @@ LiveCard BuildLiveCard(const SetupFacts& facts, const SetupView& shown) {
     case ResolutionMode::BALANCED:    mode = "Balanced"; break;
     case ResolutionMode::PERFORMANCE: mode = "Performance"; break;
     case ResolutionMode::MATCH_GAME:  mode = "Match game"; break;
-    case ResolutionMode::CUSTOM:      mode = std::format("Custom {:.0f} %", facts.custom_scale); break;
+    case ResolutionMode::CUSTOM:
+      mode = facts.resolution_asymmetric
+          ? std::format("Custom {:.0f}% × {:.0f}%", facts.custom_scale, facts.custom_scale_y)
+          : std::format("Custom {:.0f} %", facts.custom_scale);
+      break;
   }
   const std::string_view upsampling = (facts.upsampling == color::Upsampling::CLASSIC ? "Classic" : "Edge-aware");
   const nr::Size work = facts.work;
@@ -447,6 +445,155 @@ std::string FormatFrameGenerationLine(bool active, uint32_t multiplier, bool fro
   return std::format("Frame generation: on ({}x{})", multiplier, (from_ngx ? ", NGX" : ""));
 }
 
+std::string FormatXmxLive(const XmxFacts& facts) {
+  if (!facts.failure.empty()) return std::format("XMX: cannot start ({})", facts.failure);
+  if (facts.generation) {
+    // A route that launched nothing is not the one producing the frames: the DXIL port is, and the
+    // frame rate cannot say which -- it rises either way.
+    if (facts.launches == 0u) {
+      if (facts.layers == 0u) return "XMX: Intel XeFG is generating (DP4A port)";
+      return facts.fallbacks == 0u
+                 ? std::format("XMX: Intel XeFG is generating (DP4A port; {} layers, 0 launches)", facts.layers)
+                 : std::format("XMX: Intel XeFG is generating (DP4A port; {} layers, 0 launches, {} fell back)",
+                               facts.layers, facts.fallbacks);
+    }
+    // The tensor-core line: what the CUDA route has actually run, so a silent regression to the
+    // DXIL port (or a layer it stopped recognizing) is visible without reading the log.
+    if (facts.fallbacks != 0u) {
+      return std::format("XMX: Intel XeFG is generating (tensor cores {} layers, {} launches, {} fell back)",
+                         facts.layers, facts.launches, facts.fallbacks);
+    }
+    return std::format("XMX: Intel XeFG is generating (tensor cores {} layers, {} launches)", facts.layers,
+                       facts.launches);
+  }
+  // Up and no frame: a game that has stopped calling DLSS-G is pausing the mode, and one that is
+  // still calling it has a reason -- and both are a different answer from "not started yet".
+  if (facts.hooked) {
+    if (!facts.evaluating)
+      return "XMX: XeFG is up; DLSS-G is not being called (a menu, a cutscene, or the game's own frame generation off)";
+    if (!facts.idle.empty()) return std::format("XMX: not generating ({})", facts.idle);
+    return "XMX: XeFG is up, waiting for a frame from the game's DLSS-G";
+  }
+  return "XMX: waiting for the game's DLSS-G to be evaluated";
+}
+
+std::string FormatDlssLive(const std::string& mode_name, const std::string& preset_name, uint32_t render_width,
+                            uint32_t render_height, uint32_t output_width, uint32_t output_height) {
+  // One complete line, whichever parts exist: Localize matches whole strings, so a concatenation would
+  // never be translated. The sizes come from the game's own create, so they are what DLSS is rendering
+  // into -- the one place a render-scale override becomes visible.
+  const bool sized = (render_width != 0u && render_height != 0u && output_width != 0u && output_height != 0u);
+  // The mode carries the share of the output it renders at, so an override reads off the name: 40 % beside
+  // Performance is the override answering, 50 % DLSS's own ratio for that mode. It comes from the created sizes,
+  // so a game that ignored the override shows what it did rather than what was asked for.
+  const std::string named = (sized && !mode_name.empty())
+                                ? std::format("{} ({}%)", mode_name, (render_width * 100u + output_width / 2u) / output_width)
+                                : mode_name;
+  std::string line;
+  if (preset_name.empty()) {
+    if (mode_name.empty()) return {};
+    line = std::format("DLSS: {}", named);
+  } else {
+    line = std::format("DLSS: {} (selected preset {})", named, preset_name);
+  }
+  if (sized) line += std::format(" {}x{} -> {}x{}", render_width, render_height, output_width, output_height);
+  // Localize has patterns both with and without the size suffix, so the selection stays translated
+  // when the game has supplied dimensions.
+  return line;
+}
+
+std::string FormatRrLive(const std::string& preset_name) {
+  if (preset_name.empty()) return {};
+  return std::format("Ray Reconstruction: selected preset {}", preset_name);
+}
+
+std::string FormatFgPresetLive(const std::string& preset_name, bool pending_drain) {
+  if (preset_name.empty()) return {};
+  if (pending_drain) return std::format("Frame generation model: selected {} (switch in progress)", preset_name);
+  return std::format("Frame generation model: selected {}", preset_name);
+}
+
+std::string FormatMultiplierLive(bool dynamic, uint32_t multiplier, bool panel_multiplier, uint32_t panel_choice) {
+  if (dynamic) return "Frame generation: Dynamic MFG picks the multiplier";
+  if (multiplier < 2u) return {};
+  if (panel_multiplier) return std::format("Frame generation: {}x (the panel's choice)", multiplier);
+  // A game whose own request already equals the panel's choice is forwarded untouched, so the count is
+  // the game's -- but saying that choice was "refused" while the row shows that very multiplier reads as
+  // a contradiction. The refusal is only a fact when the two numbers differ.
+  if (panel_choice >= 2u && panel_choice != multiplier) return std::format("Frame generation: {}x (the game's own; {}x was refused)", multiplier, panel_choice);
+  return std::format("Frame generation: {}x (the game's own)", multiplier);
+}
+
+std::string FormatHudInputsLive(const HudInputsFacts& facts) {
+  if (!facts.wanted) {
+    if (!facts.off_applied) return {};
+    return facts.refused ? "FG Off: restoring the game's request was refused; toggle game FG to retry"
+                         : "FG Off: waiting to restore the game's request";
+  }
+  if (!facts.streamline) return "FG Off: waiting for Streamline DLSS-G";
+  if (facts.unsupported) return "FG Off: unsupported options ABI; no request submitted";
+  if (facts.refused) return "FG Off: backend refused Off; check the log";
+  if (!facts.off_applied) return "FG Off: waiting for the game's FG request";
+  return "FG Off: backend accepted Off; UI correction still needs game-provided HUD inputs";
+}
+
+std::string FormatHudInputsTags(const HudInputsFacts& facts) {
+  if (!facts.wanted && !facts.off_applied) return {};
+  // Recent means a non-empty tag arrived within two seconds, not a validated same-frame pair.
+  // The existing UI-correction note still explains whether the pair can actually be used.
+  return std::format("FG Off inputs: HUD-less {}, opacity {}; recent tags {}/{}; FG evaluate calls {}; last presented batch {}",
+                     facts.hudless_tags, facts.opacity_tags, facts.hudless_recent ? 1 : 0, facts.opacity_recent ? 1 : 0,
+                     facts.fg_evaluates, facts.presented_batch);
+}
+
+std::string FormatFrameRateLine(uint32_t real_milli, uint32_t output_milli, bool output_estimated, uint64_t age_ms) {
+  // A window older than two seconds is not "now" any more (a paused or minimized game): say nothing
+  // rather than a stale number.
+  if (real_milli == 0u || age_ms > 2000u) return {};
+  const double real = static_cast<double>(real_milli) / 1000.0;
+  // With frame generation off there is no second rate to report: real and output are the same number,
+  // and printing it twice reads as though generation were running.
+  if (output_milli <= real_milli) return std::format("Frame rate: {:.1f}", real);
+  const double output = static_cast<double>(output_milli) / 1000.0;
+  if (output_estimated) return std::format("Frame rate: {:.1f} real, {:.1f} estimated", real, output);
+  return std::format("Frame rate: {:.1f} real, {:.1f} generated", real, output);
+}
+
+std::string FormatDynamicMfgLive(const DynamicMfgFacts& facts) {
+  if (!facts.wanted) return {};
+  // The target is what the panel asked Dynamic MFG to hold, not what the game happens to run at: the
+  // multiplier follows the target, so a line about the moment-to-moment rate would describe the scene
+  // rather than the choice.
+  const bool counted = (facts.multiplier >= 2u);
+  const bool targeted = (facts.target_fps != 0u);
+  if (facts.in_force) {
+    if (counted && targeted) return std::format("Dynamic MFG: on (target {} FPS, now {}x)", facts.target_fps, facts.multiplier);
+    if (targeted) return std::format("Dynamic MFG: on (target {} FPS)", facts.target_fps);
+    if (counted) return std::format("Dynamic MFG: on (now {}x)", facts.multiplier);
+    return "Dynamic MFG: on (target: the display's refresh rate)";
+  }
+  if (!facts.d3d12) return "Dynamic MFG: Direct3D 12 only";
+  if (facts.declined) return "Dynamic MFG: refused by the runtime (toggle to retry)";
+  if (!facts.support_known) return "Dynamic MFG: waiting for the runtime's support answer";
+  if (!facts.supported) return "Dynamic MFG: not supported by this runtime";
+  if (!facts.ready) {
+    return (counted ? std::format("Dynamic MFG: waiting for frame generation (last {}x)", facts.multiplier)
+                    : std::string("Dynamic MFG: waiting for frame generation"));
+  }
+  return "Dynamic MFG: applies at the next call";
+}
+
+std::string FormatReflexLive(bool known, uint32_t mode, uint32_t fps_cap, bool rejected, bool unavailable) {
+  if (unavailable) return "Reflex: native settings unavailable";
+  if (rejected && fps_cap != 0u) return std::format("Reflex: cap change refused (last accepted {} FPS)", fps_cap);
+  if (rejected) return "Reflex: driver refused the requested settings";
+  if (!known) return "Reflex: no settings observed";
+  if (mode == 0u && fps_cap != 0u) return std::format("Reflex: off, cap {} FPS", fps_cap);
+  if (mode == 0u) return "Reflex: off";
+  if (fps_cap == 0u) return (mode == 2u ? "Reflex: on + boost" : "Reflex: on");
+  return std::format("Reflex: {}, cap {} FPS", (mode == 2u ? "on + boost" : "on"), fps_cap);
+}
+
 std::optional<std::string> FrameGenerationWarning(bool active, uint32_t passes) {
   if (!active || passes <= 1u) return std::nullopt;
   return std::format("Frame generation is on: {} NR passes can push it past its frame budget; one pass is safest", passes);
@@ -460,7 +607,7 @@ std::string_view KeepFacesUnavailable(const KeepFacesFacts& facts) {
 
 std::string_view BeforeFgUnavailable(const BeforeFgFacts& facts) {
   if (!facts.api_supported) return BEFORE_FG_API_REASON;
-  if (!facts.hooks_installed) return text::BeforeFgNoteInfo(text::BeforeFgNote::HOOKS_UNAVAILABLE).line;
+  if (!facts.hooks_installed) return text::BeforeFgNoteLine(text::BeforeFgNote::HOOKS_UNAVAILABLE);
   if (!facts.streamline_loaded) return BEFORE_FG_NO_STREAMLINE_REASON;
   if (!facts.frame_generation_running) return BEFORE_FG_FG_OFF_REASON;
   return {};
@@ -532,7 +679,7 @@ StatusCard BuildStatusCard(const CardFacts& facts) {
                 {"Remove the other NR add-on, or set \"When another NR producer runs\" to Observe (Advanced)."},
                 CardButton::NONE);
   }
-  if (!facts.enabled) return card(CardStage::SWITCH, "NR is off", "Neural rendering is switched off.", {}, CardButton::TURN_ON);
+  if (!facts.enabled) return card(CardStage::SWITCH, "NR is off", "Neural rendering is switched off.", {}, CardButton::NONE);
   // After the game's NGX shutdown on Direct3D 12 NR waits for the game's DLSS, whatever the stage (a temporary cause; Setup greys with the same text).
   if (!facts.held.empty()) return card(CardStage::PLACEMENT, "Waiting for the game's DLSS", facts.held, {}, CardButton::NONE);
   const nr::SessionStatus& session = facts.session;
@@ -563,7 +710,7 @@ StatusCard BuildStatusCard(const CardFacts& facts) {
       return card(CardStage::PLACEMENT, "NR after DLSS is off", facts.placement_note,
                   {"The device was removed soon after NR ran inside the game's frame.",
                    "Clear the latch to try again from the next start."},
-                  CardButton::CLEAR_LATCH);
+                  CardButton::NONE);
     }
     return card(CardStage::PLACEMENT, "Waiting", facts.placement_note, {}, CardButton::NONE);
   }

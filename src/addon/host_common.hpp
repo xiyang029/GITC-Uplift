@@ -19,6 +19,7 @@
 #include "addon/reshade_vk_host.hpp"
 #include "addon/uplift_catch.hpp"
 #include "nr/log.hpp"
+#include "ui/overlay.hpp"
 #include "ui/settings.hpp"
 #include "vk/device_hook.hpp"
 
@@ -35,14 +36,27 @@ namespace uplift::addon::host {
 
 namespace api = reshade::api;
 
+// open_overlay dispatches synchronously into handlers that take the same mutex.
+template <class State, class Mutex, class Save>
+void TogglePanel(State& state, api::effect_runtime* runtime, std::unique_lock<Mutex>& lock, Save save) {
+  if (state.overlay.panel_open) {
+    if (ui::ClosePanel(&state.settings, &state.overlay)) save(&state);
+  } else {
+    lock.unlock();
+    runtime->open_overlay(false, api::input_source::keyboard);
+    lock.lock();
+    if (state.input_runtime.Primary() != runtime) return;
+    ui::OpenPanel(&state.overlay);
+  }
+  nr::Logf(nr::LogLevel::INFO, "Hotkey: Uplift panel {}", state.overlay.panel_open ? "open" : "closed");
+}
+
 // The name ReShade shows in its Add-ons list (the NAME export of both add-ons).
 inline constexpr char ADDON_NAME[] = "GITC Uplift";
 // The description ReShade shows beside it (the DESCRIPTION export of both add-ons).
 inline constexpr char ADDON_DESCRIPTION[] =
     "A virtual photography focused version of the DLSS 5 mod: NVIDIA DLSS Neural Rendering (DLSS-NR) with greater "
     "flexibility, ease of use, stability and hassle-free compatibility across APIs.";
-// The title of the add-on's overlay tab.
-inline constexpr char OVERLAY_TITLE[] = "GITC Uplift";
 
 // Why the vkCreateDevice hook is not installed: logged once from create_device(vulkan), or a startup warning; the argument is the reason.
 inline constexpr char VK_DEVICE_HOOK_FAILED_LINE[] = "Vulkan: the vkCreateDevice hook could not be installed: {}";
@@ -80,10 +94,6 @@ bool PinReshade(HMODULE reshade_module);
 // The API's name in the texts.
 [[nodiscard]] std::string_view ApiName(api::device_api device_api);
 
-// DllMain: outside ReShade the add-on refuses to load.
-[[nodiscard]] inline bool RefusesLoad(DWORD reason) {
-  return reason == DLL_PROCESS_ATTACH && reshade::internal::get_reshade_module_handle() == nullptr;
-}
 // DllMain: the process is ending (DLL_PROCESS_DETACH with a non-null reserved), not a FreeLibrary. What runs then takes no lock and allocates
 // nothing: ExitProcess may have ended a thread that held one.
 [[nodiscard]] inline bool ProcessEnding(DWORD reason, LPVOID reserved) { return reason == DLL_PROCESS_DETACH && reserved != nullptr; }
@@ -292,6 +302,12 @@ template <auto& STATE>
 void OnDestroyEffectRuntime(api::effect_runtime* runtime) {
   try {
     const std::unique_lock lock(STATE->mutex);
+    STATE->reshade_open_runtimes.erase(runtime);
+    if (STATE->input_runtime.Primary() == runtime) {
+      STATE->input_runtime.Forget(runtime);
+      ui::ClearPanelInput(&STATE->overlay);
+    }
+    STATE->panel_renderer.Release(runtime);
     std::erase(STATE->runtimes, runtime);
     for ([[maybe_unused]] auto& [device, entry] : STATE->devices) {
       if (entry.runtime == runtime) {
@@ -324,16 +340,54 @@ void OnSetCurrentPresetPath(api::effect_runtime* runtime, const char* path) {
   UPLIFT_CATCH("set_current_preset_path", )
 }
 
-template <auto& STATE>
-bool OnOpenOverlay(api::effect_runtime* /*runtime*/, bool open, api::input_source /*source*/) {
+template<class State>
+bool OwnsPanelInput(State& state, api::effect_runtime* runtime) {
+  const auto found = state.devices.find(runtime->get_device());
+  if (found == state.devices.end() || found->second.runtime != runtime) return false;
+  const auto previous = state.input_runtime.Primary();
+  if (!state.input_runtime.OnPresent(runtime, std::chrono::steady_clock::now())) return false;
+  if (previous != runtime) {
+    ui::ClearPanelInput(&state.overlay);
+    state.overlay.reshade_overlay_open = state.reshade_open_runtimes.contains(runtime);
+    // The previous owner's draft was cancelled, so closing here cannot change settings.
+    if (state.overlay.reshade_overlay_open) ui::ClosePanel(&state.settings, &state.overlay);
+  }
+  return true;
+}
+
+template <auto& STATE, auto SaveChanges>
+bool OnOpenOverlay(api::effect_runtime* runtime, bool open, api::input_source /*source*/) {
   try {
     const std::unique_lock lock(STATE->mutex);
-    if (!open) {
-      // defaults_view is session-only and survives closing the overlay; a slider held as
-      // it closes must not stay coalesced, so everything else about the panel still resets.
-      const bool defaults_view = STATE->overlay.defaults_view;
+    // Record other runtimes too, without letting an overlay event take panel ownership.
+    if (open) STATE->reshade_open_runtimes.insert(runtime);
+    else STATE->reshade_open_runtimes.erase(runtime);
+    if (STATE->input_runtime.Primary() != runtime) return false;
+    const bool reshade_overlay_was_open = STATE->overlay.reshade_overlay_open;
+    if (open) {
+      // ReShade's own window is opening (its key, Home by default): this panel yields, so exactly one of the two is ever
+      // on screen. The reverse direction is in the add-on's hotkey, which closes ReShade's overlay before opening this one.
+      if (ui::ClosePanel(&STATE->settings, &STATE->overlay)) SaveChanges(STATE);
+      STATE->overlay.reshade_overlay_open = true;
+      if (!reshade_overlay_was_open) {
+        nr::Logf(nr::LogLevel::INFO, "ReShade overlay opened: the Uplift panel yields");
+      }
+    } else {
+      // Keep the position and tab across a reset. Opening ReShade's panel already committed any edit.
+      // This also runs when the add-on closes ReShade's overlay to make room for its own panel; the caller opens the
+      // panel after the reset, so nothing of value is lost.
+      const int panel_tab = STATE->overlay.panel_tab;
+      const float panel_x = STATE->overlay.panel_x;
+      const float panel_y = STATE->overlay.panel_y;
+      const std::string panel_focus = STATE->overlay.panel_focus;
       STATE->overlay = {};
-      STATE->overlay.defaults_view = defaults_view;
+      STATE->overlay.panel_tab = panel_tab;
+      STATE->overlay.panel_x = panel_x;
+      STATE->overlay.panel_y = panel_y;
+      STATE->overlay.panel_focus = panel_focus;
+      if (reshade_overlay_was_open) {
+        nr::Logf(nr::LogLevel::INFO, "ReShade overlay closed: the Uplift panel stays closed");
+      }
     }
     return false;
   }

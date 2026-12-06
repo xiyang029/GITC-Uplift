@@ -295,8 +295,7 @@ void Helper::Frame(const ipc::Request& request, ipc::Reply* reply) {
   }
   const addon::TargetInfo target = transport_->Describe(frame.target, settings_.enabled, running, &reply->handles);
   addon::FrameSettings frame_settings = addon::BuildFrameSettings(
-      {.settings = &settings_, .drag = ipc::DragFrom(frame.drag_bits), .defaults_view = (frame.defaults_view != 0u), .settings_generation = settings_generation_},
-      &coalescer_, now);
+      {.settings = &settings_, .settings_generation = settings_generation_});
   addon::FrameFacts frame_facts = addon::BuildFrameFacts(
       settings_, {.nr_allowed = (frame.nr_allowed != 0u), .uplift_mv_lumenite = (frame.uplift_mv_lumenite != 0u)});  // the readouts name UPLIFT_MV's source
   if (frame.game_facing_present != 0u) {

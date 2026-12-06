@@ -1,5 +1,7 @@
 #include "client/d3d11_client.hpp"
 
+#include "client/run_result.hpp"
+
 #include <dxgi.h>
 
 #include <chrono>
@@ -483,27 +485,8 @@ bool D3D11Client::Run(ID3D11Resource* back_buffer, ID3D11Resource* motion, addon
   run.out = out;
   Steps steps(*this, back_buffer, shared_motion_source, run, link);
   const bridge::BridgedFrame frame = bridge::RunBridgedFrame(steps, in, out);
-  run_sent_ = steps.sent;
-  if (steps.timed_out) {
-    // No reply within RUN_REPLY_CAP (or the helper is gone, which the launcher shows next frame). Nothing was queued on this side's GPU after
-    // the copy-in, and no D3D11 wait ever will be for `out`; the helper's list may still run, so until to11 shows its signal
-    // (or a late reply says there is none) nothing touches the shared textures. A RUN the link refused never reached the helper.
-    if (steps.sent) {
-      pending_out_ = out;
-      in_flight_ = true;
-      nr::Logf(nr::LogLevel::WARN, uplift::text::RUN_REPLY_TIMEOUT_LINE, std::chrono::duration<double>(RUN_REPLY_CAP).count());
-    }
-    return false;
-  }
-  if (steps.reply.busy != 0u) {
-    ++busy_skips_;  // this frame goes without NR rather than waiting
-  }
-  if (steps.reply.submitted != 0u && run.mask_fresh != 0u) {
-    mask_fresh_ = false;
-  }
-  if (frame.d3d12_signalled) {
-    watchdog_.Submitted(out, std::chrono::steady_clock::now());  // from submission, after the helper's recording
-  }
+  if (!ApplyFencedRunResult({run_sent_, pending_out_, in_flight_, busy_skips_, mask_fresh_, watchdog_}, run,
+                            steps.sent, steps.timed_out, steps.reply, frame)) return false;
   if (!frame.failure.empty()) {
     Stop(frame.failure, link);
   }

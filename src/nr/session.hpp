@@ -73,6 +73,7 @@ struct FaceTwin {
 // Optional per-frame inputs forwarded to every pass.
 struct FrameInputs {
   BoundResource motion;
+  BoundResource depth;  // optional: DLSSNR.Depth, empty when no depth reached NR this frame
   float motion_scale_x = 1.f;
   float motion_scale_y = 1.f;
   BoundResource control_mask;
@@ -87,12 +88,14 @@ struct FrameInputs {
   std::span<const std::optional<Controls>> later_passes;
   PassResolver* resolver = nullptr;  // records each later pass's own strengths; null: none
   FaceTwin faces;                    // Keep faces; needs `resolver`, which recombines the twin's output with pass 1's
+  bool native_nr = false;  // native route: remap depth with the foveated colour grid
 };
 
 struct EvaluateResult {
   ID3D12Resource* output = nullptr;  // a or b in NON_PIXEL_SHADER_RESOURCE; nullptr when nothing ran
   uint32_t passes_run = 0u;
   SkipReason reason = SkipReason::NONE;  // NONE when every requested pass ran
+  bool first_pass_reset = false;  // reset actually passed to NGX for the slice's first pass
 };
 
 class Session {
@@ -104,7 +107,7 @@ class Session {
 
   void SetEnabled(bool enabled);
   void SetPassCount(uint32_t passes);
-  void SetCreateOptions(const std::array<uint32_t, MAX_PASSES>& presets, uint32_t performance);
+  void SetCreateOptions(const std::array<uint32_t, MAX_PASSES>& presets, uint32_t performance = 3u);
   // Advanced settings; they take effect from the next Tick or Evaluate.
   void SetGrace(std::chrono::milliseconds grace) { config_.grace = grace; }
   void SetAutoResume(bool auto_resume) { config_.auto_resume = auto_resume; }
@@ -116,9 +119,6 @@ class Session {
   void RetryNow();
   // A settings change: the automatic backoff starts over.
   void ResetRetries() { retry_attempts_ = 0u; }
-  // The Defaults view evaluates only the first `limit` live passes, without a rebuild; 0 = all.
-  // A pass that did not run the previous frame restarts its history.
-  void SetPassViewLimit(uint32_t limit) { pass_view_limit_ = limit; }
   // Records the current frame's size outside of Evaluate too: keeps resume_size_ current for
   // TryResume's budget check while NR sits off or suspended, and retries a FAILED session to
   // LOADING when the size changes. Evaluate calls this itself, first; a caller
@@ -133,8 +133,10 @@ class Session {
   // retires its Keep faces twin. The budget reads it: a pass drop removes the last group's passes first, a restored pass and a resume cost each pass at its
   // stage's size, and a fit reserves the earlier groups' missing passes. Without a call, every pass is at stage 0.
   void SetChain(std::span<const StageSlice> groups);
-  // Whether any pass of `slice` runs: false when the budget cut its group to 0 (or the Defaults view shows fewer passes), so its stage is skipped.
+  // Whether any pass of `slice` runs: false when the budget cut its group to 0, so its stage is skipped.
   [[nodiscard]] bool SliceRuns(const StageSlice& slice) const;
+  [[nodiscard]] bool SliceHasIntensity(const StageSlice& slice, const Controls& controls,
+                                       std::span<const std::optional<Controls>> later) const;
   // Once per presented frame, after Timeline::BeginFrame. Never blocks.
   void Tick();
   // Records `slice`'s NR passes on `list`, on `chain` (that stage's canvas and surfaces). Never blocks. The default slice is every pass.
@@ -244,7 +246,6 @@ class Session {
   uint32_t consecutive_failures_ = 0u;
   uint32_t retry_attempts_ = 0u;  // automatic retries since the last recovery, settings change or Retry now
   bool retry_requested_ = false;  // RetryNow: reload at the next Tick that may
-  uint32_t pass_view_limit_ = 0u;
   std::optional<std::chrono::steady_clock::time_point> failed_at_;
   std::optional<std::chrono::steady_clock::time_point> active_since_;
   Mark last_use_mark_;
@@ -254,7 +255,8 @@ class Session {
   std::chrono::steady_clock::duration grace_elapsed_{0};
   std::optional<std::chrono::steady_clock::time_point> last_tick_;
   std::optional<std::chrono::steady_clock::time_point> last_sample_;
-  // Split chain: indexed by pass, global; a pass whose stage has not run yet leaves a hole. Each live feature's capacity is its stage's size.
+  bool depth_without_logged_ = false;  // one missing-depth report per session, even if depth returns later
+  // Split chain (design 3.2): indexed by pass, global; a pass whose stage has not run yet leaves a hole. Each live feature's capacity is its stage's size.
   std::array<std::unique_ptr<FeatureInterface>, MAX_PASSES> features_;
   std::array<StageState, SESSION_STAGES> stages_;
   std::array<StageSlice, SESSION_STAGES> groups_ = {StageSlice{}};  // SetChain's, in chain order

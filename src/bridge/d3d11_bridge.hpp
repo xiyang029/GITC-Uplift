@@ -62,6 +62,7 @@ struct BridgeTargets {
   float motion_scale_x = 1.f;
   float motion_scale_y = 1.f;
   nr::Rect motion_region;  // `motion`'s subrect (a ring slot's region, at (0, 0)); empty: the whole texture
+  uint64_t dlss_motion_age = 0u;  // Foveated grids accept only the current frame's vectors.
 };
 
 // Records NR on `list` and says whether it wrote targets.color: the copy back to D3D11 follows only then.
@@ -171,7 +172,8 @@ class D3D11Bridge final : public PrivateDeviceBridge {
   // `motion`: this frame's UPLIFT_MV (RG16F), copied with the back buffer; null without LaunchPad.
   // `dlss_motion` (NR at Present on a DLSS game): this frame's ring slot, when an evaluate copied one (CopyPresentMotion), is bound as
   // DLSS's vectors with its scale, ahead of Launchpad's (`motion` is then not copied).
-  bool Run(ID3D11Resource* back_buffer, ID3D11Resource* motion, const Recorder& record, bool dlss_motion = false);
+  bool Run(ID3D11Resource* back_buffer, ID3D11Resource* motion, const Recorder& record, bool dlss_motion = false,
+           uint64_t max_motion_age = sources::PRESENT_MOTION_MAX_AGE);
   // At the end of the effects: UPLIFT_MASK into the shared mask, for the next Run's targets.mask.
   MaskCopy CopyMask(ID3D11Resource* mask);
   void ReleaseMask();
@@ -214,7 +216,6 @@ class D3D11Bridge final : public PrivateDeviceBridge {
   [[nodiscard]] size_t RingSize() const { return side_->RingSize(); }
   // Split chain: the shares the DLSS stages and the Present ring made so far (EnsureShared's), for the tests: a Before + After split makes none
   // per evaluate once both stages hold theirs.
-  [[nodiscard]] uint64_t DlssSharesMade() const { return dlss_shares_made_; }
   // True once, after an object on the D3D11 device was released (a retired surface freed, or one dropped at
   // once) since the last call. D3D11 destroys a released object only at its context's next Flush, which a device with no
   // Present of its own (the D3D10 relay) must make itself.
@@ -320,7 +321,6 @@ class D3D11Bridge final : public PrivateDeviceBridge {
   uint64_t waited11_ = 0u;    // the highest to11_ value a D3D11 wait was queued for
   uint64_t busy_skips_ = 0u;
   bool ring_growth_failed_ = false;  // logged once
-  uint64_t dlss_shares_made_ = 0u;  // DlssSharesMade
   std::string problem_;                // the back buffer's problem, logged once per change
   std::string latch_;                  // set once: the bridge stopped for the session
   std::function<void()> on_latch_;     // called once, when the latch is first set, by the owner that must pass it on

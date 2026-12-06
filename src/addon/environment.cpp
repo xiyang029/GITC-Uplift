@@ -18,9 +18,22 @@
 #include <system_error>
 
 #include "nr/process_modules.hpp"
-#include "text/nr_messages.hpp"
 
 namespace uplift::addon {
+
+bool FindNvidiaAdapterLuid(LUID* luid) {
+  Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+  if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
+  for (UINT index = 0u;; ++index) {
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+    if (FAILED(factory->EnumAdapters1(index, &adapter))) return false;
+    DXGI_ADAPTER_DESC1 description = {};
+    if (SUCCEEDED(adapter->GetDesc1(&description)) && description.VendorId == NVIDIA_VENDOR_ID) {
+      *luid = description.AdapterLuid;
+      return true;
+    }
+  }
+}
 
 std::optional<std::filesystem::path> LocateSnippet(const SnippetSearch& search) {
   std::error_code error;
@@ -134,12 +147,6 @@ bool IsEnvironmentMarkerSet(const wchar_t* name) {
   wchar_t value = L'\0';
   const DWORD length = GetEnvironmentVariableW(name, &value, 1u);
   return length > 0u || GetLastError() != ERROR_ENVVAR_NOT_FOUND;
-}
-
-std::optional<std::string> ForeignNrProducer(const ForeignNrSignals& signals) {
-  if (signals.foreign_nr_evaluating) return std::string(text::FOREIGN_NR_EVALUATING_LINE);
-  if (signals.renodx_marker) return std::string("RenoDX DLSS5 is running NR in this game");
-  return std::nullopt;
 }
 
 }  // namespace uplift::addon

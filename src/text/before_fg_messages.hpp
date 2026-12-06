@@ -96,6 +96,10 @@ constexpr const BeforeFgNoteSpec& BeforeFgNoteInfo(BeforeFgNote note) {
   return BEFORE_FG_NOTES[static_cast<size_t>(note)];
 }
 
+constexpr std::string_view BeforeFgNoteLine(BeforeFgNote note) {
+  return BeforeFgNoteInfo(note).line;
+}
+
 struct BeforeFgMessage {
   BeforeFgNote id = BeforeFgNote::NONE;
   std::string detail;  // A recording result may borrow context storage that changes before the overlay reads it.

@@ -52,7 +52,10 @@ bool PresentRelayHost::Flush() {
   return Valid() && Note(ring_->Submit(queue_));
 }
 bool PresentRelayHost::BeginFrame(std::span<const VkSemaphore> waits) {
-  if (consumed_ || waits.empty()) return false;
+  return !waits.empty() && Begin(waits);
+}
+bool PresentRelayHost::Begin(std::span<const VkSemaphore> waits) {
+  if (consumed_) return false;
   if (failure_ != VK_SUCCESS && failure_ != VK_NOT_READY) return false;
   failure_ = VK_SUCCESS;
   sizes_.clear();

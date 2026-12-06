@@ -4,19 +4,17 @@
 
 #include "addon/before_fg_decision.hpp"
 #include "state/compute_shadow.hpp"
-#include "ui/settings_schema.hpp"
 
 namespace uplift::addon {
+namespace {
 
-sources::LookConfig LookConfigFrom(const ui::Settings& settings,
-                                   const std::array<std::optional<nr::Controls>, sources::LATER_PASSES>& later_controls) {
+sources::LookConfig LookConfigFrom(const ui::Settings& settings) {
   sources::LookConfig config = {
       .look = settings.look,
       .fixes = {
           .primaries = settings.source_primaries,
           .linear_unit_nits = settings.linear_unit_nits,
           .input_exposure = settings.input_exposure,
-          .auto_mode = settings.auto_exposure_mode,
           .auto_blend = settings.auto_exposure_blend,
           .smooth_adapt = (settings.exposure_adapt == ui::ExposureAdapt::SMOOTH),
           .adapt_brighter = settings.adapt_brighter_stops,
@@ -25,33 +23,37 @@ sources::LookConfig LookConfigFrom(const ui::Settings& settings,
           .chroma_clamp = settings.chroma_clamp,
           .near_black_guard = settings.near_black_guard,
       },
-      .later_controls = later_controls,
+      .encoding = settings.encoding,
+      .diffuse_white_nits = settings.diffuse_white_nits,
+      .transfer_strength = settings.transfer_strength,
+      .color_strength = settings.color_strength,
       .mask = (settings.mask == ui::MaskMode::AUTO),
       .present_ui_correction = (settings.ui_correction == ui::UiCorrection::ON),
       .keep_faces = {.enabled = settings.keep_faces, .protection = settings.face_protection, .lighting_scale = settings.lighting_scale,
                      .show_mask = settings.show_face_mask, .tuning = settings.face_tuning},
   };
   for (size_t index = 0u; index < settings.passes.size(); ++index) {
-    const ui::PassSettings& pass = settings.passes[index];
-    if (!pass.follow_pass1) {
-      config.later_strengths[index] = {.transfer = pass.transfer_strength, .color = pass.color_strength};
-    }
+    const auto& pass = settings.passes[index];
+    if (pass.follow_pass1) continue;
+    config.later_strengths[index] = {.transfer = pass.transfer_strength, .color = pass.color_strength};
+    config.later_controls[index] = nr::Controls{
+        .intensity = pass.intensity, .local_tone = pass.local_tone, .local_structure = pass.local_structure,
+        .auto_mask = pass.auto_mask, .skin_structure = pass.skin_structure, .style = pass.style,
+        .mask_blend_mode = settings.mask_blend_mode,
+    };
   }
   return config;
 }
 
-FrameSettings BuildFrameSettings(const FrameSettingsInputs& inputs, ui::ControlsCoalescer* coalescer, std::chrono::steady_clock::time_point now) {
+}  // namespace
+
+FrameSettings BuildFrameSettings(const FrameSettingsInputs& inputs) {
   const ui::Settings& settings = *inputs.settings;
-  // With Defaults on, the look group runs at its built-in values. The Session keeps the
-  // user's pass count and evaluates fewer live passes (no rebuild). Never saved.
-  const ui::Settings look_settings = (inputs.defaults_view ? ui::DefaultsView(settings) : settings);
   FrameSettings frame = {
       .session = ui::ToSessionOptions(settings),
-      .controls = coalescer->Update(look_settings, inputs.drag, now),
+      .controls = ui::ToControls(settings),
       .encoding = settings.encoding,
       .diffuse_white_nits = settings.diffuse_white_nits,
-      .transfer_strength = settings.transfer_strength,
-      .color_strength = settings.color_strength,
       .source = settings.source,
       .allow_cross_queue_passes = settings.allow_cross_queue_passes,
       .hudless_use = (settings.ui_correction == ui::UiCorrection::ON ? HudlessUse::USE : HudlessUse::NEVER),
@@ -73,27 +75,33 @@ FrameSettings BuildFrameSettings(const FrameSettingsInputs& inputs, ui::Controls
                                                                       : state::RestoreMode::FULL),
       .resolution = settings.resolution_mode,
       .resolution_scale = settings.resolution_scale,
-      .resolution_slider_held = inputs.drag.resolution_scale,
+      .resolution_asymmetric = settings.resolution_asymmetric,
+      .resolution_scale_y = settings.resolution_scale_y,
       .upsampling = settings.upsampling,
+      // Edge scaling plans any work grid: FromPercent, MapToWork, MakeAxis and WarpedExtent each work one axis at a time, so
+      // the grid lands on an anisotropic work size as correctly as on a uniform one, and both savings apply at once.
+      .foveation = settings.foveation,
+      .foveation_width = settings.foveation_width,
+      .foveation_height = settings.foveation_height,
+      .foveation_falloff_x = settings.foveation_falloff_x,
+      .foveation_falloff_y = settings.foveation_falloff_y,
+      .foveation_edge_x = settings.foveation_edge_x,
+      .foveation_edge_y = settings.foveation_edge_y,
       .pre_upscale = settings.pre_upscale,
-      .look = LookConfigFrom(look_settings, coalescer->LaterPasses(look_settings, inputs.drag.pass_slider, now)),
+      .native_nr_mode = settings.native_nr_mode,
+      .look = LookConfigFrom(settings),
       .launchpad_motion = (settings.motion_vectors == ui::MotionVectorSource::AUTO || settings.motion_vectors == ui::MotionVectorSource::LAUNCHPAD
                            || settings.motion_vectors == ui::MotionVectorSource::LUMENITE),
-      .pass_view_limit = (inputs.defaults_view ? ui::DefaultSettings().pass_count : 0u),
       .settings_generation = inputs.settings_generation,
       // The later stage groups' own Resolution and "Keep faces here" (After DLSS, Present). `split_capable` is the add-on's.
-      .stage_resolution = {{{.mode = settings.resolution_mode_after_dlss, .scale = settings.resolution_scale_after_dlss,
-                              .slider_held = inputs.drag.resolution_scale_after_dlss},
-                             {.mode = settings.resolution_mode_present, .scale = settings.resolution_scale_present,
-                              .slider_held = inputs.drag.resolution_scale_present}}},
+      .stage_resolution = {{{.mode = settings.resolution_mode_after_dlss, .scale = settings.resolution_scale_after_dlss},
+                             {.mode = settings.resolution_mode_present, .scale = settings.resolution_scale_present}}},
       .stage_keep_faces = {settings.keep_faces_after_dlss, settings.keep_faces_present},
   };
-  // Split chain: passes 2..10's "Runs at", which the Defaults view keeps (PASS_STAGE).
+  // Split chain: passes 2..10's "Runs at" (PASS_STAGE).
   for (size_t index = 0u; index < settings.passes.size(); ++index) {
     frame.pass_stages[index] = settings.passes[index].stage;
   }
-  // Keep faces: Face protection restarts the extra run's history, so a drag applies it at most every 100 ms, as Skin structure's does.
-  frame.look.keep_faces.protection = coalescer->FaceProtection(look_settings, inputs.drag.face_protection, now);
   return frame;
 }
 

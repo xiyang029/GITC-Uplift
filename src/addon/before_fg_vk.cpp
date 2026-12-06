@@ -86,7 +86,16 @@ void BeforeFgVk::DestroyDevice(VkDevice device) {
   });
 }
 BeforeFgVk::Frame BeforeFgVk::Prepare(VkQueue queue, const VkPresentInfoKHR& app, color::Encoding encoding, const HudPresentVk* hud) {
+  return PrepareFrame(queue, app, encoding, hud);
+}
+
+BeforeFgVk::Frame BeforeFgVk::PrepareFrame(VkQueue queue, const VkPresentInfoKHR& app, color::Encoding encoding, const HudPresentVk* hud) {
   hud_ = {.wanted = (hud != nullptr && hud->use_wanted)};
+  // Validation can return before BeginHud; those frames must break the consecutive-frame wait too.
+  struct ResetUnexamined {
+    HudSettle* settle;
+    ~ResetUnexamined() { if (settle) settle->Admit(HudReason::NOT_TAGGED); }
+  } reset{hud ? hud->settle : nullptr};
   // This Present's tags are taken first, whatever happens below, so none outlive it.
   TakeResult taken;
   if (hud_.wanted && hud->tags != nullptr) taken = hud->tags->Take();
@@ -132,14 +141,16 @@ BeforeFgVk::Frame BeforeFgVk::Prepare(VkQueue queue, const VkPresentInfoKHR& app
                  .image = {.image = image.resource, .size = chain.size, .format = chain.format, .copy_dest = true},
                  .space = chain.space, .family = chain.family};
   frame.record_image = frame.image;
-  if (hud_.wanted) BeginHud(*hud, queue, app, chain, std::move(taken), &frame);
+  if (hud_.wanted) {
+    BeginHud(*hud, queue, app, chain, std::move(taken), &frame);
+    reset.settle = nullptr;
+  }
   return frame;
 }
 
 color::HudComposerVk* BeforeFgVk::ComposerFor(const Chain& chain) {
   const VkDevice device = chain.binding.device;
   if (const auto found = composers_.find(device); found != composers_.end()) return found->second.get();
-  auto& slot = composers_[device];
   const auto record = vk::DeviceHook::Find(device);
   const vk::Loader* const loader = vk::Loader::Get();
   const std::optional<vk::NrFunctions> functions = vk::NrFunctions::Open(device, /*pipeline=*/false);
@@ -158,35 +169,36 @@ color::HudComposerVk* BeforeFgVk::ComposerFor(const Chain& chain) {
     composer->Destroy();
     return nullptr;
   }
-  slot = std::move(composer);
-  return slot.get();
+  return composers_.emplace(device, std::move(composer)).first->second.get();
 }
 
 void BeforeFgVk::BeginHud(const HudPresentVk& hud, VkQueue queue, const VkPresentInfoKHR& app, const Chain& chain, TakeResult taken, Frame* frame) {
-  if (hud.input == nullptr || hud.settle == nullptr) return;
+  if (hud.input == nullptr) {
+    if (hud.settle) hud.settle->Admit(HudReason::NOT_TAGGED);
+    return;
+  }
   const HudFrameFacts facts = {.width = chain.size.width, .height = chain.size.height, .format = static_cast<uint32_t>(chain.vk_format),
-                               .api = TagApi::VULKAN};
+                               .api = TagApi::VULKAN, .early = hud.early, .effects_on = hud.effects_on,
+                               .technique_expected = hud.technique_expected, .inputs_only = hud.inputs_only};
   hud_.reason = DecideHudFrame(true, hud.input->FrameGenerationReads(hud.now), taken, facts);
   NoteHudFormats(hud_.reason, taken, facts);
-  const bool admitted = hud.settle->Admit(hud_.reason);
-  if (hud_.reason == HudReason::USABLE && !admitted) hud_.reason = HudReason::SETTLING;
+  if (hud.settle && !hud.settle->Admit(hud_.reason) && hud_.reason == HudReason::USABLE)
+    hud_.reason = HudReason::SETTLING;
   color::HudComposerVk* const composer = (hud_.reason == HudReason::USABLE ? ComposerFor(chain) : nullptr);
   if (composer != nullptr) composer->Retire(hud.input->Presents());
   if (hud_.reason != HudReason::USABLE) return;
-  const HudFrame* const unused = nullptr;
-  static_cast<void>(unused);
   const auto& tagged = *taken.frame;
   const color::HudComposerVk::Inputs inputs = {
       .back_buffer = frame->image.image, .format = chain.vk_format, .size = {chain.size.width, chain.size.height},
       .hudless = reinterpret_cast<VkImage>(static_cast<uintptr_t>(tagged.hudless.native)), .hudless_format = static_cast<VkFormat>(tagged.hudless.format),
       .hudless_layout = static_cast<VkImageLayout>(tagged.hudless.state),
       .opacity = reinterpret_cast<VkImage>(static_cast<uintptr_t>(tagged.opacity.native)), .opacity_format = static_cast<VkFormat>(tagged.opacity.format),
-      .opacity_layout = static_cast<VkImageLayout>(tagged.opacity.state), .opacity_from_ui_colour = tagged.opacity_is_ui_colour};
+      .opacity_layout = static_cast<VkImageLayout>(tagged.opacity.state), .opacity_from_ui_colour = tagged.opacity_is_ui_colour,
+      .back_buffer_layout = hud.back_buffer_layout};
   const std::span<const VkSemaphore> waits = {app.pWaitSemaphores, app.waitSemaphoreCount};
   const auto begun = (composer != nullptr ? composer->Begin(queue, waits, inputs, hud.input->Presents()) : std::nullopt);
   if (!begun) {
     hud_.reason = HudReason::NO_FREE_IMAGE;
-    static_cast<void>(hud.settle->Admit(hud_.reason));  // the next use waits out the settle count again
     return;
   }
   frame->record_image = {.image = begun->image, .size = chain.size, .format = chain.format, .copy_dest = true};
@@ -250,7 +262,8 @@ BeforeFgVk::Result BeforeFgVk::Record(VkQueue queue, void* queue_identity, const
                                       const HudPresentVk* hud) {
   const Frame frame = Prepare(queue, app, settings.encoding, hud);
   if (!frame.reason.empty()) return {.reason = frame.reason};
-  const VkPresentFrame target{.back_buffer = frame.record_image, .color_space = frame.space};  // N when the HUD-less image is used
+  const VkPresentFrame target{.back_buffer = frame.record_image, .color_space = frame.space,
+      .hudless = frame.record_image.image != frame.image.image};
   const auto trigger = context.BeginOuterFrame(outer_ticked, queue_identity, settings, facts, facts.nr_allowed, holds_nr, now, target);
   if (trigger == TriggerPoint::NONE || context.NrState() != nr::SessionState::ACTIVE) {
     context.CancelFrame();  // HUD-less (design §5): nothing stays armed for a later point

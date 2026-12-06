@@ -10,13 +10,14 @@ namespace uplift::nr {
 struct CreateInfo {
   Size capacity;
   uint32_t preset = 1u;       // DLSSNR.Hint.Render.Preset (no effect in 310.8)
-  uint32_t performance = 3u;  // PerfQualityValue = performance - 1 (inert in 310.8)
+  uint32_t performance = 3u;  // PerfQualityValue + 1, preserved for legacy INI configurations
 };
 
 struct EvaluateInputs {
   ID3D12Resource* color = nullptr;   // model domain, NON_PIXEL_SHADER_RESOURCE, same size as output
   ID3D12Resource* output = nullptr;  // RGBA16F, UNORDERED_ACCESS
   BoundResource motion;              // optional: no motion vectors = no temporal history
+  BoundResource depth;               // optional: DLSSNR.Depth, the game's own depth as DLSS read it
   float motion_scale_x = 1.f;
   float motion_scale_y = 1.f;
   BoundResource control_mask;
@@ -75,9 +76,11 @@ class Feature final : public FeatureInterface {
   std::string network_;
   uint64_t enabled_evaluations_ = 0u;
   uint32_t last_style_ = 0u;
-  uint32_t last_mask_mode_ = 0u;
+  bool last_auto_mask_ = false;
+  uint32_t last_mask_mode_ = 1u;
   bool last_enabled_ = false;
   bool has_evaluation_ = false;
+  uint32_t requested_preset_ = 1u;  // before remapping to the runtime preset
 };
 
 }  // namespace uplift::nr

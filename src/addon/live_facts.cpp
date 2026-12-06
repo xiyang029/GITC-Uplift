@@ -44,11 +44,14 @@ void FillStageAndMotion(ui::SetupFacts* facts, Placement placement, sources::Mot
 
 void FillPreference(ui::SetupFacts* facts, const ui::Settings& settings, bool explicit_dlss) {
   facts->preferred_stage = ui::SourcePickOf(settings, explicit_dlss);
-  facts->before_framegen = settings.fg_present == ui::Settings::FgPresent::BEFORE;
+  facts->before_framegen = settings.fg_present == ui::Settings::FgPresent::BEFORE
+      || (settings.fg_multiplier == ui::FgMultiplierOverride::OFF && settings.ui_correction == ui::UiCorrection::ON);
   facts->preferred_motion = ui::MotionPickOf(settings);
   facts->motion_auto = (settings.motion_vectors == ui::MotionVectorSource::AUTO);
   facts->preferred_resolution = settings.resolution_mode;
   facts->custom_scale = settings.resolution_scale;
+  facts->resolution_asymmetric = settings.resolution_asymmetric;
+  facts->custom_scale_y = settings.resolution_scale_y;
   facts->pass_count = settings.pass_count;
   for (size_t index = 0u; index < settings.passes.size(); ++index) {
     facts->stored_stages[index] = settings.passes[index].stage;

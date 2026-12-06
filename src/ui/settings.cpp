@@ -7,6 +7,7 @@
 #include <system_error>
 #include <utility>
 
+#include "ui/localization.hpp"
 #include "ui/settings_schema.hpp"
 
 namespace uplift::ui {
@@ -62,32 +63,37 @@ std::errc ApplySettingText(Settings& settings, const SettingDescriptor& descript
 
 Settings LoadSettings(const ConfigStore& store, std::vector<std::string>* warnings) {
   Settings settings;
-  const auto warn = [warnings](std::string line) {
-    if (warnings != nullptr) {
-      warnings->push_back(std::move(line));
-    }
+  struct RejectedValue {
+    const SettingDescriptor* descriptor;
+    std::string text;
+    std::errc error;
   };
+  std::vector<RejectedValue> rejected;
+  // Unknown keys are ignored.
   for (const SettingDescriptor& descriptor : SettingsSchema()) {
-    const std::optional<std::string> text = store.Get(descriptor.key);
+    std::optional<std::string> text = store.Get(descriptor.key);
     if (!text) continue;
     const auto error = ApplySettingText(settings, descriptor, *text);
-    if (error == std::errc::invalid_argument) {
-      warn(std::format(UNREADABLE_SETTING_WARNING, descriptor.key, *text));
-    } else if (error == std::errc::result_out_of_range) {
-      warn(std::format(OUT_OF_RANGE_SETTING_WARNING, descriptor.key, *text, FormatSettingValue(descriptor, DefaultSettings())));
+    if (warnings != nullptr && error != std::errc{}) {
+      rejected.push_back({&descriptor, std::move(*text), error});
+    }
+  }
+  // The language is known now. Translate the template, not the literal INI key or rejected value.
+  if (warnings != nullptr) {
+    for (const auto& [descriptor, text, error] : rejected) {
+      const auto key = descriptor->key;
+      if (error == std::errc::invalid_argument) {
+        warnings->push_back(std::vformat(Localize(settings.language, UNREADABLE_SETTING_WARNING), std::make_format_args(key, text)));
+      } else if (error == std::errc::result_out_of_range) {
+        const auto fallback = Localize(settings.language, FormatSettingValue(*descriptor, DefaultSettings()));
+        warnings->push_back(std::vformat(Localize(settings.language, OUT_OF_RANGE_SETTING_WARNING), std::make_format_args(key, text, fallback)));
+      }
     }
   }
   if (settings.use_d3d9ex) settings.startup_latches &= ~Settings::LATCH_D3D9EX;
   if (settings.adjust_vulkan_devices) settings.startup_latches &= ~Settings::LATCH_VK_DEVICE;
   if (settings.adjust_vulkan_devices_for_ngx) settings.startup_latches &= ~Settings::LATCH_VK_NGX;
-  MigrateSettings(&settings);
   return settings;
-}
-
-void MigrateSettings(Settings* settings) {
-  if (settings->config_version < 3u && settings->input_exposure == color::InputExposure::GAME) {
-    settings->input_exposure = color::InputExposure::AUTO;
-  }
 }
 
 void SaveSettings(const Settings& settings, ConfigStore* store) {
@@ -176,11 +182,19 @@ nr::Controls ToControls(const Settings& settings) {
       .intensity = settings.intensity,
       .local_tone = settings.local_tone,
       .local_structure = settings.local_structure,
-      .global_tone = settings.global_tone,
       .auto_mask = settings.auto_mask,
       .skin_structure = settings.skin_structure,
       .style = settings.style,
       .mask_blend_mode = settings.mask_blend_mode,
+  };
+}
+
+std::optional<nr::Controls> NativeNrParameterOverrides(const Settings& settings) {
+  if (!settings.enabled || settings.native_nr_mode != NativeNrMode::PARAMETERS) return std::nullopt;
+  // Only these six controls belong to the native override; MaskBlendMode remains the game's own.
+  return nr::Controls{
+      .intensity = settings.intensity, .local_tone = settings.local_tone, .local_structure = settings.local_structure,
+      .auto_mask = settings.auto_mask, .skin_structure = settings.skin_structure, .style = settings.style,
   };
 }
 

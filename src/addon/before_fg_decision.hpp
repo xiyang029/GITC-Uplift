@@ -59,12 +59,14 @@ struct BeforeFgInputs {
   ui::MotionVectorSource motion_source;
   ui::Settings::FgMotion before_fg_motion;
   bool upscaler_live;  // This device has live DLSS on the API whose motion the outer recording uses.
+  bool panel_multiplier_off = false;
+  bool game_requests_fg = false;
+  bool ui_correction = false;
 };
 
 struct BeforeFgDecision {
   BeforeFgState state = BeforeFgState::ORDINARY;
   bool active = false;  // Primary route activation, including measured cadence only on DX12.
-  bool outer_motion_candidate = false;
   bool clear_pending = false;
   OuterInputAction inputs = OuterInputAction::UNCHANGED;
   // nullopt retains the current note; NONE clears it.

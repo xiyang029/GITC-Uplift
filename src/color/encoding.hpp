@@ -6,6 +6,8 @@
 #include <optional>
 #include <string_view>
 
+#include "color/shader_values.h"
+
 namespace uplift::color {
 
 // The `Encoding` setting; the order matches the RenoDX host's combo.
@@ -35,18 +37,17 @@ enum class Primaries : uint32_t {
 
 // The InputExposure index.
 enum class InputExposure : uint32_t {
-  AUTO = 0u,     // Game exposure, blended or switched by AutoExposureMode; metered alone when absent or broken
+  AUTO = 0u,     // blend game/meter, or meter alone without valid game exposure
   GAME = 1u,     // DLSS's exposure (none at Present)
   METERED = 2u,  // Uplift's own meter and governor
   MANUAL = 3u,   // DiffuseWhiteNits alone
 };
 
-// The AutoExposureMode index, how Auto uses a valid game exposure. Either falls back to the meter
-// alone once the game's is found broken.
-enum class AutoExposureMode : uint32_t {
-  BLEND = 0u,   // the game's and the meter's, blended in stops by AutoExposureBlend
-  SWITCH = 1u,  // the game's exposure until it is found broken
-};
+// Shared exposure defaults for settings and pipeline callers.
+inline constexpr InputExposure DEFAULT_INPUT_EXPOSURE = InputExposure::AUTO;
+inline constexpr float DEFAULT_AUTO_EXPOSURE_BLEND = 0.8f;
+inline constexpr float DEFAULT_ADAPT_BRIGHTER = 2.f;
+inline constexpr float DEFAULT_ADAPT_DARKER = 0.7f;
 
 // The NeuralTransfer index.
 enum class NeuralTransfer : uint32_t {

@@ -6,6 +6,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -13,6 +14,7 @@
 #include "color/color_pipeline.hpp"
 #include "color/encoding.hpp"
 #include "look/look_math.hpp"
+#include "nr/foveation.hpp"
 #include "nr/session.hpp"
 #include "nr/skip_reason.hpp"
 #include "nr/timeline.hpp"
@@ -20,10 +22,17 @@
 #include "sources/auto_exposure.hpp"
 #include "sources/look_plan.hpp"
 #include "sources/motion_source.hpp"
+#include "sources/present_change_history.hpp"
 #include "sources/present_motion_counts.hpp"
 #include "sources/present_motion_ring.hpp"
+#include "state/compute_shadow.hpp"
+#include "color/hud_gpu_timing_d3d12.hpp"
+
+namespace uplift::ngx_hooks { struct DlssFrame; }
+namespace uplift::color { class HudComposerD3D12; }
 
 namespace uplift::sources {
+class DlssFrameHost;
 
 // The Present path's target: the primary swap chain's back buffer.
 struct PresentTarget {
@@ -43,6 +52,13 @@ struct PresentTarget {
   nr::BoundResource launchpad_motion;  // this frame's UPLIFT_MV (back-buffer pixels), or none; converted before NR
   float motion_scale_x = 1.f;          // MotionScaleX/Y for it
   float motion_scale_y = 1.f;
+  uint64_t dlss_motion_age = 0u;  // bridged copy; the native ring reports its age separately
+  bool motion_enabled = true;    // false for an explicit None, not for a missed copy
+  ID3D12Resource* shared_mask = nullptr;
+  // HUD correction reads H directly; resource is the separate decoded output N. Null: read resource as usual.
+  ID3D12Resource* source = nullptr;
+  D3D12_RESOURCE_STATES source_state = D3D12_RESOURCE_STATE_COMMON;  // mip 0, restored after the snapshot
+  color::HudComposerD3D12* hud_composer = nullptr;  // immediate Present scope only, for fusion/timestamps
 };
 
 // The After-DLSS target: the region of DLSS's Output that NR runs on. Also pre-SR's
@@ -56,6 +72,9 @@ struct UavTarget {
   float color_strength = 1.f;
   ID3D12Resource* exposure = nullptr;  // DLSS's ExposureTexture, NON_PIXEL_SHADER_RESOURCE, or null
   float exposure_factor = 1.f;         // DLSS.Exposure.Scale ÷ DLSS.Pre.Exposure
+  // Native-NR replacement may read Color and write a different Output. Empty: read the target as before.
+  nr::BoundResource source;
+  D3D12_RESOURCE_STATES source_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 };
 
 struct PipelineResult {
@@ -68,13 +87,20 @@ struct PipelineResult {
   float motion_scale_x = 1.f;  // valid when motion_source == DIRECT: MV.Scale x MotionScale
   float motion_scale_y = 1.f;
   uint64_t token = 0u;  // split chain: a game-list recording's completion token (RecordOnGameList); 0 otherwise
+  bool first_pass_reset = false;  // only set after the Session has issued the first evaluate
+  // Successful separate-source Present only: raw, full-resolution H in both shader-read states.
+  // Consume immediately on the same queue before another pipeline recording; never retain across frames.
+  ID3D12Resource* source_snapshot = nullptr;
+  bool direct_color = false;  // native UAV path omitted the input snapshot
 };
 
 // The size NR works at for one recording.
 struct WorkLayout {
   nr::Size image;   // the output region resampled to this size; empty = the output size (Full)
-  nr::Size canvas;  // NR's network size: `image` plus mirrored padding (pre-SR below the floor); empty = `image`
   color::Upsampling upsampling = color::Upsampling::EDGE_AWARE;  // how NR's change returns to the output size
+  // Foveated edge scaling (2026-10-21): `image` is already the warped grid's size (WorkSize times each axis' gmax), so the shaders only need
+  // the grid to map between them and the output. Identity axes (a default Grid) leave every mapping exactly as it was.
+  nr::foveation::Grid foveation;
 };
 
 // The sizes one recording's set of intermediates is made for, in both pipelines: a set made for other sizes is made again.
@@ -124,19 +150,19 @@ class NrPipeline final : private nr::PassResolver {
   // restarts NR's history for one frame.
   // Split chain: each recording runs `part` of the chain (every recording below takes one).
   PipelineResult RecordPresent(ID3D12GraphicsCommandList* list, const PresentTarget& target, const nr::Controls& controls,
-                               bool reset_hint, const WorkLayout& layout = {}, const ChainPart& part = {});
+                               bool reset_hint, const WorkLayout& layout = {}, const ChainPart& part = {}, ID3D12CommandQueue* queue = nullptr);
   // Any number of times per frame (every evaluate of the main handle): a region copy,
   // encode with the game's exposure, NR with `inputs` (a null inputs.motion.resource binds the
   // all-zero texture), a compute decode into the region, then a UAV barrier on the target. Only
   // compute-legal states. The caller issues its completion token before calling.
   PipelineResult RecordUav(ID3D12GraphicsCommandList* list, const UavTarget& target, const nr::FrameInputs& inputs,
-                           const nr::Controls& controls, const WorkLayout& layout = {}, const ChainPart& part = {});
+                           const nr::Controls& controls, const WorkLayout& layout = {}, const ChainPart& part = {}, DlssFrameHost* host = nullptr);
   // NR on the region of the game's Color (`color.resource`, only read) before DLSS
-  // upscales it. With a canvas in `layout` the image is mirror-padded into it, and the game's motion
-  // vectors are copied into a canvas texture. NR's result is composed into PrivateColor() at the same
+  // upscales it. The image is resampled to `layout`'s work size; foveated motion
+  // vectors are copied into the work grid. NR's result is composed into PrivateColor() at the same
   // region, left in NON_PIXEL_SHADER_RESOURCE for DLSS.
   PipelineResult RecordPreSr(ID3D12GraphicsCommandList* list, const UavTarget& color, const nr::FrameInputs& inputs,
-                             const nr::Controls& controls, const WorkLayout& layout, const ChainPart& part = {});
+                             const nr::Controls& controls, const WorkLayout& layout, const ChainPart& part = {}, DlssFrameHost* host = nullptr);
   // After RecordPreSr applied NR and until the next recording: what DLSS reads as Color. Before upscaling is always pass 1's group: set 0.
   [[nodiscard]] ID3D12Resource* PrivateColor() const { return sets_[0].intermediates.private_color.Get(); }
   // Split chain: the sets of the groups from `first` on, a chain that has fewer, go behind their last use, as a placement switch's set did.
@@ -146,7 +172,10 @@ class NrPipeline final : private nr::PassResolver {
   // frame. False when nothing was recorded.
   // 1.1.6: `flip_y` when DLSS's images are upside down against the back buffer (ReShade's RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN).
   bool RecordMotionCopy(ID3D12GraphicsCommandList* list, const nr::BoundResource& motion, float scale_x, float scale_y, bool flip_y = false,
-                        float offset_x = 0.f, float offset_y = 0.f);
+                        float offset_x = 0.f, float offset_y = 0.f, const std::shared_ptr<nr::Timeline::SubmissionProof>& producer = {});
+  // Samples DLSS's depth subrect into a read-only colour texture on the producer's list.
+  bool RecordDepthCopy(ID3D12GraphicsCommandList* list, const nr::BoundResource& depth, bool inverted,
+                       const std::shared_ptr<nr::Timeline::SubmissionProof>& producer);
   // Frees the intermediates now when the GPU has passed the newest recording that used them (a drain to OFF
   // normally has); otherwise hands them to the timeline, which frees them once it does. Also the look set,
   // the mask copy and the exposure state too.
@@ -163,6 +192,8 @@ class NrPipeline final : private nr::PassResolver {
   // Launchpad. Separate from ReleaseMotionCopies, which also runs every frame of Source = Present with MotionVectors = Launchpad (no DLSS copies
   // wanted), where the converted motion is in use.
   void ReleaseLaunchpadMotion() { RetireLaunchpadMotion(); }
+  // Depth input: the depth copies alone, the same way -- for a caller whose Present group went away without waiting for a drain to OFF.
+  void ReleaseDepthCopies() { RetireDepthCopies(); }
   [[nodiscard]] uint64_t HeldBytes() const;
   // A DLSS Output format RecordUav can write: DescribeUavFormat knows it and the device stores to it.
   [[nodiscard]] bool SupportsUavTarget(DXGI_FORMAT format) const;
@@ -179,11 +210,13 @@ class NrPipeline final : private nr::PassResolver {
   [[nodiscard]] bool KeepFacesSupported() const { return color_.SupportsUavLoads() && color_.FacesReady(); }
 
  private:
+  friend struct uplift::testing::HudGpuTimingProbe;
   using Texture = Microsoft::WRL::ComPtr<ID3D12Resource>;
   // The look stage's surfaces (sources::LookPlan), apart from the main set so that the look never restarts
   // NR's history. Freed like the main set: at once when the GPU is done with them, else at their mark.
   struct LookSurfaces {
     LookPlan plan;
+    nr::Size history_size;
     look::Atlas atlas;
     Texture basis;                          // κ_M, RG16F
     Texture gauss;                          // the pyramid atlas, RGBA16F
@@ -191,8 +224,13 @@ class NrPipeline final : private nr::PassResolver {
     std::array<Texture, 2> history;         // the stabilised levels, ping-pong
     std::array<Texture, 2> detail_history;  // the stabilised fine band, ping-pong
     Texture state;                          // 1x1 RGBA32F: the scene cut
+    // The change field's own histories, ping-pong (change_stabilize_cs.hlsl): at the work image's size; this frame's result is written into
+    // change_history[change_current] itself.
+    std::array<Texture, 2> change_history;
     uint32_t current = 0u;                  // the history this frame writes
     bool history_valid = false;             // the histories hold a previous frame
+    uint32_t change_current = 0u;           // the change history this frame writes
+    bool change_valid = false;              // it holds a previous frame's
     uint64_t bytes = 0u;
     nr::Mark last_use;
   };
@@ -206,7 +244,7 @@ class NrPipeline final : private nr::PassResolver {
     bool copied = false;  // the add-on has copied into it: recordings may bind it
     nr::Mark last_use;
   };
-  // The governor's RGBA32F state, (2^E, E, the last anchor, set), in both shader-read states. 2x1, the second texel Auto's check
+  // RGBA32F state, (final multiplier, independent meter EV, last anchor, set), in both shader-read states. 2x1, the second texel Auto's check
   // (the game's exposure beside the meter's target).
   struct MeterState {
     Texture state;
@@ -230,6 +268,8 @@ class NrPipeline final : private nr::PassResolver {
   static constexpr uint32_t CHECK_SLOTS = 4u;
   struct ExposureCheck {
     Texture readback;  // CHECK_SLOTS placed footprints of 2x1 RGBA32F, READBACK heap, COPY_DEST
+    const std::byte* mapped = nullptr;  // mapped for the readback resource's life
+    std::array<double, CHECK_SLOTS> recorded_seconds = {};
     std::array<nr::Mark, CHECK_SLOTS> marks = {};
     std::array<bool, CHECK_SLOTS> pending = {};
     uint32_t next = 0u;  // the oldest slot, written next
@@ -252,6 +292,8 @@ class NrPipeline final : private nr::PassResolver {
     ID3D12Resource* texture = nullptr;            // the (shaped) change field
     std::optional<color::Upsampling> upsampling;  // unset: direct reads; set: resample the change field
     bool ok = true;                               // false: the change pass could not be recorded
+    bool fused = false;
+    ID3D12Resource* model_input = nullptr;
   };
 
   void ResolvePass(ID3D12GraphicsCommandList* list, uint32_t index, ID3D12Resource* given, ID3D12Resource* returned) override;
@@ -269,10 +311,11 @@ class NrPipeline final : private nr::PassResolver {
   // The meter (and, for Auto's check, the copy of its state into the readback ring) before the encode.
   void RecordMeter(ID3D12GraphicsCommandList* list, uint32_t slot, color::MeterPass pass, const ExposureChoice& exposure);
   void PollExposureChecks();  // reads the samples the GPU has passed into the set's auto_exposure
-  ID3D12Resource* BoundMask(uint32_t slot);  // the mask copy for this recording, or null
+  struct MaskBinding { ID3D12Resource* texture = nullptr; DXGI_FORMAT format = DXGI_FORMAT_R16G16B16A16_FLOAT; };
+  MaskBinding BoundMask(uint32_t slot, ID3D12Resource* shared);
   AfterNr RecordAfterNr(ID3D12GraphicsCommandList* list, uint32_t slot, const color::EncodePass& encode,
                         ID3D12Resource* nr_output, uint32_t passes_run, bool reduced, bool look_ready, color::Upsampling upsampling,
-                        const color::StabilizeMotion& motion, bool reset);
+                        const color::StabilizeMotion& motion, bool reset, std::optional<ChangeStabilizeInput> change_input = std::nullopt);
 
   LookConfig config_;
   // Keep faces: this recording's first pass ran its twin, so the later passes keep only their broad change inside the face mask. Split chain: the
@@ -280,15 +323,19 @@ class NrPipeline final : private nr::PassResolver {
   bool faces_ran_ = false;
   uint32_t faces_first_ = 0u;
   MaskCopy mask_;
-  uint32_t resolve_slot_ = 0u;  // the recording's descriptor slot, for ResolvePass
+  uint32_t resolve_slot_ = 0u;  // the recording's descriptor slot, for per-pass strengths and Keep faces
 
-  // What one recording needs allocated. A different plan reallocates the set.
+  // What one recording needs allocated. Each surface is reused while its own dimensions/format fit.
   struct SetPlan {
     SetSizes sizes;
     DXGI_FORMAT copy_format = DXGI_FORMAT_UNKNOWN;  // the source copy's; UNKNOWN: none (pre-SR reads Color in place)
     uint32_t source_bytes_per_pixel = 0u;
     TargetKind kind = TargetKind::PRESENT;
-    bool canvas_motion = false;                     // pre-SR in a canvas, with motion vectors to copy into it
+    bool canvas_motion = false;                     // motion to remap into a warped work image
+    // The warped work grid the set was made for (nr/foveation.hpp). A grid that moves while the surfaces still fit restarts
+    // the histories instead of reallocating: see EnsureIntermediates.
+    nr::foveation::Grid foveation;
+    bool native_depth = false;  // warped R32F depth
     friend bool operator==(const SetPlan&, const SetPlan&) = default;
   };
   struct Intermediates {
@@ -299,11 +346,12 @@ class NrPipeline final : private nr::PassResolver {
     Texture change;         // required RGBA16F change field at the image size
     Texture canvas_motion;  // the canvas size: only with SetPlan::canvas_motion
     Texture private_color;  // pre-SR only
+    Texture native_depth;  // optional warped R32F depth
     SetPlan plan;
     uint64_t bytes = 0u;    // every texture above, as the budget charges them
-    bool motion_needs_clear = true;
     bool reset_pending = true;  // only a frame that ran NR pays off the owed reset
     color::Encoding encoding = color::Encoding::AUTO;
+    color::Primaries primaries = color::Primaries::AUTO;
     float input_scale = 0.f;
     nr::Mark last_use;  // the newest recording on this set (CommitSlot): the GPU is done with it once complete
   };
@@ -318,26 +366,45 @@ class NrPipeline final : private nr::PassResolver {
     AutoExposure auto_exposure;  // kept for the pipeline's life (a latch never flips back), across disables and setting changes
     ExposureReport exposure_report;
     MotionSource present_motion = MotionSource::NONE;  // the last present's provider
+    PresentChangeHistory present_change_history;
   };
   struct PresentMotionCounters : PresentMotionCounts {
     uint64_t age_max = 0u;
-    uint64_t resets = 0u;
+    uint64_t resets = 0u, input_resets = 0u, provider_resets = 0u;
+    uint64_t gpu_waits = 0u, older_gpu_waits = 0u;
+    uint64_t gpu_wait_failures = 0u;
+    uint64_t slot_redirects = 0u;
+    std::string miss_sample;
     std::chrono::steady_clock::time_point since;
   };
 
-  // Copies indexed by the frame the next present closes. The ring grows from PRESENT_MOTION_MIN_SLOTS to PRESENT_MOTION_SLOTS when a copy is skipped
-  // because its slot is still read. A present without its own copy binds the newest at most PRESENT_MOTION_MAX_AGE frames older
-  // (present_motion_ring.hpp), so the motion source never switches for a missed copy.
+  // Copies tagged with the frame the next present closes. Writes prefer the frame's natural ring slot but can use any retired slot; the ring grows from
+  // PRESENT_MOTION_MIN_SLOTS to PRESENT_MOTION_SLOTS only when no slot is safe to reuse. A present without its own copy binds the newest at most
+  // PRESENT_MOTION_MAX_AGE frames older (present_motion_ring.hpp), so the motion source never switches for a missed copy.
   static constexpr size_t MOTION_COPY_SLOTS = PRESENT_MOTION_SLOTS;  // room for the grown ring
   struct MotionCopies {
     std::array<Texture, MOTION_COPY_SLOTS> textures;
+    std::array<std::shared_ptr<nr::Timeline::SubmissionProof>, MOTION_COPY_SLOTS> producers;
     std::array<uint64_t, MOTION_COPY_SLOTS> frames = {};    // the frame each copy was made for; 0 = none
     size_t slots = PRESENT_MOTION_MIN_SLOTS;                 // the slots in use, starting at PRESENT_MOTION_MIN_SLOTS
-    std::array<nr::Mark, MOTION_COPY_SLOTS> last_use = {};  // the newest recording that wrote or read it
+    std::array<nr::Mark, MOTION_COPY_SLOTS> last_write = {}; // game-list recording that wrote it; keep its replayable resources alive
+    std::array<nr::Mark, MOTION_COPY_SLOTS> last_read = {};  // one-shot Present recording; execution completion is enough for reuse
     nr::Size size;
   };
 
-  // 1.0.1: Launchpad's UPLIFT_MV as NR gets it on the Present path, made by the motion copy (motion_cs.hlsl) in the
+  // Depth for Present: four slots hold the sampled value in R32_FLOAT, with no stencil.
+  struct DepthCopies {
+    std::array<Texture, MOTION_COPY_SLOTS> textures;
+    std::array<std::shared_ptr<nr::Timeline::SubmissionProof>, MOTION_COPY_SLOTS> producers;
+    std::array<uint64_t, MOTION_COPY_SLOTS> frames = {};  // the frame each copy was made for; 0 = none
+    size_t slots = PRESENT_MOTION_MIN_SLOTS;
+    std::array<nr::Mark, MOTION_COPY_SLOTS> last_use = {};
+    nr::Size size;
+    std::array<bool, MOTION_COPY_SLOTS> inverted = {};
+    bool warned_format = false;
+  };
+
+  // 1.0.1 (the Launchpad investigation, F1): Launchpad's UPLIFT_MV as NR gets it on the Present path, made by the motion copy (motion_cs.hlsl) in the
   // recording that binds it: resampled to the work image in its pixels, non-finite vectors dropped and the rest clamped. One texture, rewritten every
   // recording on the same queue, as the canvas motion is.
   struct LaunchpadMotion {
@@ -359,14 +426,25 @@ class NrPipeline final : private nr::PassResolver {
   nr::SkipReason EnsureIntermediates(const SetPlan& plan);  // NONE on success, else OUT_OF_MEMORY
   // `set`'s intermediates only: freed now if the GPU is done with them, else at their mark. The Retire*(StageSet*) free one set's surfaces: the recording's,
   // or any from ReleaseIntermediates and RetireSetsFrom.
+  bool EnsureChange(bool required);
   void RetireSet(StageSet* set);
   void RetireLook(StageSet* set);
   void RetireFaces(StageSet* set);
   void RetireExposure(StageSet* set);
   void RetireExposureCheck(StageSet* set);
   void RetireMotionCopies();   // likewise for the motion copies
+  void RetireDepthCopies();    // and for the depth copies (Depth input)
+  bool MakeDepthCopies(size_t first, size_t end, nr::Size size);
   void RetireLaunchpadMotion();  // likewise for Launchpad's converted motion
   void RetireDlssPresentMotion();  // likewise for Direct3D 11's converted ring vectors
+  // Releases a surface the timeline may still be reading and clears the holder: what the Retire* above do.
+  template <typename Held>
+  void RetireHeld(Held& held) {
+    if (held.texture && !timeline_.IsComplete(held.last_use)) {
+      timeline_.ReleaseAfter(held.last_use, [retired = held.texture] {});
+    }
+    held = {};
+  }
   bool MakeMotionCopies(size_t first, size_t end, nr::Size size);  // motion_copies_.textures[first, end); none kept on a failure
   // Records the motion copy of `motion` (DLSS's raw vectors in the ring slot, the region its rect) into dlss_present_motion_ at
   // the region's size with `scale_x/y` applied, on the committed `slot`. The texture to bind whole at a scale of (1, 1), or none (an unreadable format, a
@@ -378,9 +456,10 @@ class NrPipeline final : private nr::PassResolver {
   // the zero motion, never with the raw vectors.
   nr::BoundResource ConvertLaunchpadMotion(ID3D12GraphicsCommandList* list, uint32_t slot, const nr::BoundResource& motion, float scale_x, float scale_y,
                                            const WorkLayout& work);
+  bool ConvertWorkMotion(ID3D12GraphicsCommandList* list, uint32_t slot, nr::FrameInputs& inputs, const WorkLayout& work, bool flip_y = false);
   void NoteEncoding(color::Encoding encoding, float input_scale);
-  void CommitSlot(uint32_t slot);
-  bool Encode(ID3D12GraphicsCommandList* list, uint32_t slot, color::EncodePass pass);
+  void CommitSlot(uint32_t slot, bool replayable);
+  bool Encode(ID3D12GraphicsCommandList* list, uint32_t slot, color::EncodePass pass, bool needs_zero_motion);
   nr::EvaluateResult Evaluate(ID3D12GraphicsCommandList* list, uint32_t slot, nr::FrameInputs inputs, const nr::Controls& controls,
                               const nr::StageSlice& slice);
 
@@ -388,13 +467,22 @@ class NrPipeline final : private nr::PassResolver {
   nr::Session& session_;
   nr::Timeline& timeline_;
   color::ColorPipeline color_;
+  std::unique_ptr<color::HudGpuTimingD3D12> present_timing_;
+  bool present_timing_tried_ = false;
   std::array<StageSet, STAGE_SETS> sets_;
   StageSet* set_ = &sets_[0];  // the recording's (ChainPart::set)
   std::array<nr::Mark, color::ColorPipeline::RING_SLOTS> slot_marks_ = {};
   uint32_t next_slot_ = 0u;
   uint64_t last_present_frame_ = 0u;
   bool allocation_failure_logged_ = false;
+  // Superior Scaling's fallback rule (PR #237): a degradation the card only names tersely warns once in the
+  // log, then runs degraded quietly -- never a per-frame warning, never a fully silent fallback. WarnOnce
+  // (nr_pipeline.cpp) does the logging; these are its one-shot gates.
+  bool dlss_present_motion_warned_ = false;
+  bool native_input_warned_ = false;
+  bool launchpad_motion_warned_ = false;
   MotionCopies motion_copies_;
+  DepthCopies depth_copies_;
   PresentMotionCounters present_motion_counters_;
   LaunchpadMotion launchpad_motion_;
   DlssPresentMotion dlss_present_motion_;

@@ -237,7 +237,7 @@ void D3D11Bridge::GrowRingForSplit() {
   }
 }
 
-bool D3D11Bridge::Run(ID3D11Resource* back_buffer, ID3D11Resource* motion, const Recorder& record, bool dlss_motion) {
+bool D3D11Bridge::Run(ID3D11Resource* back_buffer, ID3D11Resource* motion, const Recorder& record, bool dlss_motion, uint64_t max_motion_age) {
   if (!latch_.empty() || !color_.shared.d3d12 || back_buffer == nullptr) return false;
   if (!side_->SlotFree()) {
     ++busy_skips_;  // this frame goes without NR rather than waiting
@@ -251,7 +251,7 @@ bool D3D11Bridge::Run(ID3D11Resource* back_buffer, ID3D11Resource* motion, const
     for (size_t index = 0u; index < RING_SLOTS; ++index) {
       frames[index] = (ring_[index].shared.d3d12 ? ring_[index].frame : 0u);
     }
-    if (const sources::PresentMotionPick pick = sources::PickPresentMotion(frames, presents_); pick.slot) {
+    if (const sources::PresentMotionPick pick = sources::PickPresentMotion(frames, presents_, max_motion_age); pick.slot) {
       ring_slot = &ring_[*pick.slot];
     }
   }
@@ -324,6 +324,7 @@ bool D3D11Bridge::Run(ID3D11Resource* back_buffer, ID3D11Resource* motion, const
           .motion_scale_x = (ring_slot_ != nullptr ? ring_slot_->scale_x : 1.f),
           .motion_scale_y = (ring_slot_ != nullptr ? ring_slot_->scale_y : 1.f),
           .motion_region = (ring_slot_ != nullptr ? ring_slot_->region : nr::Rect{}),  // the slot is the vectors' whole size
+          .dlss_motion_age = (ring_slot_ != nullptr ? bridge_.presents_ - ring_slot_->frame : 0u),
       };
       if (targets.mask != nullptr) {
         Transition(list, targets.mask, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);

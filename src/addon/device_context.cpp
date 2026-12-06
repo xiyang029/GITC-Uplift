@@ -5,6 +5,8 @@
 #include <utility>
 
 #include "addon/dred.hpp"
+#include "addon/frame_rate.hpp"
+#include "addon/nvfp4_hook.hpp"
 #include "nr/log.hpp"
 #include "text/nr_messages.hpp"
 
@@ -71,11 +73,7 @@ DeviceContext::~DeviceContext() {
 }
 
 void DeviceContext::SetBlockedReason(std::string reason) {
-  if (reason == blocked_reason_) return;
-  if (!reason.empty()) {
-    nr::Logf(nr::LogLevel::WARN, "NR blocked: {}", reason);
-  }
-  blocked_reason_ = std::move(reason);
+  UpdateBlockedReason(blocked_reason_, std::move(reason));
 }
 
 void DeviceContext::SetDlssUnavailableReason(std::string reason) {
@@ -86,8 +84,14 @@ void DeviceContext::SetDlssUnavailableReason(std::string reason) {
   dlss_unavailable_reason_ = std::move(reason);
 }
 
+void DeviceContext::CloseNativeNrFrame() {
+  (void)native_nr_frame_.Close();
+  native_nr_expected_ = false;
+}
+
 TriggerPoint DeviceContext::BeginFrame(ID3D12CommandQueue* queue, const FrameSettings& settings, const FrameFacts& facts, const TargetInfo& target,
                                        bool marker_expected, std::chrono::steady_clock::time_point now) {
+  const NativeNrFrame completed = native_nr_frame_.Close();
   frame_ready_ = false;
   // Checked every frame, even OFF: a removed device must never be signalled or loaded into, and OFF
   // is exactly the state a Session settles into right after a mid-frame removal. The last
@@ -96,8 +100,15 @@ TriggerPoint DeviceContext::BeginFrame(ID3D12CommandQueue* queue, const FrameSet
     status_.Clear();
     return TriggerPoint::NONE;
   }
+  if (settings_.native_nr_mode != settings.native_nr_mode) {
+    after_dlss_->OweReset();
+    native_nr_feature_serial_.reset();
+    logged_after_dlss_ = false;
+  }
   settings_ = settings;
   facts_ = facts;
+  frame_hudless_ = target.hudless;
+  native_color_space_ = target.color_space;
   if (!settings.session.enabled) {
     present_jitter_.Reset();
   }
@@ -132,13 +143,40 @@ TriggerPoint DeviceContext::BeginFrame(ID3D12CommandQueue* queue, const FrameSet
     logged_after_dlss_ = false;
   }
   NotePlacementChange();
-  // The back buffer as NR at Present sees it: pass 1's output problem there, and whether a later group can run there. Not read
+  // Report the panel's own frame rate once a minute.
+  if (now - last_rate_report_ >= std::chrono::seconds(60)) {
+    last_rate_report_ = now;
+    const framerate::Snapshot rate = framerate::Read();
+    if (rate.real_milli > 0u) {
+      const double real_fps = static_cast<double>(rate.real_milli) / 1000.0;
+      nr::Logf(nr::LogLevel::INFO, "Panel: {:.1f} fps of real frames ({:.2f} ms a frame; this window closed {} ms ago), {:.1f} fps presented in all", real_fps,
+               1000.0 / real_fps, static_cast<double>(rate.age_ms), static_cast<double>(rate.output_milli) / 1000.0);
+    }
+  }
+  // The back buffer as NR at Present sees it: pass 1's output problem there, and (split chain, design 6.1) whether a later group can run there. Not read
   // when nothing could run at Present.
   std::string present_problem;
   std::optional<color::Encoding> present_encoding;
   nr::Size present_size;
   // For a later group only while some pass is stored at another stage, so the default path reads nothing more.
-  const bool present_possible = (placement_.placement == Placement::PRESENT || SplitStored(settings_, facts_.split_capable));
+  const bool native_mode = ui::UsesNativeNrRouting(settings.native_nr_mode);
+  const auto native_target_size = [&]() -> nr::Size {
+    if (!native_mode && !completed.NativeOwns()) return {};
+    if (!target.size.Empty()) return target.size;
+    if (target.resource == nullptr) return {};
+    const auto desc = target.resource->GetDesc();
+    if (desc.Width > UINT32_MAX) return {};
+    return {static_cast<uint32_t>(desc.Width), desc.Height};
+  }();
+  const bool native_size_changed = native_target_size != native_nr_present_size_;
+  native_nr_present_size_ = native_target_size;
+  // A resize invalidates output ownership, but not an enabled native call at this Present.
+  const bool native_reserves = settings.session.enabled
+      && (completed.native_site || (!native_size_changed && completed.NativeOwns()));
+  // Reserve the next route before ordinary DLSS; only fresh native activity can renew it.
+  native_nr_expected_ = native_mode && !native_size_changed && native_reserves;
+  const bool present_pass1 = !native_reserves && placement_.placement == Placement::PRESENT;
+  const bool present_possible = present_pass1 || (!native_reserves && SplitStored(settings_, facts_.split_capable));
   if (present_possible && !target.problem.empty()) {
     present_problem = std::string(target.problem);  // the D3D11 bridge cannot hand this back buffer to NR
   } else if (present_possible && (target.resource != nullptr || target.format != DXGI_FORMAT_UNKNOWN)) {
@@ -159,9 +197,9 @@ TriggerPoint DeviceContext::BeginFrame(ID3D12CommandQueue* queue, const FrameSet
     }
   }
   present_cannot_ = (!present_problem.empty() ? present_problem : (present_encoding ? std::string() : std::string("the back buffer cannot reach NR")));
-  UpdateChain();
-  const bool dlss_placement =
-      (placement_.placement == Placement::AFTER_DLSS || placement_.placement == Placement::BEFORE_UPSCALING);
+  // If settings changed after the evaluate, still preserve the ownership of the image about to be presented.
+  UpdateChain(native_reserves ? std::optional(Placement::AFTER_DLSS) : std::nullopt);
+  const bool dlss_placement = !present_pass1 && (native_reserves || IsDlssStage(placement_.placement));
   if (!dlss_placement && !ran_since_present_) {
     // The Present path reports each frame afresh; the DLSS paths keep their last evaluate's result. 1.2.4: so does a Present-path Run that came
     // before this present (effects rendered mid-frame by another add-on), or the card would read "Waiting for a frame" while NR runs.
@@ -181,13 +219,14 @@ TriggerPoint DeviceContext::BeginFrame(ID3D12CommandQueue* queue, const FrameSet
   if (!present_group || !settings.launchpad_motion) {
     present_source_->Pipeline().ReleaseLaunchpadMotion();
   }
+  // 2026-11-05 (Depth input): the depth copies go the same way once a later group at Present cannot bind them.
 
   std::string message;
   encoding_.reset();
   if (!dlss_placement) {
     frame_size_ = {};
   }
-  if (placement_.placement == Placement::PRESENT) {
+  if (present_pass1) {
     message = std::move(present_problem);
     encoding_ = present_encoding;
     frame_size_ = present_size;
@@ -199,14 +238,55 @@ TriggerPoint DeviceContext::BeginFrame(ID3D12CommandQueue* queue, const FrameSet
     output_message_ = std::move(message);
   }
 
-  if (present_group && present_encoding) {
+  // present_layout_ is what the Present placement records at, so it follows the present target's size in
+  // every placement, not only while Present is the one running: the other placement's NR leaves it stale,
+  // and Present then records a 2560x1440 target through a layout still shaped for the 2074x950 render
+  // size (the old Resolve kept a non-empty canvas whatever the target was). That is what the diagnostic
+  // line read as "layout canvas 2074x950, target 2560x1440, resolved canvas 2074x950" forever.
+  if (!present_size.Empty()) {
     present_layout_ = SettleLayout(present_size, Stage::PRESENT, now);  // before UpdateSession, so its Tick sees the size
   }
 
+  if (!present_group || PresentFoveated()) present_source_->Pipeline().ReleaseDepthCopies();
+
+  if (!bridged_) {
+    const bool extent_changed = present_dlss_producer_.SetExtent(present_group && settings.session.enabled ? present_size : nr::Size{});
+    const auto producer = present_dlss_producer_.Finish(timeline_->CurrentFrame());
+    if (extent_changed || producer.changed) {
+      // Copies from a different viewport/source are not a safe one-frame fallback.
+      present_source_->Pipeline().ReleaseMotionCopies();
+      present_source_->Pipeline().ReleaseDepthCopies();
+      present_jitter_.Reset();
+      present_reset_owed_ = true;
+    }
+    present_reset_owed_ |= producer.game_reset;
+    auto& trace = present_capture_trace_;
+    trace.ambiguous += producer.ambiguous;
+    trace.source_changes += producer.changed;
+    trace.game_resets += producer.game_reset;
+    if (trace.since != std::chrono::steady_clock::time_point{} && now - trace.since >= std::chrono::seconds(5)) {
+      const auto& d = trace.decisions;
+      nr::Logf(nr::LogLevel::TRACE,
+               "Direct3D 12: Present DLSS producer: selected serial {}; capture eligible {}, duplicate {}, unselected {}, non-full-frame {}, no inputs {}; ambiguous frames {}, source resets {}, game resets {}{}{}",
+               present_dlss_producer_.Serial(), d[3], d[2], d[1], d[0], d[4], trace.ambiguous, trace.source_changes, trace.game_resets,
+               trace.sample.empty() ? "" : "; candidate sample: ", trace.sample);
+      trace = {};
+    }
+  }
+
   ApplySessionOptions(*session_, settings, chain_, settings_generation_);
+  // The four-bit models replace the runtime's Model A launches on this D3D12 path. Configuring the
+  // kernels is idempotent while the choice is unchanged; asking for none leaves the runtime alone.
+  {
+    bool wants_nvfp4 = settings.session.presets[0] >= 4u;
+    for (uint32_t pass = 1u; pass < settings.session.pass_count && !wants_nvfp4; ++pass) {
+      wants_nvfp4 = settings.session.presets[pass] >= 4u;
+    }
+    RequestNvfp4(wants_nvfp4);
+  }
   UpdateSession(now);
 
-  if (present_group && present_encoding) {
+  if (!native_reserves && present_group && present_encoding) {
     const float diffuse_white_nits = (settings.diffuse_white_nits > 0.f ? settings.diffuse_white_nits
                                                                       : color::DefaultDiffuseWhiteNits(*present_encoding));
     if (*present_group == 0u) {
@@ -216,20 +296,54 @@ TriggerPoint DeviceContext::BeginFrame(ID3D12CommandQueue* queue, const FrameSet
         .resource = target.resource,
         .encoding = *present_encoding,
         .diffuse_white_nits = diffuse_white_nits,
-        .transfer_strength = settings.transfer_strength,
-        .color_strength = settings.color_strength,
+        .transfer_strength = settings.look.transfer_strength,
+        .color_strength = settings.look.color_strength,
+        .source = target.source,
+        .source_state = target.source_state,
+        .hud_composer = target.hud_composer,
     };
     // A described target (the D3D11 bridge before its shared copy exists) has nothing to record on yet.
     frame_ready_ = (session_->State() == nr::SessionState::ACTIVE && target.resource != nullptr);
+    if (session_->State() == nr::SessionState::ACTIVE && !nr::MeetsNrFloor(present_size)) {
+      StageState& stage = stages_[static_cast<size_t>(Stage::PRESENT)];
+      stage.nr_applied = false;
+      stage.passes_run = 0u;
+      stage.skip_reason = nr::SkipReason::FRAME_TOO_SMALL;
+      stage.motion_source = sources::MotionSource::NONE;
+      present_reset_owed_ = true;
+      frame_ready_ = false;  // the helper's FRAME reply prevents the bridge's copies and RUN too
+      if (*present_group == 0u) status_.NoteSkip(nr::SkipReason::FRAME_TOO_SMALL, RecordingStatus::Reset::ALL);
+    }
+  }
+  // N belongs to the composer's current Present scope. Never defer NR into ReShade's effects/technique,
+  // whose host targets the real back buffer after the composer has already closed N.
+  // A native reservation consumes this frame even when no NR call completed; never retry it at Present.
+  if (native_reserves) {
+    (void)trigger_.OnPresent(false, false, false);
+    return TriggerPoint::NONE;
   }
   return trigger_.OnPresent(marker_expected, facts.effects_on, facts.marker_rendered_early);
 }
 
+nr::SkipReason DeviceContext::PresentWorkSkip() const {
+  const auto group = GroupAt(chain_, Stage::PRESENT);
+  if (!group) return nr::SkipReason::INACTIVE;
+  if (!session_->SliceRuns(slices_[*group])) return nr::SkipReason::BUDGET;
+  // The face debug overlay can draw even on a zero-intensity slice.
+  if (!settings_.look.keep_faces.show_mask && !session_->SliceHasIntensity(slices_[*group], controls_, settings_.look.later_controls)) {
+    return nr::SkipReason::INTENSITY_ZERO;
+  }
+  return nr::SkipReason::NONE;
+}
+
 sources::PresentResult DeviceContext::Run(FrameHost* host, D3D12_RESOURCE_STATES entry_state, TriggerPoint point,
                                           ID3D12Resource* motion, bool motion_is_dlss, float dlss_scale_x, float dlss_scale_y,
-                                          nr::Rect dlss_motion_region) {
+                                          nr::Rect dlss_motion_region, uint64_t dlss_motion_age, ID3D12Resource* shared_mask) {
   if (point == TriggerPoint::NONE || !frame_ready_) return {};
   frame_ready_ = false;
+  // An ordinary effects trigger may have been armed before a native handle appeared. Respect
+  // a native reservation acquired since BeginFrame too, without consuming the next Present's state here.
+  if (NativeNrReservesFrame()) return {};
   ran_since_present_ = true;
   // Split chain: the Present group is pass 1's (group 0, the single chain of before) or a later one, whose result only Status's groups report.
   const uint32_t group = GroupAt(chain_, Stage::PRESENT).value_or(0u);
@@ -250,8 +364,11 @@ sources::PresentResult DeviceContext::Run(FrameHost* host, D3D12_RESOURCE_STATES
   // The detector's evidence of frame generation: NGX's live features and the present cadence.
   const bool frame_generation_on = frame_generation_.ObservedState().active;
   if (FrameGenerationSkipsPresent(frame_generation_on, facts_.fg_present_path)) return skip(nr::SkipReason::FRAME_GENERATION_ON);
-  // Split chain: a later group the budget cut to no pass (or the Defaults view hides) skips before its source copy and encode.
-  if (group > 0u && !session_->SliceRuns(slices_[group])) return skip(SliceSkipReason(settings_, slices_[group]));
+  // Split chain: a later group the budget cut to no pass skips before its source copy and encode.
+  if (const auto reason = PresentWorkSkip(); reason != nr::SkipReason::NONE) {
+    present_reset_owed_ = true;
+    return skip(reason);
+  }
   // Default: keep distinct queues apart until UpdateChain remaps Present. The experimental opt-in uses the game's existing image handoff; it adds no wait.
   if (group > 0u && !facts_.game_facing_present && !settings_.allow_cross_queue_passes && !timeline_->StageWorkDone(dlss_stage_token_, present_queue_)) {
     return skip(nr::SkipReason::WAITING_EARLIER_STAGES);
@@ -259,8 +376,11 @@ sources::PresentResult DeviceContext::Run(FrameHost* host, D3D12_RESOURCE_STATES
   host->FlushPending();
   ApplyLookConfig(last_present_.value_or(std::chrono::steady_clock::now()), group);
   host->TargetBarrier(entry_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-  frame_target_.dlss_motion = {.resource = (motion_is_dlss && settings_.motion_vectors ? motion : nullptr),
-                                .rect = (motion_is_dlss ? dlss_motion_region : nr::Rect{})};
+  // Turning the motion-vector source off nulls the resource on this very frame, so the rect has to go
+  // with it: a rect and no resource is not "no vectors", it is a rectangle pointing at nothing.
+  const bool dlss_motion_available = (motion_is_dlss && settings_.motion_vectors && motion != nullptr);
+  frame_target_.dlss_motion = {.resource = (dlss_motion_available ? motion : nullptr),
+                               .rect = (dlss_motion_available ? dlss_motion_region : nr::Rect{})};
   frame_target_.launchpad_motion = {.resource = (!motion_is_dlss && settings_.launchpad_motion ? motion : nullptr)};
   if (point == TriggerPoint::EARLY_MARKER) {
     frame_target_.launchpad_motion.rect = {.width = facts_.early_motion_extent.width, .height = facts_.early_motion_extent.height};
@@ -272,11 +392,17 @@ sources::PresentResult DeviceContext::Run(FrameHost* host, D3D12_RESOURCE_STATES
   frame_target_.dlss_motion_scale_y = (motion_is_dlss ? dlss_scale_y : 1.f);
   frame_target_.dlss_motion_raw = (motion_is_dlss && dlss_stages_);  // the motion copy filters them, as every other Present source
   frame_target_.dlss_motion_flip = (frame_target_.dlss_motion_raw && facts_.dlss_motion_upside_down);  // 1.1.6 (Vulkan's copies are flipped by theirs)
+  frame_target_.dlss_motion_age = dlss_motion_age;
+  frame_target_.motion_enabled = settings_.motion_vectors || settings_.launchpad_motion;
+  frame_target_.shared_mask = shared_mask;
+  if (frame_hudless_ != present_hudless_) OwePresentReset();
   const sources::PresentResult result = present_source_->Record(host->NativeList(), frame_target_, controls_, present_reset_owed_, present_layout_,
-                                                                {.slice = slices_[group], .set = group});
+                                                                {.slice = slices_[group], .set = group}, present_queue_);
   host->TargetBarrier(D3D12_RESOURCE_STATE_COPY_SOURCE, entry_state);
+  if (result.recorded && group == 0u) last_present_work_ = timeline_->MarkNow();
   if (result.nr_applied) {
     present_reset_owed_ = false;
+    present_hudless_ = frame_hudless_;
   }
   NoteResult(Stage::PRESENT, group, result);
   if (result.nr_applied) {
@@ -341,7 +467,9 @@ bool DeviceContext::NoteMainEvaluate(const ngx_hooks::DlssFrame& frame, std::chr
     // A placement change decided here needs the same bookkeeping BeginFrame gives
     // it, or the log stays silent and the work size keeps the old placement's until the next present.
     NotePlacementChange();
-    UpdateChain();  // split chain: the chain follows pass 1's placement, with the latest present's back buffer
+    if (!NativeNrReservesFrame()) {
+      UpdateChain();  // split chain follows pass 1's placement, with the latest present's back buffer
+    }
     // The same release BeginFrame gives a placement change, so the Present motion
     // copies do not linger past starvation switching Auto away from Present (or MotionVectors off).
     const bool present_group = GroupAt(chain_, Stage::PRESENT).has_value();
@@ -352,6 +480,7 @@ bool DeviceContext::NoteMainEvaluate(const ngx_hooks::DlssFrame& frame, std::chr
     if (!present_group || !settings_.launchpad_motion) {
       present_source_->Pipeline().ReleaseLaunchpadMotion();
     }
+    if (!present_group || PresentFoveated()) present_source_->Pipeline().ReleaseDepthCopies();
     UpdateSession(now);
   }
   return true;
@@ -362,10 +491,81 @@ void DeviceContext::NoteDlssFeature(uint64_t serial) {
   if (dlss_feature_serial_ != 0u) {
     pre_sr_->OweReset();
     after_dlss_->OweReset();
-    present_reset_owed_ = true;
+    // Native Present has its own full-frame producer; DLSS subviews can rotate
+    // between evaluations without changing the image Present actually consumes.
+    if (bridged_) present_reset_owed_ = true;
     before_reset_.reset();
   }
   dlss_feature_serial_ = serial;
+}
+
+bool DeviceContext::IsNativeNrPresentCandidate(const ngx_hooks::DlssFrame& frame) const {
+  const auto& r = frame.output_region;
+  if (frame.output == nullptr || native_nr_present_size_.Empty() || nr::Size{r.width, r.height} != native_nr_present_size_) return false;
+  const auto desc = frame.output->GetDesc();
+  return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1u && desc.SampleDesc.Count == 1u
+      && uint64_t{r.x} + r.width <= desc.Width && uint64_t{r.y} + r.height <= desc.Height;
+}
+
+void DeviceContext::MarkNativeNrPassthrough(const ngx_hooks::DlssFrame& frame) {
+  if (ngx_hooks::NativeNrEnabled(frame) && IsNativeNrPresentCandidate(frame)) native_nr_frame_.MarkGameOutput(frame.output);
+}
+
+bool DeviceContext::NativeNrReservesFrame() const {
+  return native_nr_expected_ || native_nr_frame_.ReservesGameListRoute();
+}
+
+bool DeviceContext::PrepareOrdinaryNr() {
+  if (NativeNrReservesFrame()) return false;
+  // Input capture for Source = Present does not run an ordinary NR chain. Keep native history
+  // intact until an ordinary DLSS stage runs, or BeginFrame selects ordinary Present.
+  if (exclusive_chain_ && IsDlssStage(placement_.placement)) UpdateChain();
+  return true;
+}
+
+sources::PipelineResult DeviceContext::OnNativeNrEvaluate(const ngx_hooks::DlssFrame& frame, sources::DlssFrameHost& host,
+                                                          std::chrono::steady_clock::time_point now, ui::NativeNrMode mode) {
+  if (!ngx_hooks::NativeNrEnabled(frame) || !IsNativeNrPresentCandidate(frame)) return {.reason = nr::SkipReason::INACTIVE};
+  if (mode == ui::NativeNrMode::REPLACE) NoteNativeNrSite();
+  if (!native_nr_frame_.CanApplyNative(frame.output)) return {.reason = nr::SkipReason::INACTIVE};
+  const bool replacing_native = mode == ui::NativeNrMode::REPLACE;
+  const bool route_enabled = ui::UsesNativeNrRouting(mode) && settings_.native_nr_mode == mode;
+  if (!settings_.session.enabled || !route_enabled || !dlss_unavailable_reason_.empty() || core_hold_.Held()
+      || session_->State() != nr::SessionState::ACTIVE) return {.reason = nr::SkipReason::NR_OFF};
+  if (torn_down_ || device_lost_ || NoteDeviceRemoved(now)) return {.reason = nr::SkipReason::DEVICE_REMOVED};
+  // Present and native NR reuse set 0. The game's list may run on a different queue;
+  // keep the original native call until the preceding Present recording has finished.
+  if (!timeline_->IsExecutionComplete(last_present_work_)) return {.reason = nr::SkipReason::WAITING_EARLIER_STAGES};
+  last_present_work_ = {};
+  if (native_nr_feature_serial_ != frame.serial) {
+    native_nr_feature_serial_ = frame.serial;
+    after_dlss_->OweReset();
+  }
+  // Install the actual full-chain slice before settling its size or recording. This keeps the
+  // Session's stage, history resets and pass accounting aligned with this path after an ordinary Present.
+  UpdateChain(Placement::AFTER_DLSS);
+  frame_size_ = {frame.output_region.width, frame.output_region.height};
+  const sources::WorkLayout layout = SettleLayout(frame_size_, Stage::AFTER_DLSS, now);
+  ApplyLookConfig(now, 0u);
+  sources::AfterDlssConfig config = DlssConfig(layout, 0u);
+  // Only Color/Depth/Motion come from this native call. AUTO follows Uplift's
+  // output colour-space policy, never the native create flags or exposure.
+  const auto encoding = color::ResolveEncoding(config.encoding, native_color_space_, frame.color ? frame.color->GetDesc().Format : DXGI_FORMAT_UNKNOWN);
+  if (!encoding) return {.reason = nr::SkipReason::UNSUPPORTED_FORMAT};
+  config.encoding = *encoding;
+  const sources::PipelineResult result = after_dlss_->Run(host, frame, false, config);
+  ran_since_present_ = true;  // Preserve this evaluate's result (including a skip) until the overlay reads it at Present.
+  NoteResult(Stage::AFTER_DLSS, 0u, result);
+  if (result.recorded) {
+    last_game_list_recording_ = now;
+    last_dlss_token_ = result.token;
+  }
+  if (result.nr_applied && !logged_after_dlss_) {
+    logged_after_dlss_ = true;
+    nr::Log(nr::LogLevel::INFO, (replacing_native ? "NR trigger: replaced native DLSS-NR" : "NR trigger: after native DLSS-NR"));
+  }
+  if (result.nr_applied) native_nr_frame_.native_applied = true;
+  return result;
 }
 
 sources::PipelineResult DeviceContext::OnDlssEvaluate(const ngx_hooks::DlssFrame& frame, sources::DlssFrameHost& host,
@@ -376,38 +576,84 @@ sources::PipelineResult DeviceContext::OnDlssEvaluate(const ngx_hooks::DlssFrame
   }
   NoteDlssFeature(frame.serial);
   const std::optional<bool> before_reset = std::exchange(before_reset_, std::nullopt);  // this evaluate's, from BeforeDlssEvaluate
-  const ngx_hooks::MotionJitterOffset jitter = present_jitter_.Update(frame);
+  if (!PrepareOrdinaryNr()) return {.reason = nr::SkipReason::NONE};
+  sources::DlssRecordingBatch recording_host(host, settings_.restore);
   // Copy the game's motion vectors on its list for the present that closes this frame: with Source = Present, and (split
   // chain) for a later group at Present.
-  const auto copy_motion = [&]() -> sources::PipelineResult {
-    ID3D12GraphicsCommandList* const list = host.NativeList();
-    if (!settings_.motion_vectors || frame.motion_vectors == nullptr || session_->State() != nr::SessionState::ACTIVE || list == nullptr
-        || !host.StateKnown() || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+  const auto copy_present_inputs = [&]() -> sources::PipelineResult {
+    ID3D12GraphicsCommandList* const list = recording_host.NativeList();
+    sources::PresentDlssProducer::Inputs wanted{.motion = settings_.motion_vectors && frame.motion_vectors != nullptr,
+                                                .depth = !PresentFoveated() && frame.depth != nullptr};
+    if (PresentWorkSkip() != nr::SkipReason::NONE || session_->State() != nr::SessionState::ACTIVE) {
       return {.reason = nr::SkipReason::NOT_AFTER_DLSS};
     }
-    const sources::PipelineResult copied = sources::RecordOnGameList(host, *timeline_, settings_.restore, [&] {
-      return sources::PipelineResult{
-          .recorded = present_source_->Pipeline().RecordMotionCopy(list, {.resource = frame.motion_vectors, .rect = frame.motion_region},
-                                                                   frame.mv_scale_x * settings_.motion_scale_x,
-                                                                   frame.mv_scale_y * settings_.motion_scale_y, facts_.dlss_motion_upside_down,
-                                                                   jitter.x * static_cast<float>(frame.motion_region.width) * settings_.motion_scale_x,
-                                                                   jitter.y * static_cast<float>(frame.motion_region.height) * settings_.motion_scale_y),
-      };
-    });
-    if (copied.recorded) {
-      last_game_list_recording_ = now;
+    if (!bridged_) {
+      const nr::Rect region = frame.output_region;  // unknown active coverage is not evidence of a full-frame output
+      nr::Size output;
+      const nr::Size extent = present_dlss_producer_.Extent();
+      if (frame.output != nullptr && region.x == 0u && region.y == 0u && nr::Size{region.width, region.height} == extent) {
+        const auto desc = frame.output->GetDesc();
+        if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.Width <= UINT32_MAX
+            && desc.DepthOrArraySize == 1u && desc.SampleDesc.Count == 1u) {
+          output = {static_cast<uint32_t>(desc.Width), desc.Height};
+        }
+      }
+      const uint64_t present_frame = timeline_->CurrentFrame() + 1u;
+      using Capture = sources::PresentDlssProducer::Capture;
+      const auto decision = present_dlss_producer_.Observe(present_frame, frame.serial, reinterpret_cast<uintptr_t>(frame.output),
+                                                          sources::CoversPresent(region, output, extent), frame.reset, wanted);
+      if (nr::IsLogEnabled(nr::LogLevel::TRACE)) {
+        auto& trace = present_capture_trace_;
+        if (trace.since == std::chrono::steady_clock::time_point{}) trace.since = now;
+        ++trace.decisions[static_cast<size_t>(decision)];
+        if ((decision == Capture::NOT_FULL_FRAME || decision == Capture::UNSELECTED) && trace.sample.empty()) {
+          trace.sample = std::format("frame={} serial={} output={} region={},{} {}x{} present={}x{} reason={}",
+              present_frame, frame.serial, static_cast<const void*>(frame.output), region.x, region.y, region.width, region.height,
+              extent.width, extent.height, decision == Capture::NOT_FULL_FRAME ? "non-full-frame" : "unselected");
+        }
+      }
+      if (decision != Capture::RECORD) return {.reason = nr::SkipReason::NOT_AFTER_DLSS};
     }
+    if (!bridged_) wanted = present_dlss_producer_.Pending(wanted);
+    if ((!wanted.motion && !wanted.depth) || list == nullptr || !recording_host.StateKnown() || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+      return {.reason = nr::SkipReason::NOT_AFTER_DLSS};
+    }
+    ngx_hooks::MotionJitterOffset jitter;
+    if (wanted.motion) {
+      const uint64_t frame_number = timeline_->CurrentFrame() + 1u;
+      if (bridged_) {
+        jitter = present_jitter_.Update(frame);
+      } else {
+        if (present_jitter_frame_ != frame_number) {
+          if (present_jitter_frame_ + 1u != frame_number) present_jitter_.Reset();
+          present_jitter_offset_ = present_jitter_.Update(frame);
+          present_jitter_frame_ = frame_number;
+        }
+        jitter = present_jitter_offset_;
+      }
+    }
+    sources::PresentDlssProducer::Inputs copied_inputs;
+    const sources::PipelineResult copied = sources::RecordOnGameList(recording_host, *timeline_, settings_.restore, [&](uint64_t token) {
+      auto producer = timeline_->TrackSubmission(token);
+      auto& pipeline = present_source_->Pipeline();
+      copied_inputs.depth = wanted.depth && pipeline.RecordDepthCopy(list, {.resource = frame.depth, .rect = frame.depth_region},
+          settings_.depth_inverted.value_or(frame.snapshot.DepthInverted()), producer);
+      copied_inputs.motion = wanted.motion && pipeline.RecordMotionCopy(list, {.resource = frame.motion_vectors, .rect = frame.motion_region},
+          frame.mv_scale_x * settings_.motion_scale_x, frame.mv_scale_y * settings_.motion_scale_y, facts_.dlss_motion_upside_down,
+          jitter.x * static_cast<float>(frame.motion_region.width) * settings_.motion_scale_x,
+          jitter.y * static_cast<float>(frame.motion_region.height) * settings_.motion_scale_y, producer);
+      return sources::PipelineResult{.recorded = copied_inputs.depth || copied_inputs.motion};
+    });
+    // A duplicate can supply a missing guide without overwriting the other, already recorded guide.
+    if (!bridged_) present_dlss_producer_.Captured(copied_inputs);
+    if (copied.recorded) last_game_list_recording_ = now;
     return copied;
   };
   if (placement_.placement == Placement::PRESENT) {
     if (settings_.source != ui::PlacementSource::PRESENT) return {.reason = nr::SkipReason::NOT_AFTER_DLSS};
-    return copy_motion();
+    return copy_present_inputs();
   }
-  // Pass 1 runs inside the game's frame here, so a Present group can only be a later one.
-  sources::PipelineResult motion_copy = {.reason = nr::SkipReason::NOT_AFTER_DLSS};
-  if (const std::optional<uint32_t> present = GroupAt(chain_, Stage::PRESENT); present && session_->SliceRuns(slices_[*present])) {
-    motion_copy = copy_motion();  // only for a Present group that runs
-  }
+  const sources::PipelineResult motion_copy = copy_present_inputs();
   const std::optional<uint32_t> group = GroupAt(chain_, Stage::AFTER_DLSS);
   if (!group || dlss_idle_) {
     descriptors_busy_since_.reset();
@@ -427,27 +673,23 @@ sources::PipelineResult DeviceContext::OnDlssEvaluate(const ngx_hooks::DlssFrame
     return {.reason = nr::SkipReason::NR_OFF};
   }
   if (*group > 0u && !session_->SliceRuns(slices_[*group])) {
-    // Split chain: a later group the budget cut to no pass (or the Defaults view hides) skips before its source copy; its next recording starts afresh.
+    // Split chain: a later group the budget cut to no pass skips before its source copy; its next recording starts afresh.
     after_dlss_->OweReset();
     stages_[static_cast<size_t>(Stage::AFTER_DLSS)].nr_applied = false;
-    stages_[static_cast<size_t>(Stage::AFTER_DLSS)].skip_reason = SliceSkipReason(settings_, slices_[*group]);
-    return {.reason = SliceSkipReason(settings_, slices_[*group])};
+    stages_[static_cast<size_t>(Stage::AFTER_DLSS)].skip_reason = nr::SkipReason::BUDGET;
+    return {.reason = stages_[static_cast<size_t>(Stage::AFTER_DLSS)].skip_reason};
   }
-  return RecordAfterDlss(frame, host, layout, now, *group, before_reset);
+  return RecordAfterDlss(frame, recording_host, layout, now, *group, before_reset);
 }
 
 sources::PipelineResult DeviceContext::RecordAfterDlss(const ngx_hooks::DlssFrame& frame, sources::DlssFrameHost& host,
                                                        const sources::WorkLayout& layout, std::chrono::steady_clock::time_point now, uint32_t group,
                                                        std::optional<bool> before_reset) {
   ApplyLookConfig(now, group);
-  // The game's reset, filtered once per evaluate: behind a Before upscaling group, the answer that group's recording got.
-  bool reset = false;
-  if (before_reset) {
-    reset = *before_reset;
-  } else {
-    reset = reset_merger_.Filter(frame.reset, now);
-  }
+  // The game's reset, filtered once per evaluate: behind a Before upscaling group, use the answer that group received.
+  const bool reset = before_reset ? *before_reset : reset_merger_.Filter(frame.reset, now);
   const sources::PipelineResult result = after_dlss_->Run(host, frame, reset, DlssConfig(layout, group));
+  if (result.nr_applied) native_nr_frame_.ordinary_dlss_applied = true;
   if (result.recorded) {
     last_game_list_recording_ = now;
     last_dlss_token_ = result.token;  // marked if the chain splits before its work is done
@@ -516,7 +758,15 @@ void DeviceContext::ApplyLookConfig(std::chrono::steady_clock::time_point now, u
   present_source_->Pipeline().SetLookConfig(GroupLookConfig(settings_, chain_, group, shaped, frame_seconds));
 }
 
-void DeviceContext::UpdateChain() {
+void DeviceContext::UpdateChain(std::optional<Placement> exclusive) {
+  if (exclusive != exclusive_chain_) {
+    // Even when the stage stays the same, native and ordinary recordings see different signals.
+    pre_sr_->OweReset();
+    after_dlss_->OweReset();
+    present_reset_owed_ = true;
+    logged_after_dlss_ = false;
+    exclusive_chain_ = exclusive;
+  }
   // Why each stage cannot run now.
   const std::string_view dlss_cause = DlssCause(dlss_unavailable_reason_, dlss_seen_, DlssStagesOff(dlss_off_.Off(), core_hold_.Held()));
   ChainFacts facts = {
@@ -555,7 +805,8 @@ void DeviceContext::UpdateChain() {
     present_cause = (frame_generation_on ? FRAME_GEN_QUEUE_REASON : OTHER_QUEUE_REASON);
   }
   facts.cannot[static_cast<size_t>(Stage::PRESENT)] = LaterPresentCause(facts_.fg_present_path, present_cause);
-  ChainPlan chain = DecideChain(facts);
+  // The native path runs one full group, never a stored split.
+  ChainPlan chain = exclusive ? DecideChain({.pass1 = *exclusive, .passes = settings_.session.pass_count}) : DecideChain(facts);
 
   LogChainChange(chain, chain_);
   const std::array<bool, STAGE_COUNT> reset = StagesToReset(chain, chain_);
@@ -590,31 +841,43 @@ void DeviceContext::NotePlacementChange() {
   if (const std::optional<Stage> stage = PlacementStage(placement_.placement)) {
     stages_[static_cast<size_t>(*stage)].settle.Reset();
   }
+  // Every switch retires a whole surface set (tens of MB) and rebuilds another. Retired sets cannot go
+  // until the GPU passes their timing marks, so a row clicked ten times in a row queues ten sets that are
+  // still on the queue and runs the device out of memory -- reading as a device removal, not as an
+  // allocation failure, and only past about ten switches. Waiting here lets each switch's retirement
+  // actually complete before the next one queues another; at ~100 fps the queue drains within a frame or
+  // two, so the wait is a few milliseconds, and it only runs when the placement really changed.
+  if (present_source_ != nullptr) {
+    if (timeline_ != nullptr) {
+      const std::string_view late = timeline_->WaitIdle(std::chrono::milliseconds(250));
+      if (!late.empty()) {
+        nr::Logf(nr::LogLevel::WARN,
+                 "NR: the GPU did not go idle within 250 ms of a placement switch ({}); this switch's surfaces are left to "
+                 "their marks",
+                 late);
+      }
+    }
+    present_source_->Pipeline().RetireSetsFrom(0u);
+  }
 }
 
 sources::WorkLayout DeviceContext::SettleLayout(nr::Size output, Stage stage, std::chrono::steady_clock::time_point now) {
-  // Split chain: pass 1's group works at Setup's Resolution; a later group at its stage's own (Before upscaling is always pass 1's).
   const bool pass1 = Pass1Group(chain_, stage);
-  const LayoutTarget target = StageLayoutTarget(settings_, output, stage, pass1, main_snapshot_, dlss_off_.Off());
   StageState& state = stages_[static_cast<size_t>(stage)];
-  const nr::Size image = state.settle.Update(sources::WorkSize(target.width, target.height, output), now, target.slider_held);
-  const nr::Size canvas = StageCanvas(image, stage);
+  const nr::foveation::Plan plan = SettleStagePlan(settings_, output, stage, pass1, main_snapshot_, dlss_off_.Off(), state.settle, now);
+  const nr::Size image = {plan.width, plan.height};
   state.work = image;
-  state.canvas = canvas;
-  if (pass1) {
-    work_size_ = image;
-    canvas_size_ = canvas;
-  }
-  session_->NoteFrameSize(static_cast<uint8_t>(stage), canvas);
-  return {.image = image, .canvas = canvas, .upsampling = settings_.upsampling};
+  if (pass1) work_size_ = image;
+  session_->NoteFrameSize(static_cast<uint8_t>(stage), StageCanvas(image, stage));
+  return {.image = image, .upsampling = settings_.upsampling, .foveation = plan.grid};
 }
 
 sources::AfterDlssConfig DeviceContext::DlssConfig(const sources::WorkLayout& layout, uint32_t group) const {
   return {
       .encoding = settings_.encoding,
       .diffuse_white_nits = settings_.diffuse_white_nits,
-      .transfer_strength = settings_.transfer_strength,
-      .color_strength = settings_.color_strength,
+      .transfer_strength = settings_.look.transfer_strength,
+      .color_strength = settings_.look.color_strength,
       .motion_vectors = facts_.motion_at_dlss_stage.value_or(settings_.motion_vectors),
       .motion_scale_x = settings_.motion_scale_x,
       .motion_scale_y = settings_.motion_scale_y,
@@ -630,6 +893,7 @@ sources::AfterDlssConfig DeviceContext::DlssConfig(const sources::WorkLayout& la
 ID3D12Resource* DeviceContext::BeforeDlssEvaluate(const ngx_hooks::DlssFrame& frame, sources::DlssFrameHost& host,
                                                   std::chrono::steady_clock::time_point now) {
   if (torn_down_ || device_lost_ || NoteDeviceRemoved(now)) return nullptr;
+  if (!PrepareOrdinaryNr()) return nullptr;
   NoteDlssFeature(frame.serial);
   if (placement_.placement != Placement::BEFORE_UPSCALING || dlss_idle_) return nullptr;
   frame_size_ = {frame.color_region.width, frame.color_region.height};
@@ -647,6 +911,7 @@ sources::PipelineResult DeviceContext::RecordBeforeUpscaling(const ngx_hooks::Dl
   ApplyLookConfig(now, 0u);  // Before upscaling is always pass 1's group
   const bool reset = reset_merger_.Filter(frame.reset, now);
   const sources::PipelineResult result = pre_sr_->Run(host, frame, reset, DlssConfig(layout, 0u));
+  if (result.nr_applied) native_nr_frame_.ordinary_dlss_applied = true;
   if (chain_.Split()) {
     before_reset_ = reset;  // the After DLSS group behind it in this evaluate takes the same answer
   }
@@ -731,11 +996,11 @@ BridgedDlssDecision DeviceContext::DecideAfterEvaluate(const ngx_hooks::DlssFram
     return decision;
   }
   if (*group > 0u && !session_->SliceRuns(slices_[*group])) {
-    // Split chain: a later group the budget cut to no pass (or the Defaults view hides) crosses nothing; its next recording starts afresh.
+    // Split chain: a later group the budget cut to no pass crosses nothing; its next recording starts afresh.
     after_dlss_->OweReset();
     stage.nr_applied = false;
     stage.passes_run = 0u;
-    stage.skip_reason = SliceSkipReason(settings_, slices_[*group]);
+    stage.skip_reason = nr::SkipReason::BUDGET;
     before_reset_.reset();
     return decision;
   }
@@ -754,7 +1019,7 @@ BridgedDlssDecision DeviceContext::DecideAfterEvaluate(const ngx_hooks::DlssFram
 sources::PipelineResult DeviceContext::RecordBridgedStage(BridgedDlssWork work, const ngx_hooks::DlssFrame& frame, sources::DlssFrameHost& host,
                                                           std::chrono::steady_clock::time_point now) {
   // Split chain: After DLSS records its own group (pass 1's, or a later one behind Before upscaling, which then takes the reset that group's
-  // recording filtered in this evaluate); Before upscaling is always pass 1's.
+  // recording received in this evaluate); Before upscaling is always pass 1's.
   switch (work) {
     case BridgedDlssWork::AFTER_DLSS:
       return RecordAfterDlss(frame, host, bridged_layouts_[1], now, GroupAt(chain_, Stage::AFTER_DLSS).value_or(0u), std::exchange(before_reset_, std::nullopt));
@@ -795,10 +1060,6 @@ void DeviceContext::NoteBridgedSkip(BridgedDlssWork stage, nr::SkipReason reason
   status_.NoteSkip(reason, RecordingStatus::Reset::ALL);  // the motion source as a skip from the sources' Run leaves it
 }
 
-bool DeviceContext::StageResetOwed(BridgedDlssWork stage) const {
-  return (stage == BridgedDlssWork::BEFORE_UPSCALING ? pre_sr_->ResetOwed() : after_dlss_->ResetOwed());
-}
-
 void DeviceContext::NoteGameDeviceRemoved(HRESULT reason, std::chrono::steady_clock::time_point now) {
   if (!bridged_ || dlss_latch_tripped_ || !last_game_list_recording_ || now - *last_game_list_recording_ > DLSS_LATCH_WINDOW) return;
   dlss_latch_tripped_ = true;
@@ -821,9 +1082,9 @@ void DeviceContext::SubmitTokens(std::span<const uint64_t> tokens, ID3D12Command
   timeline_->Submit(tokens, queue, thread_id, now);
 }
 
-void DeviceContext::ResubmitTokens(uint64_t first_token, ID3D12CommandQueue* queue, uint32_t thread_id,
+void DeviceContext::ResubmitTokens(std::span<const uint64_t> recordings, ID3D12CommandQueue* queue, uint32_t thread_id,
                                    std::chrono::steady_clock::time_point now) {
-  timeline_->Resubmit(first_token, queue, thread_id, now);
+  if (!recordings.empty()) timeline_->Resubmit(recordings.front(), queue, thread_id, now, recordings);
 }
 
 void DeviceContext::DropTokens(std::span<const uint64_t> tokens) {
@@ -842,8 +1103,8 @@ void DeviceContext::StampThread(uint32_t thread_id, bool later_call) {
 }
 
 void DeviceContext::UpdateSession(std::chrono::steady_clock::time_point now) {
-  const bool dlss_placement =
-      (placement_.placement == Placement::AFTER_DLSS || placement_.placement == Placement::BEFORE_UPSCALING);
+  const Placement effective = exclusive_chain_.value_or(placement_.placement);
+  const bool dlss_placement = IsDlssStage(effective);
   const bool was_idle = dlss_idle_;
   dlss_idle_ = (dlss_placement && last_main_evaluate_.has_value()
                 && now - *last_main_evaluate_ > std::max(2 * settings_.session.grace, DLSS_IDLE_MINIMUM));
@@ -861,7 +1122,8 @@ void DeviceContext::UpdateSession(std::chrono::steady_clock::time_point now) {
     }
   }
   const bool placement_ready =
-      (dlss_placement ? (!dlss_idle_ || later_present) : (placement_.placement == Placement::PRESENT && encoding_.has_value()));
+      (dlss_placement ? (exclusive_chain_.has_value() || !dlss_idle_ || later_present)
+                      : (effective == Placement::PRESENT && encoding_.has_value()));
   // Never while held after the game's NGX shutdown (no NGX call on this device until its DLSS starts again), at any placement.
   const bool want = (settings_.session.enabled && facts_.nr_allowed && blocked_reason_.empty() && placement_ready && !core_hold_.Held());
   if (nr::IsLogEnabled(nr::LogLevel::TRACE) && settings_.session.enabled
@@ -882,7 +1144,7 @@ void DeviceContext::UpdateSession(std::chrono::steady_clock::time_point now) {
   // auto-resume"). DRAINING alone is not suspended.
   // The core-shutdown hold always takes priority so no suspension can auto-resume NR before the game's DLSS returns.
   const bool idle_only =
-      (settings_.session.enabled && facts_.nr_allowed && blocked_reason_.empty() && dlss_placement && dlss_idle_ && !later_present && !core_hold_.Held());
+      (settings_.session.enabled && facts_.nr_allowed && blocked_reason_.empty() && dlss_placement && !exclusive_chain_ && dlss_idle_ && !later_present && !core_hold_.Held());
   if (!(idle_only && session_->Status().suspended)) {
     session_->SetEnabled(want);
   }
@@ -917,9 +1179,10 @@ bool DeviceContext::NoteDeviceRemoved(std::chrono::steady_clock::time_point now)
                                        static_cast<uint32_t>(removed))
                          : std::format("Device removed ({:#010x}): NR stays off on this device", static_cast<uint32_t>(removed)));
   nr::Log(nr::LogLevel::ERR, output_message_);
-  if (bridged_) {
-    LogDred(device_.Get());  // Uplift's private device (a bridge's, or the helper's): what was in flight, and any page fault
-  }
+  // Plan 17: DRED was enabled for Uplift's private devices only, so a bridge's removal had data and the
+  // game's never did -- and the interesting removals (a mod's command list racing the game's) happen on
+  // the game's device. LogDred asks the device itself, so it works wherever DRED is on.
+  LogDred(device_.Get());
   return true;
 }
 
@@ -1039,9 +1302,8 @@ ContextStatus DeviceContext::Status() const {
   status.placement_line = FormatPlacementLine(placement_, main_snapshot_);
   status.frame_generation = frame_generation_.ReportedState(IsBeforeFg(facts_.fg_present_path));
   status.dlss_seen = dlss_seen_;
-  status.dlss_latch_tripped = dlss_latch_tripped_;
   status.work = work_size_;
-  status.canvas = canvas_size_;
+  status.canvas = placement_.placement == Placement::BEFORE_UPSCALING ? sources::PreSrCanvasSize(work_size_) : work_size_;
   // The pieces of `message`, flattened for the status card ladder.
   status.blocked = blocked_reason_;
   status.claimed_elsewhere = claimed_elsewhere;
@@ -1068,16 +1330,14 @@ ContextStatus DeviceContext::Status() const {
   status.upsampling = settings_.upsampling;
   if (!work_size_.Empty()) {
     std::string detail;
-    if (canvas_size_ != work_size_) {
-      detail = std::format(" (a {}x{} render, padded)", work_size_.width, work_size_.height);
-    } else if (work_size_ != frame_size_ && !frame_size_.Empty()) {
+    if (work_size_ != frame_size_ && !frame_size_.Empty()) {
       detail = std::format(" of {}x{} ({})", frame_size_.width, frame_size_.height,
                            (settings_.upsampling == color::Upsampling::CLASSIC ? "Classic" : "Edge-aware"));
     }
     if (match_game_unread) {
       detail += (dlss_off_.Off() ? " (Match game: the game's DLSS is off)" : " (Match game: waiting for DLSS)");
     }
-    status.work_line = std::format("Working at {}x{}{}", canvas_size_.width, canvas_size_.height, detail);
+    status.work_line = std::format("Working at {}x{}{}", work_size_.width, work_size_.height, detail);
   }
   if (status_.nr_applied) {
     status.exposure_line = sources::ExposureLine(present_source_->Pipeline().LastExposure());
@@ -1149,7 +1409,7 @@ ContextStatus DeviceContext::Status() const {
       status.ui_correction_note = "Not needed here: the HUD is drawn after NR";
       break;
     case Placement::PRESENT:
-      status.ui_correction_note = "Unavailable here: the HUD is already in this image; use the NR mask";
+      status.ui_correction_note = "Unavailable here: the HUD is already in this image; use UpliftMask.fx";
       break;
     case Placement::NONE: break;
   }

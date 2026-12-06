@@ -10,10 +10,13 @@
 #include <unordered_map>
 #include <vector>
 
+#include "color/color_pipeline.hpp"
+#include "color/hud_gpu_timing_d3d12.hpp"
+
 namespace uplift::color {
 
-// HUD-less (design §4): the Direct3D 12 composer. Begin copies the game's HUD-less image H into N, which NR then records into as
-// if it were the back buffer; End puts the HUD back: back buffer = F + (1 - A) * (N - H), F the frame NR left untouched; Close always
+// HUD-less (design §4): the Direct3D 12 composer. Begin reserves N. NR snapshots the game's H directly, then decodes into N.
+// End reuses that snapshot to put the HUD back: back buffer = F + (1 - A) * (N - H), F the frame NR left untouched; Close always
 // follows and leaves N where DLSS-G reads it (N_REST_STATE, measured 23 November). Every game resource goes back to the state its
 // tag gave. Descriptors, images and pipelines come from the native device. Not thread-safe: the caller's lock.
 class HudComposerD3D12 {
@@ -31,32 +34,38 @@ class HudComposerD3D12 {
 
   struct Inputs {
     ID3D12Resource* back_buffer = nullptr;
+    D3D12_RESOURCE_STATES back_buffer_state = D3D12_RESOURCE_STATE_PRESENT;
     ID3D12Resource* hudless = nullptr;
     D3D12_RESOURCE_STATES hudless_state = D3D12_RESOURCE_STATE_COMMON;
     ID3D12Resource* opacity = nullptr;
     D3D12_RESOURCE_STATES opacity_state = D3D12_RESOURCE_STATE_COMMON;
     bool opacity_from_ui_colour = false;
   };
-  // H -> N, N left in PRESENT for NR. Null, recording nothing, when the back buffer's format has no pass, no slot is free (its N
+  // Reserve N and leave it in PRESENT for NR, without copying H. Null, recording nothing, when no pass or slot is free (its N
   // is still held, or its last submission has not finished) or an image could not be made: the frame is hidden.
   ID3D12Resource* Begin(ID3D12GraphicsCommandList* list, const Inputs& inputs, uint64_t present_number);
-  // After NR applied into N: F = raw copy of the back buffer, then the pass draws into the back buffer (left in PRESENT).
-  void End(ID3D12GraphicsCommandList* list);
+  // After NR applied into N: reuse its raw H snapshot (both shader-read states), copy F and compose.
+  // False records nothing: never publish N without a successful composition.
+  bool End(ID3D12GraphicsCommandList* list, ID3D12Resource* source_snapshot);
+  // Fuse compatible FP16 decode/composition. Prepare after checking the pipeline, then always Complete.
+  bool PrepareFusedDecode(ID3D12GraphicsCommandList* list, DecodePass& pass);
+  void CompleteFusedDecode(ID3D12GraphicsCommandList* list, bool decoded);
+  void BeginTiming(ID3D12GraphicsCommandList* list);
+  void Timing(ID3D12GraphicsCommandList* list, HudGpuStage stage, bool end);
   // Always after Begin: N to N_REST_STATE.
   void Close(ID3D12GraphicsCommandList* list);
   // After the list with this frame's commands was executed on `queue`: the slot is busy until this signal.
   void Submitted(ID3D12CommandQueue* queue);
   // Keeps the current slot's N alive (FgInput's entry and the evaluate hold it).
   [[nodiscard]] std::shared_ptr<const void> Owner() const;
-  [[nodiscard]] ID3D12Resource* Current() const;
   // Frees retired rings whose presents have passed, whose work finished and whose N nobody holds.
   void Retire(uint64_t present_number);
   // No longer wanted (UICorrection left On, or DLSS-G stopped reading Uplift's output): the ring retires as on a size change.
   void Release(uint64_t present_number);
-  [[nodiscard]] size_t RetiringCount() const { return retiring_.size(); }
   void Destroy();
 
  private:
+  friend struct uplift::testing::HudGpuTimingProbe;
   struct Image {
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
   };
@@ -70,11 +79,12 @@ class HudComposerD3D12 {
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     std::array<Slot, RING> slots;
     Microsoft::WRL::ComPtr<ID3D12Resource> final_copy;    // F, typeless
-    Microsoft::WRL::ComPtr<ID3D12Resource> hudless_copy;  // H's raw copy when H is sRGB-typed, typeless
     uint64_t retired_at = 0u;
   };
-  bool EnsureRing(ID3D12Resource* back_buffer, ID3D12Resource* hudless, uint64_t present_number);
+  bool EnsureRing(ID3D12Resource* back_buffer, uint64_t present_number);
   ID3D12PipelineState* PipelineFor(DXGI_FORMAT target_format);
+  void CopyFinal(ID3D12GraphicsCommandList* list, ID3D12Resource* decoded = nullptr);
+  void RestoreFinal(ID3D12GraphicsCommandList* list);
 
   Microsoft::WRL::ComPtr<ID3D12Device> device_;
   Microsoft::WRL::ComPtr<ID3D12RootSignature> root_signature_;
@@ -86,14 +96,14 @@ class HudComposerD3D12 {
   uint64_t fence_value_ = 0u;
   std::unique_ptr<Ring> ring_;
   std::vector<std::unique_ptr<Ring>> retiring_;
-  bool allocation_failed_ = false;  // until the size or format changes
-  uint32_t failed_width_ = 0u, failed_height_ = 0u;
-  DXGI_FORMAT failed_format_ = DXGI_FORMAT_UNKNOWN;
+  bool allocation_warned_ = false;  // diagnostics only; failed allocations never block retries
   // The frame in progress.
   Inputs frame_;
   uint32_t slot_ = 0u;
   bool begun_ = false;
   bool ended_ = false;
+  bool fused_ = false, preparing_fused_ = false;
+  std::unique_ptr<HudGpuTimingD3D12> timing_;
   uint32_t next_slot_ = 0u;
 };
 

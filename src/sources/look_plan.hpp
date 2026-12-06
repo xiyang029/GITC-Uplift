@@ -23,13 +23,11 @@ struct PassStrengths {
 struct ColorFixes {
   color::Primaries primaries = color::Primaries::AUTO;
   float linear_unit_nits = 0.f;  // 0 = automatic
-  color::InputExposure input_exposure = color::InputExposure::GAME;
-  // Auto with a valid game exposure. The default here is Switch (the settings' default is Blend); `auto_blend` is 0 the game's, 1 the meter's.
-  color::AutoExposureMode auto_mode = color::AutoExposureMode::SWITCH;
-  float auto_blend = 0.5f;
+  color::InputExposure input_exposure = color::DEFAULT_INPUT_EXPOSURE;
+  float auto_blend = color::DEFAULT_AUTO_EXPOSURE_BLEND;  // 0 the game's, 1 the meter's
   bool smooth_adapt = true;      // ExposureAdapt = Smooth
-  float adapt_brighter = 2.f;    // stops per second
-  float adapt_darker = 0.7f;
+  float adapt_brighter = color::DEFAULT_ADAPT_BRIGHTER;    // stops per second
+  float adapt_darker = color::DEFAULT_ADAPT_DARKER;
   color::NeuralTransfer transfer = color::NeuralTransfer::BOUNDED_RATIO;
   float chroma_clamp = 0.f;      // stops; 0 = off
   bool near_black_guard = false;
@@ -52,6 +50,10 @@ struct KeepFacesConfig {
 struct LookConfig {
   look::LookSettings look;
   ColorFixes fixes;
+  color::Encoding encoding = color::Encoding::AUTO;
+  float diffuse_white_nits = 0.f;
+  float transfer_strength = 1.f;
+  float color_strength = 1.f;
   std::array<std::optional<nr::Controls>, LATER_PASSES> later_controls = {};  // pass n at [n - 2]; nullopt follows pass 1
   std::array<PassStrengths, LATER_PASSES> later_strengths = {};              // pass n's own; (1, 1) resolves nothing
   bool mask = false;                   // Mask = Auto: bind the mask copy once the add-on has copied into it
@@ -69,10 +71,11 @@ struct LookConfig {
 // The look stage's surfaces one recording needs, apart from the main set so that the look never restarts NR's history.
 // Shared by Direct3D 12's NrPipeline and Vulkan's VkNrPipeline, which allocate them alike.
 struct LookPlan {
-  nr::Size image;           // the work image size; empty when shaping is inactive
-  bool shape = false;       // the basis and both atlases
-  bool stabilize = false;   // the level histories and the scene-cut state
-  bool detail = false;      // the detail histories
+  nr::Size image;            // the work image size; empty when neither shaping nor the change stabiliser is on
+  bool shape = false;        // the basis and both atlases
+  bool stabilize = false;    // the level histories and the scene-cut state
+  bool detail = false;       // the detail histories
+  bool change = false;       // the change field's own histories (at the image size, whatever the shape does)
   friend bool operator==(const LookPlan&, const LookPlan&) = default;
 };
 

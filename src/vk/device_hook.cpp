@@ -126,7 +126,9 @@ void LogAfterCreate(VkResult result) noexcept {
 }
 #endif
 
+#if defined(_WIN64)
 constexpr uint32_t RESHADE_VULKAN_1_4 = (1u << 12u) | (4u << 8u);  // ReShade's create_device coding of Vulkan 1.4
+#endif
 
 // The marker's path for NoteProcessExit, which cannot take the mutex (ExitProcess may have ended a thread that held it): a plain buffer, filled
 // by Configure before any device exists, whether the marker is on disk, and how many adjusted creations are between the marker's write and the
@@ -226,7 +228,9 @@ VkResult VKAPI_CALL CreateDeviceDetour(VkPhysicalDevice physical, const VkDevice
     bool timeline_features = false;
     // What native NR needs of the game's own request (bufferDeviceAddress, and the extended storage formats in either feature form).
     bool buffer_device_address = false;
+#if defined(_WIN64)
     bool features2 = false;
+#endif
     bool buffer_device_address_features = false;  // the game passes a bufferDeviceAddress struct of its own (the core one or the EXT one)
     bool storage_extended_by_game = (info->pEnabledFeatures != nullptr && info->pEnabledFeatures->shaderStorageImageExtendedFormats == VK_TRUE);
     for (const auto* link = static_cast<const VkBaseInStructure*>(info->pNext); link != nullptr; link = link->pNext) {
@@ -247,7 +251,9 @@ VkResult VKAPI_CALL CreateDeviceDetour(VkPhysicalDevice physical, const VkDevice
                                   || (reinterpret_cast<const VkPhysicalDeviceBufferDeviceAddressFeaturesEXT*>(link)->bufferDeviceAddress == VK_TRUE);
           break;
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2:
+#if defined(_WIN64)
           features2 = true;
+#endif
           storage_extended_by_game = storage_extended_by_game
                                      || (reinterpret_cast<const VkPhysicalDeviceFeatures2*>(link)->features.shaderStorageImageExtendedFormats == VK_TRUE);
           break;
@@ -262,10 +268,6 @@ VkResult VKAPI_CALL CreateDeviceDetour(VkPhysicalDevice physical, const VkDevice
     const bool add_ngx = (config.adjust && config.adjust_ngx && config.native_nr_chosen && !config.native_nr_latched);
     const bool reshade_push = (api_version < RESHADE_VULKAN_1_4
                                && std::ranges::find(offered, std::string_view(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) != offered.end());
-#else
-    const bool add_ngx = false;
-    const bool reshade_push = false;
-#endif
     const bool game_ext_address = std::ranges::any_of(std::span<const char* const>(info->ppEnabledExtensionNames, info->enabledExtensionCount),
                                                      [](std::string_view name) { return name == VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME; });
     bool address_supported = false;
@@ -277,6 +279,11 @@ VkResult VKAPI_CALL CreateDeviceDetour(VkPhysicalDevice physical, const VkDevice
       loader->get_physical_device_features2(physical, &query_features);
       address_supported = ((game_ext_address ? query_ext.bufferDeviceAddress : query.bufferDeviceAddress) == VK_TRUE);
     }
+#else
+    const bool add_ngx = false;
+    const bool reshade_push = false;
+    const bool address_supported = false;
+#endif
     const DeviceAdjustment plan = BuildDeviceAdjustment({
         .enabled = std::span<const char* const>(info->ppEnabledExtensionNames, info->enabledExtensionCount),
         .offered = offered,

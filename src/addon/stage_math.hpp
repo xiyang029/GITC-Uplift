@@ -7,7 +7,9 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
+#include <utility>
 
 #include "addon/chain_plan.hpp"
 #include "addon/frame_config.hpp"
@@ -54,13 +56,6 @@ inline constexpr std::string_view FRAME_GENERATION_REASON = nr::SkipReasonText(n
   if (!split_capable) return false;
   const uint32_t later = std::min(settings.session.pass_count, ui::MAX_PASSES) - std::min(settings.session.pass_count, 1u);
   return std::any_of(settings.pass_stages.begin(), settings.pass_stages.begin() + later, [](ui::PassStage stage) { return stage != ui::PassStage::SAME; });
-}
-
-// Why a later group's `slice` the Session will not run skips, as Session::Evaluate says it: the Defaults view hides a pass without a reason; a budget
-// cut is the Session's budget reason.
-[[nodiscard]] inline nr::SkipReason SliceSkipReason(const FrameSettings& settings, const nr::StageSlice& slice) {
-  const bool hidden_by_view = (settings.pass_view_limit != 0u && slice.first >= settings.pass_view_limit);
-  return (hidden_by_view ? nr::SkipReason::NONE : nr::SkipReason::BUDGET);
 }
 
 // "Keep faces here" for a later group at `stage`. Before upscaling is always pass 1's group, which Keep faces itself protects.
@@ -134,7 +129,7 @@ inline constexpr std::string_view FRAME_GENERATION_REASON = nr::SkipReasonText(n
 struct LayoutTarget {
   double width = 0.0;   // the Resolution mode's share of the output, or Match game's render size
   double height = 0.0;
-  bool slider_held = false;  // its Custom slider is being dragged: the work size waits
+  std::optional<sources::CustomWorkScale> custom_scale;
 };
 // For an output region of `output` at `stage`; `pass1`: Pass1Group's. Match game takes DLSS's create-time render size from `snapshot`, stable under
 // dynamic resolution, except before upscaling (NR already works at the render size), until DLSS is seen, and while the game's DLSS is off
@@ -143,51 +138,47 @@ struct LayoutTarget {
                                                     const std::optional<ngx_hooks::CreateSnapshot>& snapshot, bool dlss_off) {
   ui::ResolutionMode mode = settings.resolution;
   float custom_scale = settings.resolution_scale;
-  bool slider_held = settings.resolution_slider_held;
   if (!pass1) {
     const FrameSettings::StageResolution& own = settings.stage_resolution[(stage == Stage::AFTER_DLSS ? LATER_AFTER_DLSS_SLOT : LATER_PRESENT_SLOT)];
     mode = own.mode;
     custom_scale = own.scale;
-    slider_held = own.slider_held;
   }
-  const bool before_upscaling = (stage == Stage::BEFORE_UPSCALING);
-  double target_width = output.width;
-  double target_height = output.height;
+  nr::Size target = output;
   double scale = FULL_SCALE;
+  // Anamorphic (2026-10-29): the height's own Custom scale, and whether it acts on its own axis at all. One
+  // switch for the whole chain: a later group reads pass 1's, so two groups never disagree about the shape.
   switch (mode) {
     case ui::ResolutionMode::FULL:        break;
     case ui::ResolutionMode::QUALITY:     scale = sources::QUALITY_SCALE; break;
     case ui::ResolutionMode::BALANCED:    scale = sources::BALANCED_SCALE; break;
     case ui::ResolutionMode::PERFORMANCE: scale = sources::PERFORMANCE_SCALE; break;
-    case ui::ResolutionMode::CUSTOM:      scale = custom_scale / CUSTOM_SCALE_PERCENT; break;
+    case ui::ResolutionMode::CUSTOM:
+      scale = custom_scale / CUSTOM_SCALE_PERCENT;
+      break;
     case ui::ResolutionMode::MATCH_GAME:
-      if (snapshot && !snapshot->render.Empty() && !before_upscaling && !dlss_off) {
-        target_width = snapshot->render.width;
-        target_height = snapshot->render.height;
-      }
+      if (snapshot && !snapshot->render.Empty() && stage != Stage::BEFORE_UPSCALING && !dlss_off) target = snapshot->render;
       break;
   }
-  return {.width = target_width * scale, .height = target_height * scale, .slider_held = slider_held};
-}
-
-// The canvas NR runs a settled `image` at: Before upscaling pads an image below the NR floor into the floor canvas; every other stage runs at the image.
-[[nodiscard]] inline nr::Size StageCanvas(nr::Size image, Stage stage) {
-  return ((stage == Stage::BEFORE_UPSCALING && !nr::MeetsNrFloor(image)) ? sources::CanvasSize(image) : image);
+  const double scale_y = (mode == ui::ResolutionMode::CUSTOM && settings.resolution_asymmetric
+                              ? settings.resolution_scale_y / CUSTOM_SCALE_PERCENT : scale);
+  return {.width = target.width * scale, .height = target.height * scale_y,
+          .custom_scale = mode == ui::ResolutionMode::CUSTOM ? std::optional(sources::CustomWorkScale{scale, scale_y}) : std::nullopt};
 }
 
 // The time since a group's last recording (none for its first), which the stabiliser and the governor take as their frame time; `last` becomes `now`.
 [[nodiscard]] inline std::optional<float> FrameSecondsSince(std::optional<std::chrono::steady_clock::time_point>& last,
                                                             std::chrono::steady_clock::time_point now) {
-  std::optional<float> seconds;
-  if (last) {
-    seconds = std::chrono::duration<float>(now - *last).count();  // the pipeline clamps it
+  if (!last) {
+    last = now;
+    return std::nullopt;
   }
+  const float seconds = std::chrono::duration<float>(now - *last).count();  // the pipeline clamps it
   last = now;
   return seconds;
 }
 
 // The group whose change Result shaping acts on: the last of `chain` whose slice runs (`slice_runs(group)`), down to pass 1's. Shaping twice would double
-// it, so an earlier group's change passes through as it is; a later group the budget cut (or the Defaults view hides) never takes the shaping away. A
+// it, so an earlier group's change passes through as it is; a later group the budget cut never takes the shaping away. A
 // group that skips for the order cannot be known ahead: rare, accepted.
 template <typename SliceRuns>
 [[nodiscard]] uint32_t ShapedGroup(const ChainPlan& chain, SliceRuns&& slice_runs) {
@@ -303,11 +294,35 @@ void ApplySessionOptions(SessionSink& session, const FrameSettings& settings, co
     session.NoteFacesWanted(static_cast<uint8_t>(stage), settings.look.keep_faces.enabled && LaterStageKeepsFaces(settings, stage));
   }
   session.SetAutoRetry(options.auto_retry);
-  session.SetPassViewLimit(settings.pass_view_limit);
   if (settings.settings_generation != settings_generation) {
     settings_generation = settings.settings_generation;
     session.ResetRetries();
   }
+}
+
+[[nodiscard]] inline nr::Size StageCanvas(nr::Size image, Stage stage) {
+  return stage == Stage::BEFORE_UPSCALING ? sources::PreSrCanvasSize(image) : image;
+}
+
+// Both contexts settle and floor-limit the uniform size before applying the same foveated plan.
+[[nodiscard]] inline nr::foveation::Plan SettleStagePlan(const FrameSettings& settings, nr::Size output, Stage stage, bool pass1,
+                                                       const std::optional<ngx_hooks::CreateSnapshot>& snapshot, bool dlss_off,
+                                                       sources::WorkSizeSettle& settle, std::chrono::steady_clock::time_point now) {
+  const LayoutTarget target = StageLayoutTarget(settings, output, stage, pass1, snapshot, dlss_off);
+  const nr::Size settled = settle.Update(sources::WorkSize(target.width, target.height, output), now, target.custom_scale);
+  // A stale size cannot bypass the floor or the source bounds.
+  const nr::Size uniform = sources::WorkSize(settled.width, settled.height, output);
+  // Every stage warps, including Before upscaling: output shares apply to the uniform grid the warp lands on.
+  return sources::FoveatedWorkPlan(settings.foveation,
+      {settings.foveation_width, settings.foveation_height, settings.foveation_falloff_x, settings.foveation_falloff_y,
+       settings.foveation_edge_x, settings.foveation_edge_y}, output, uniform);
+}
+
+// Log only a changed, nonempty block reason; an empty reason clears the previous one.
+inline void UpdateBlockedReason(std::string& current, std::string reason) {
+  if (reason == current) return;
+  if (!reason.empty()) nr::Logf(nr::LogLevel::WARN, "NR blocked: {}", reason);
+  current = std::move(reason);
 }
 
 }  // namespace uplift::addon

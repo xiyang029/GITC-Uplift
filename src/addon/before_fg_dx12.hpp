@@ -43,7 +43,7 @@ class BeforeFgDx12 final : public IUnknown {
   // It may trail the game's call by one frame (the outer Present comes before ReShade's present of the inner chain), and
   // is UNKNOWN before ReShade's first present; both by design.
   Result Record(IDXGISwapChain* chain, ID3D12Device* device, DeviceContext& context, const FrameSettings& settings, const FrameFacts& facts,
-                color::ColorSpace space, std::chrono::steady_clock::time_point now, const HudPresentD3D12* hud = nullptr);
+                color::ColorSpace space, std::chrono::steady_clock::time_point now, const HudPresentD3D12* hud = nullptr, TakeResult taken = {});
  private:
   struct Queue { Microsoft::WRL::ComPtr<ID3D12CommandQueue> native; std::unique_ptr<bridge::D3D12Side> ring; };
   std::atomic<ULONG> refs_{1u};
@@ -51,7 +51,6 @@ class BeforeFgDx12 final : public IUnknown {
   std::atomic<bool> retry_{false};
   IDXGISwapChain* identity_ = nullptr;
   std::mutex mutex_;
-  Microsoft::WRL::ComPtr<ID3D12CommandQueue> creation_queue_;
   std::vector<Queue> queues_;
 };
 

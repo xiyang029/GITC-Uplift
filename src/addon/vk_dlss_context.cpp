@@ -4,6 +4,7 @@
 #include <format>
 #include <utility>
 
+#include "addon/nvfp4_hook.hpp"
 #include "memory_units.hpp"
 #include "nr/log.hpp"
 #include "text/nr_messages.hpp"
@@ -54,12 +55,12 @@ constexpr auto RING_TEARDOWN_WAIT = std::chrono::milliseconds(2000);
 // How long a switch from native Present to a DLSS stage waits for Uplift's own command buffers before NR's features may go.
 constexpr auto RING_SWITCH_WAIT = std::chrono::milliseconds(2000);
 
-// What NGX is handed as motion for `inputs` at `canvas` (`in_canvas`: Before upscaling pads into a larger canvas, so the game's
-// vectors are copied into an RG16F canvas image).
+// Padding and foveation remap readable motion into an RG16F canvas image.
 VkMotionShape MotionShapeOf(const nr::FrameInputs& inputs, nr::Size canvas, bool in_canvas) {
   if (inputs.motion.resource == nullptr) return {.kind = VkMotionKind::NONE, .format = VK_FORMAT_R16G16_SFLOAT};
-  if (in_canvas) return {.kind = VkMotionKind::GAME_VECTORS, .format = VK_FORMAT_R16G16_SFLOAT};
   const NVSDK_NGX_ImageViewInfo_VK& view = nr::VkResourceOf(inputs.motion.resource)->Resource.ImageViewInfo;
+  if (in_canvas) return {.kind = sources::VkNrPipeline::MotionFormatReadable(view.Format) ? VkMotionKind::GAME_VECTORS : VkMotionKind::NONE,
+                         .format = VK_FORMAT_R16G16_SFLOAT};
   const uint32_t width = (inputs.motion.rect.width != 0u ? inputs.motion.rect.width : view.Width);
   const uint32_t height = (inputs.motion.rect.height != 0u ? inputs.motion.rect.height : view.Height);
   return {.kind = VkMotionKind::GAME_VECTORS, .format = static_cast<uint32_t>(view.Format), .low_res = (width < canvas.width || height < canvas.height)};
@@ -165,6 +166,7 @@ std::unique_ptr<VkDlssContext> VkDlssContext::Create(VkContextSetup setup, std::
 
   std::unique_ptr<VkDlssContext> context(new VkDlssContext(*functions, setup.binding.device, storage_formats));
   context->physical_ = setup.binding.physical;
+  if (auto device = vk::Device::Open(setup.binding.device)) context->queue_order_ = std::make_unique<vk::Interop>(std::move(*device));
   context->completion_ = vk::NrCompletion::Create(context->functions_, context->device_, std::move(setup.signal), error);
   if (!context->completion_) return nullptr;
   // False for a DLSS game, whose own core is never initialised a second time. Decided again at each present
@@ -212,11 +214,7 @@ VkDlssContext::~VkDlssContext() {
 }
 
 void VkDlssContext::SetBlockedReason(std::string reason) {
-  if (reason == blocked_reason_) return;
-  if (!reason.empty()) {
-    nr::Logf(nr::LogLevel::WARN, "NR blocked: {}", reason);
-  }
-  blocked_reason_ = std::move(reason);
+  UpdateBlockedReason(blocked_reason_, std::move(reason));
 }
 
 void VkDlssContext::SetDlssUnavailableReason(std::string reason) {
@@ -289,7 +287,7 @@ bool VkDlssContext::BeginPresent(bool advance, void* queue, const FrameFacts& fa
   nr::Timeline& timeline = completion_->Timeline();
   timeline.BeginFrame(nr::AsQueue(queue));
   timeline.StampAged(now);
-  completion_->DropStale(now, timeline.CurrentFrame());
+  completion_->DiagnoseStale(now, timeline.CurrentFrame());
 #ifdef UPLIFT_VK_PRESENT_CPU_TEST
   ++test::VkTestVisits(device_).stale_sweeps;
 #endif
@@ -359,6 +357,16 @@ TriggerPoint VkDlssContext::PrepareFrame(void* queue, const FrameSettings& setti
   }
 
   ApplySessionOptions(*session_, settings, chain_, settings_generation_);
+  // The four-bit kernels are CUDA-on-D3D12 only: refuse rather than silently run the runtime's model.
+  {
+    bool wants_nvfp4 = settings.session.presets[0] >= 4u;
+    for (uint32_t pass = 1u; pass < settings.session.pass_count && !wants_nvfp4; ++pass) {
+      wants_nvfp4 = settings.session.presets[pass] >= 4u;
+    }
+    if (wants_nvfp4) {
+      RefuseNvfp4("the 4-bit models need the D3D12 processing path (this game runs NR on Vulkan)");
+    }
+  }
   // The look stage, the colour fixes and passes 2..10 reach the pipeline at each recording (ApplyLookConfig, with its frame time); the mask copy goes
   // as soon as Mask is off.
   if (!settings.look.mask) {
@@ -382,8 +390,8 @@ TriggerPoint VkDlssContext::PrepareFrame(void* queue, const FrameSettings& setti
   }
   for (uint32_t group = 1u; group < chain_.group_count; ++group) {
     const Stage stage = chain_.groups[group].stage;
-    if (const nr::Size canvas = stages_[static_cast<size_t>(stage)].canvas; !canvas.Empty()) {
-      session_->NoteFrameSize(static_cast<uint8_t>(stage), canvas);
+    if (const nr::Size work = stages_[static_cast<size_t>(stage)].work; !work.Empty()) {
+      session_->NoteFrameSize(static_cast<uint8_t>(stage), StageCanvas(work, stage));
     }
   }
   UpdateSession(now);
@@ -493,10 +501,21 @@ sources::PipelineResult VkDlssContext::RunPresent(TriggerPoint point, vk::Usage 
   // The evidence of frame generation: the live NGX FrameGeneration features, as this context has no detector.
   const bool frame_generation_on = (facts_.ngx_frame_generation > 0u);
   if (FrameGenerationSkipsPresent(frame_generation_on, facts_.fg_present_path)) return SkipPresent(nr::SkipReason::FRAME_GENERATION_ON, group);
-  // Split chain: a later group the budget cut to no pass (or the Defaults view hides) skips before anything is recorded. No GPU waits:
+  if (!nr::MeetsNrFloor(present_frame_.back_buffer.size)) {
+    present_reset_owed_ = true;
+    return SkipPresent(nr::SkipReason::FRAME_TOO_SMALL, group);
+  }
+  // Split chain: a later group the budget cut to no pass skips before anything is recorded. No GPU waits:
   // DLSS-stage NR on another queue keeps Present off for later groups (UpdateChain); until that shows, a later Present group runs only once every earlier
   // DLSS-stage recording off the effect queue has completed, else it skips this frame. On the effect queue itself the queue's order keeps them apart.
-  if (group > 0u && !session_->SliceRuns(slices_[group])) return SkipPresent(SliceSkipReason(settings_, slices_[group]), group);
+  if (!session_->SliceRuns(slices_[group])) {
+    present_reset_owed_ = true;
+    return SkipPresent(nr::SkipReason::BUDGET, group);
+  }
+  if (!settings_.look.keep_faces.show_mask && !session_->SliceHasIntensity(slices_[group], controls_, settings_.look.later_controls)) {
+    present_reset_owed_ = true;
+    return SkipPresent(nr::SkipReason::INTENSITY_ZERO, group);
+  }
   if (group > 0u && queues.waits.empty() && !StageWorkDone()) return SkipPresent(nr::SkipReason::WAITING_EARLIER_STAGES, group);
   const auto log_failure = [this](std::string_view what) {
     if (!std::exchange(present_failure_logged_, true)) {
@@ -504,10 +523,20 @@ sources::PipelineResult VkDlssContext::RunPresent(TriggerPoint point, vk::Usage 
     }
   };
   if (queues.flush_present_queue) {
-    // Uplift's submission is ordered after the game's frame only on the effect queue, so the present queue is flushed
-    // and waited for on the CPU first, before ReShade's effects so far are flushed (they must not reach the queue ahead of the game's frame either).
+    // Submit the dependency before flushing any effects. Keep the capped CPU fallback for devices without timeline support.
     second_queue_ = true;
-    switch (ring_->WaitForQueue(queues.flush_present_queue, PRESENT_QUEUE_WAIT)) {
+    vk::CommandRing::Status order;
+    if (queue_order_ && queues.present_host && queues.effect_host) {
+      switch (queue_order_->OrderQueues(*queues.present_host, *queues.effect_host, static_cast<uint32_t>(PRESENT_QUEUE_WAIT.count()))) {
+        case vk::WaitResult::DONE: order = vk::CommandRing::Status::READY; break;
+        case vk::WaitResult::BUSY: order = vk::CommandRing::Status::BUSY; break;
+        case vk::WaitResult::TIMEOUT: order = vk::CommandRing::Status::TIMEOUT; break;
+        default: order = queue_order_->DeviceLost() ? vk::CommandRing::Status::LOST : vk::CommandRing::Status::FAILED; break;
+      }
+    } else {
+      order = ring_->WaitForQueue(queues.flush_present_queue, PRESENT_QUEUE_WAIT);
+    }
+    switch (order) {
       case vk::CommandRing::Status::READY:
         present_queue_timeouts_ = 0u;
         break;
@@ -545,7 +574,8 @@ sources::PipelineResult VkDlssContext::RunPresent(TriggerPoint point, vk::Usage 
   }
   ApplyLookConfig(now, group);
   // As DeviceContext::Run: DLSS's copy for this present while MotionVectors wants DLSS's (it stamps the copy's use), else Launchpad's UPLIFT_MV.
-  const vk::NrImage dlss_motion = ((settings_.motion_vectors && facts_.present_motion_copy) ? PresentMotion() : vk::NrImage{});
+  uint64_t dlss_motion_age = 0u;
+  const vk::NrImage dlss_motion = ((settings_.motion_vectors && facts_.present_motion_copy) ? PresentMotion(dlss_motion_age, queues.queue) : vk::NrImage{});
   const bool launchpad_wanted = (settings_.launchpad_motion && launchpad.view != VK_NULL_HANDLE);
   if (!settings_.motion_vectors || !facts_.present_motion_copy) {
     present_motion_bound_ = (launchpad_wanted ? BoundMotion::LAUNCHPAD : BoundMotion::NONE);  // the per-frame trace names the motion
@@ -554,7 +584,9 @@ sources::PipelineResult VkDlssContext::RunPresent(TriggerPoint point, vk::Usage 
   // MotionVectors wants them (a present whose copy is missing gets zeros of the copies' own shape: VkPresentTarget::dlss_motion_gap_size), else Launchpad's
   // UPLIFT_MV at the Uplift technique (a missed conversion gets zeros of its shape), else none. So a source that skips a frame never changes the input's kind:
   // no skip and no reload; only a real change of setting or shape does.
-  const nr::Size present_canvas = sources::ResolveLayout(present_layout_, present_frame_.back_buffer.size).canvas;
+  const sources::WorkLayout present_work = sources::ResolveLayout(present_layout_, present_frame_.back_buffer.size);
+  const nr::Size present_canvas = present_work.image;
+  const bool remap_motion = present_work.foveation.active();
   const bool copies_meant = (settings_.motion_vectors && facts_.present_motion_copy && !dlss_motion_size_.Empty());
   nr::Size copy_size = dlss_motion_size_;
   if (dlss_motion.image != VK_NULL_HANDLE) {
@@ -563,18 +595,19 @@ sources::PipelineResult VkDlssContext::RunPresent(TriggerPoint point, vk::Usage 
   VkMotionShape motion_shape = {.kind = (launchpad_wanted ? VkMotionKind::LAUNCHPAD : VkMotionKind::NONE), .format = VK_FORMAT_R16G16_SFLOAT};
   if (copies_meant || dlss_motion.image != VK_NULL_HANDLE) {
     motion_shape = {.kind = VkMotionKind::PRESENT_COPY, .format = VK_FORMAT_R16G16_SFLOAT,
-                    .low_res = (copy_size.width < present_canvas.width || copy_size.height < present_canvas.height)};
+                    .low_res = !remap_motion && (copy_size.width < present_canvas.width || copy_size.height < present_canvas.height)};
   }
   if (const nr::SkipReason motion_skip = CheckMotion(Stage::PRESENT, motion_shape); motion_skip != nr::SkipReason::NONE) return SkipPresent(motion_skip, group);
   const sources::VkPresentTarget target = {
       .image = present_frame_.back_buffer.image,
-      .layout = LayoutOf(usage),
+      .layout = present_frame_.hudless ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : LayoutOf(usage),
       .size = present_frame_.back_buffer.size,
       .copy_format = copy_format_,
+      .image_format = vk::VkFormatOf(present_frame_.back_buffer.format),
       .encoding = *present_encoding_,
       .diffuse_white_nits = present_diffuse_white_nits_,
-      .transfer_strength = settings_.transfer_strength,
-      .color_strength = settings_.color_strength,
+      .transfer_strength = settings_.look.transfer_strength,
+      .color_strength = settings_.look.color_strength,
       .dlss_motion = (dlss_motion.image != VK_NULL_HANDLE ? &dlss_motion.ngx : nullptr),
       .dlss_motion_gap_size = ((copies_meant && dlss_motion.image == VK_NULL_HANDLE) ? copy_size : nr::Size{}),
       .launchpad_motion = (launchpad_wanted ? color::VkSampledView{.view = launchpad.view, .layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
@@ -583,7 +616,10 @@ sources::PipelineResult VkDlssContext::RunPresent(TriggerPoint point, vk::Usage 
       .launchpad_format = launchpad.format,
       .motion_scale_x = settings_.motion_scale_x,
       .motion_scale_y = settings_.motion_scale_y,
+      .dlss_motion_age = dlss_motion_age,
+      .motion_enabled = settings_.motion_vectors || settings_.launchpad_motion,
   };
+  if (present_frame_.hudless != present_hudless_) OwePresentReset();
   const sources::PipelineResult result =
       pipeline_->RecordPresent(buffer, target, controls_, present_reset_owed_, present_layout_, {.slice = slices_[group], .set = group});
   if (result.reason == nr::SkipReason::CREATE_FAILED && !present_create_failure_) {
@@ -610,6 +646,7 @@ sources::PipelineResult VkDlssContext::RunPresent(TriggerPoint point, vk::Usage 
   NoteResult(Stage::PRESENT, group, result, RecordingStatus::Scale::UNIT);
   present_reset_owed_ = (present_reset_owed_ && !result.nr_applied);
   if (result.nr_applied) {
+    present_hudless_ = present_frame_.hudless;
     trigger_used_ = point;
     if (point != logged_trigger_) {
       logged_trigger_ = point;
@@ -627,27 +664,21 @@ sources::PipelineResult VkDlssContext::RunPresent(TriggerPoint point, vk::Usage 
 }
 
 nr::Size VkDlssContext::SessionFrameSize() const {
-  if (NativePresent()) return canvas_size_;  // the settled canvas of the swap-chain image (SettleLayout, as Direct3D 12's Present path)
+  if (NativePresent()) return work_size_;  // the settled canvas of the swap-chain image (SettleLayout, as Direct3D 12's Present path)
   const bool dlss_placement = (placement_.placement == Placement::AFTER_DLSS || placement_.placement == Placement::BEFORE_UPSCALING);
-  return ((dlss_placement && !canvas_size_.Empty()) ? canvas_size_ : output_size_);
+  if (!dlss_placement || work_size_.Empty()) return output_size_;
+  return placement_.placement == Placement::BEFORE_UPSCALING ? sources::PreSrCanvasSize(work_size_) : work_size_;
 }
 
 sources::WorkLayout VkDlssContext::SettleLayout(nr::Size output, Stage stage, std::chrono::steady_clock::time_point now) {
-  // As DeviceContext::SettleLayout: StageLayoutTarget's target, settled, and Before upscaling's floor canvas. Pass 1's group works at Setup's Resolution,
-  // a later group at its stage's own.
   const bool pass1 = Pass1Group(chain_, stage);
-  const LayoutTarget target = StageLayoutTarget(settings_, output, stage, pass1, main_snapshot_, dlss_off_.Off());
   StageState& state = stages_[static_cast<size_t>(stage)];
-  const nr::Size image = state.settle.Update(sources::WorkSize(target.width, target.height, output), now, target.slider_held);
-  const nr::Size canvas = StageCanvas(image, stage);
+  const nr::foveation::Plan plan = SettleStagePlan(settings_, output, stage, pass1, main_snapshot_, dlss_off_.Off(), state.settle, now);
+  const nr::Size image = {plan.width, plan.height};
   state.work = image;
-  state.canvas = canvas;
-  if (pass1) {
-    work_size_ = image;
-    canvas_size_ = canvas;
-  }
-  session_->NoteFrameSize(static_cast<uint8_t>(stage), canvas);
-  return {.image = image, .canvas = canvas, .upsampling = settings_.upsampling};
+  if (pass1) work_size_ = image;
+  session_->NoteFrameSize(static_cast<uint8_t>(stage), StageCanvas(image, stage));
+  return {.image = image, .upsampling = settings_.upsampling, .foveation = plan.grid};
 }
 
 void VkDlssContext::UpdateSession(std::chrono::steady_clock::time_point now) {
@@ -970,7 +1001,7 @@ sources::PipelineResult VkDlssContext::OnDlssEvaluate(VkCommandBuffer buffer, co
   const std::optional<uint32_t> variant = color::VkColorPipeline::OutputVariantOf(output_format_);
   std::string color_problem;
   if (BeforeUpscaling()) {
-    // The padded canvas takes any render size: only the Color's own format can keep NR off.
+    // Format eligibility; smaller pre-SR inputs are padded by the pipeline.
     const bool color_image = (frame.color != nullptr && copies.color.Type == NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW);
     const VkFormat color_format = (color_image ? copies.color.Resource.ImageViewInfo.Format : VK_FORMAT_UNDEFINED);
     if (!color_image) {
@@ -990,8 +1021,6 @@ sources::PipelineResult VkDlssContext::OnDlssEvaluate(VkCommandBuffer buffer, co
       problem = "DLSS's output is not an image view";
     } else if (!nr::MeetsNrFloor(output_size_)) {
       skip = nr::SkipReason::FRAME_TOO_SMALL;
-      problem = std::format("NR needs a frame of at least {}x{} (DLSS's output region is {}x{})", nr::MIN_NR_LONG_SIDE, nr::MIN_NR_SHORT_SIDE,
-                            output_size_.width, output_size_.height);
     } else if (!variant) {
       skip = nr::SkipReason::UNSUPPORTED_FORMAT;
       problem = std::format("Unsupported DLSS output format on Vulkan (VkFormat {})", static_cast<int>(output_format_));
@@ -1047,7 +1076,8 @@ sources::PipelineResult VkDlssContext::OnDlssEvaluate(VkCommandBuffer buffer, co
                                          frame.mv_scale_x * settings_.motion_scale_x, frame.mv_scale_y * settings_.motion_scale_y, current + 1u,
                                          facts_.dlss_motion_upside_down,
                                          jitter.x * static_cast<float>(motion_region.width) * settings_.motion_scale_x,
-                                         jitter.y * static_cast<float>(motion_region.height) * settings_.motion_scale_y);  // a throw leaves the token open
+                                         jitter.y * static_cast<float>(motion_region.height) * settings_.motion_scale_y,
+                                         completion_->TrackMotion(list.open_token));  // a throw leaves the token open
       const bool copied = (write == sources::PresentMotionWrite::WRITTEN);
       switch (write) {
         case sources::PresentMotionWrite::WRITTEN:   ++counters.copies; break;
@@ -1083,7 +1113,7 @@ sources::PipelineResult VkDlssContext::OnDlssEvaluate(VkCommandBuffer buffer, co
     }
     return {.reason = reason};
   };
-  if (skip != nr::SkipReason::NONE) return skip_group(skip, false);
+  if (skip != nr::SkipReason::NONE) return skip_group(skip, skip == nr::SkipReason::FRAME_TOO_SMALL);
   if (session_->State() != nr::SessionState::ACTIVE) {
     stage.nr_applied = false;
     stage.skip_reason = nr::SkipReason::NONE;
@@ -1092,14 +1122,16 @@ sources::PipelineResult VkDlssContext::OnDlssEvaluate(VkCommandBuffer buffer, co
     }
     return {.reason = nr::SkipReason::NR_OFF};
   }
-  // Split chain: a later group the budget cut to no pass (or the Defaults view hides) skips before anything is recorded; its next recording starts afresh.
-  if (group > 0u && !session_->SliceRuns(slices_[group])) return skip_group(SliceSkipReason(settings_, slices_[group]), true);
+  // Split chain: a later group the budget cut to no pass skips before anything is recorded; its next recording starts afresh.
+  if (group > 0u && !session_->SliceRuns(slices_[group])) return skip_group(nr::SkipReason::BUDGET, true);
   // DLSS's output changed format while NR runs (an HDR toggle). Its pipelines are built at the next present, never inside the
   // game's evaluate (a first compile takes milliseconds): this one frame keeps DLSS's own output, and NR's history starts afresh after it.
   if (!pipeline_->Prepared(output_format_)) return skip_group(nr::SkipReason::PREPARING_FORMAT, true);
   // Never a different motion input from the one this load's features were first evaluated with.
+  const sources::WorkLayout work = sources::ResolveLayout(layout, output_size_);
   if (const nr::SkipReason motion_skip =
-          CheckMotion(Stage::AFTER_DLSS, MotionShapeOf(ReadDlssFrame(frame, copies, &copies.output, region, false).inputs, sources::ResolveLayout(layout, output_size_).canvas, false));
+          CheckMotion(Stage::AFTER_DLSS, MotionShapeOf(ReadDlssFrame(frame, copies, &copies.output, region, false).inputs, work.image,
+                                                     work.foveation.active()));
       motion_skip != nr::SkipReason::NONE) {
     return skip_group(motion_skip, true);
   }
@@ -1107,8 +1139,8 @@ sources::PipelineResult VkDlssContext::OnDlssEvaluate(VkCommandBuffer buffer, co
   // Pessimistic; only a frame that applies NR clears the owed reset.
   const bool reset_was_owed = std::exchange(stage.reset_owed, true);
   ApplyLookConfig(now, group);
-  // The game's reset, filtered once per evaluate: behind a Before upscaling group (split chain), the answer that group's recording got.
-  const bool game_reset = (before_reset ? *before_reset : reset_merger_.Filter(frame.reset, now));
+  // The game's reset, filtered once per evaluate: behind a Before upscaling group, use the answer that group received.
+  const bool game_reset = before_reset ? *before_reset : reset_merger_.Filter(frame.reset, now);
   const ReadFrame game = ReadDlssFrame(frame, copies, &copies.output, region, (game_reset || reset_was_owed));
   // The token is issued before recording (every mark taken while recording includes it) and stays open on the list; EndEvaluate sets
   // its event at the end of the hooked call, on every path. A token Before upscaling (or the Present motion copy) opened in this call is reused.
@@ -1148,8 +1180,8 @@ VkDlssContext::ReadFrame VkDlssContext::ReadDlssFrame(const ngx_hooks::DlssFrame
                                                          {
                                                              .encoding = settings_.encoding,
                                                              .diffuse_white_nits = settings_.diffuse_white_nits,
-                                                             .transfer_strength = settings_.transfer_strength,
-                                                             .color_strength = settings_.color_strength,
+                                                             .transfer_strength = settings_.look.transfer_strength,
+                                                             .color_strength = settings_.look.color_strength,
                                                              .motion_vectors = facts_.motion_at_dlss_stage.value_or(settings_.motion_vectors),
                                                              .motion_scale_x = settings_.motion_scale_x,
                                                              .motion_scale_y = settings_.motion_scale_y,
@@ -1195,7 +1227,7 @@ void VkDlssContext::DropOpenToken(VkListState& list) {
   if (list.first_token == token) {
     list.first_token = 0u;
   }
-  completion_->Timeline().Drop(std::span<const uint64_t>(&token, 1u));
+  completion_->Recycle(std::span<const uint64_t>(&token, 1u));
 }
 
 const NVSDK_NGX_Resource_VK* VkDlssContext::BeforeDlssEvaluate(VkCommandBuffer buffer, const ngx_hooks::DlssFrame& frame,
@@ -1209,8 +1241,8 @@ const NVSDK_NGX_Resource_VK* VkDlssContext::BeforeDlssEvaluate(VkCommandBuffer b
   if (torn_down_ || dropped_ || core_shut_down_) return nullptr;
   NoteDlssFeature(frame.serial);
   if (placement_.placement != Placement::BEFORE_UPSCALING || dlss_idle_) return nullptr;  // Before upscaling is always pass 1's group
-  // The work image is the settled size of the render region at the Resolution mode, and below the floor it is padded into the floor
-  // canvas. The set is keyed on it while the render region moves (the decode upsamples). The Session hears the canvas in every state.
+  // The work image follows the settled Resolution target; below the floor the pipeline mirror-pads it.
+  // The Session hears the canvas size in every state.
   frame_size_ = {frame.color_region.width, frame.color_region.height};
   const sources::WorkLayout layout = (frame_size_.Empty() ? sources::WorkLayout{} : SettleLayout(frame_size_, Stage::BEFORE_UPSCALING, now));
   if (session_->State() != nr::SessionState::ACTIVE) {
@@ -1218,12 +1250,23 @@ const NVSDK_NGX_Resource_VK* VkDlssContext::BeforeDlssEvaluate(VkCommandBuffer b
     return nullptr;
   }
   StageState& stage = stages_[static_cast<size_t>(Stage::BEFORE_UPSCALING)];
+  if (frame_size_.Empty()) {
+    stage.nr_applied = false;
+    stage.passes_run = 0u;
+    stage.skip_reason = nr::SkipReason::INVALID_INPUT;
+    stage.motion_source = sources::MotionSource::NONE;
+    stage.reset_owed = true;
+    status_.NoteSkip(nr::SkipReason::INVALID_INPUT, RecordingStatus::Reset::ALL);
+    return nullptr;
+  }
   {
-    // As After DLSS's. In a padded canvas the game's vectors reach NGX as an RG16F canvas copy (or the zero image).
+    // Match what the pipeline binds: RG16F at model size, or zero vectors if the source cannot be sampled.
     const nr::FrameInputs probe = ReadDlssFrame(frame, copies, (frame.color != nullptr ? &copies.color : nullptr), frame.color_region, false).inputs;
-    const nr::Size image = (layout.image.Empty() ? frame_size_ : layout.image);
-    const nr::Size canvas = sources::ResolveLayout(layout, frame_size_).canvas;
-    if (const nr::SkipReason motion_skip = CheckMotion(Stage::BEFORE_UPSCALING, MotionShapeOf(probe, canvas, canvas != image)); motion_skip != nr::SkipReason::NONE) {
+    const sources::WorkLayout work = sources::ResolveLayout(layout, frame_size_);
+    const nr::Size canvas = sources::PreSrCanvasSize(work.image);
+    if (const nr::SkipReason motion_skip =
+            CheckMotion(Stage::BEFORE_UPSCALING, MotionShapeOf(probe, canvas, canvas != work.image || work.foveation.active()));
+        motion_skip != nr::SkipReason::NONE) {
       status_.NoteSkip(motion_skip, RecordingStatus::Reset::ALL_BUT_MOTION);
       stage.nr_applied = false;
       stage.passes_run = 0u;
@@ -1305,16 +1348,16 @@ void VkDlssContext::EndEvaluate(VkCommandBuffer buffer, VkListState& list) {
   }
 }
 
-void VkDlssContext::Executed(std::span<const uint64_t> tokens, void* queue) {
+void VkDlssContext::Executed(std::span<const uint64_t> tokens, void* queue, VkQueue native_queue) {
   if (torn_down_ || dropped_) return;
-  completion_->Executed(tokens);
+  completion_->Executed(tokens, native_queue);
   // Split chain: where a split's DLSS-stage NR goes. A queue other than the effect queue keeps later groups off Present (UpdateChain).
   stage_work_.Executed(tokens, queue);
 }
 
-void VkDlssContext::Reexecuted(std::span<const uint64_t> tokens, uint64_t first_token, void* queue) {
+void VkDlssContext::Reexecuted(std::span<const uint64_t> tokens, uint64_t first_token, void* queue, VkQueue native_queue) {
   if (torn_down_ || dropped_) return;
-  completion_->Reexecuted(tokens, first_token, queue);
+  completion_->Reexecuted(tokens, first_token, queue, native_queue);
   stage_work_.Executed(tokens, queue);  // submitted again, maybe elsewhere: the latch and the completed-work check hear of it
 }
 
@@ -1435,6 +1478,7 @@ void VkDlssContext::Teardown() {
     return;
   }
   completion_->DeviceIdle();  // the game idled the device, so the flush below finds every token and frame complete
+  if (queue_order_) queue_order_->DestroyQueueDependencies();
   if (ring_) {
     ring_->Destroy();  // the idle covers the effect queue, where Uplift's own command buffers ran
   }
@@ -1459,30 +1503,14 @@ void VkDlssContext::Abandon() {
   Drop(false);
 }
 
-std::string VkDlssContext::DetailsLine() const {
-  if (core_shut_down_) return "Vulkan: the game shut NVIDIA's NGX down on this device; NR stays off here until the game restarts";
-  if (!WantsNr() && NrState() == nr::SessionState::OFF) return {};
-  const nr::SessionStatus status = (session_ ? session_->Status() : nr::SessionStatus{});
-  const uint64_t bytes = status.runtime_bytes.value_or(0u) + (pipeline_ ? pipeline_->HeldBytes() : 0u);
-  if (NativePresent()) {
-    // The route the card names, with what the Present path's own counters say (as the bridge's line does).
-    std::string line = std::format("Vulkan: NR runs natively on the game's Vulkan device ({:.0f} MiB; {})", static_cast<double>(bytes) / BYTES_PER_MIB, VK_FIRST_USE_NOTE);
-    if (busy_skips_ > 0u) {
-      line += std::format(", {} frame(s) without NR while Uplift's command buffers were busy", busy_skips_);
-    }
-    if (second_queue_) {
-      line += ", presents from a second queue";
-    }
-    return line;
-  }
-  return std::format("Vulkan: NR runs inside the game's frame (native Vulkan NR, {:.0f} MiB; {})", static_cast<double>(bytes) / BYTES_PER_MIB, VK_FIRST_USE_NOTE);
-}
-
-vk::NrImage VkDlssContext::PresentMotion() {
+vk::NrImage VkDlssContext::PresentMotion(uint64_t& age, VkQueue consumer, uint64_t max_age) {
+  age = 0u;
   // None once the copies stopped. The frame no longer advances then, so the last slot would be bound again at every present.
   if (!CanCopy() || !pipeline_) return {};
-  uint64_t age = 0u;
-  const vk::NrImage copy = pipeline_->PresentMotion(completion_->Timeline().CurrentFrame(), &age);
+  if (present_layout_.foveation.active()) max_age = 0u;
+  present_motion_consumer_ = consumer;  // PresentMotionGap judges readiness against the queue the present binds on
+  const vk::NrImage copy = pipeline_->PresentMotion(completion_->Timeline().CurrentFrame(), &age, max_age,
+      [this, consumer](const vk::NrCompletion::MotionProducer& producer) { return completion_->OrderedBefore(producer, consumer); });
   if (facts_.present_motion_copy) {
     PresentMotionCounters& counters = present_motion_counters_;
     ++counters.presents;
@@ -1522,7 +1550,16 @@ ui::MotionGap VkDlssContext::PresentMotionGap() const {
   if (!CanCopy() || !pipeline_) return ui::MotionGap::NONE;  // Setup greys DLSS's vectors with the fixed reason then
   // The latest evaluate's "no readable vectors" holds while the copies are not asked for, until an evaluate with readable ones.
   if (present_motion_gap_ != ui::MotionGap::NONE) return present_motion_gap_;
-  if (!facts_.present_motion_copy || !dlss_seen_ || pipeline_->HasPresentMotion(completion_->Timeline().CurrentFrame())) return ui::MotionGap::NONE;
+  const uint64_t max_age = present_layout_.foveation.active() ? 0u : sources::PRESENT_MOTION_MAX_AGE;
+  // The same queue the present binds with: a copy the GPU has not finished is not one this present can bind, so it reads as missing, not as present.
+  const sources::VkNrPipeline::MotionReady ready = present_motion_consumer_ == VK_NULL_HANDLE
+      ? sources::VkNrPipeline::MotionReady{}
+      : sources::VkNrPipeline::MotionReady{[this](const vk::NrCompletion::MotionProducer& producer) {
+          return completion_->OrderedBefore(producer, present_motion_consumer_);
+        }};
+  if (!facts_.present_motion_copy || !dlss_seen_ || pipeline_->HasPresentMotion(completion_->Timeline().CurrentFrame(), max_age, ready)) {
+    return ui::MotionGap::NONE;
+  }
   // No evaluate for a while is the game's DLSS pausing (a menu, a loading screen), not a busy slot or constants ring.
   return (dlss_paused_ ? ui::MotionGap::DLSS_PAUSED : ui::MotionGap::NO_COPY);
 }
@@ -1577,9 +1614,8 @@ ContextStatus VkDlssContext::Status() const {
     status.placement_line += " (Ray Reconstruction's input)";  // NR runs before RR denoises and upscales
   }
   status.dlss_seen = dlss_seen_;
-  status.dlss_latch_tripped = dlss_latch_tripped_;
   status.work = work_size_;  // both placements settle a work size (SettleLayout)
-  status.canvas = canvas_size_;
+  status.canvas = before_upscaling ? sources::PreSrCanvasSize(status.work) : status.work;
   status.blocked = blocked_reason_;
   status.claimed_elsewhere = claimed_elsewhere;
   status.output_problem = output_problem;
@@ -1595,18 +1631,16 @@ ContextStatus VkDlssContext::Status() const {
   const bool match_game_waiting = (settings_.resolution == ui::ResolutionMode::MATCH_GAME && (!main_snapshot_ || dlss_off_.Off()) && !before_upscaling);
   status.resolution_applied = (match_game_waiting ? ui::ResolutionMode::FULL : settings_.resolution);
   status.upsampling = settings_.upsampling;
-  if (!status.canvas.Empty() && (dlss_placement || native_present)) {
-    // As Direct3D 12's line: below the floor the render is padded into the canvas; below the output size the change returns through the upsampling.
+  if (!status.work.Empty() && (dlss_placement || native_present)) {
+    // As Direct3D 12's line: below the output size the change returns through the upsampling.
     std::string detail;
-    if (status.canvas != status.work) {
-      detail = std::format(" (a {}x{} render, padded)", status.work.width, status.work.height);
-    } else if (status.work != status.frame && !status.frame.Empty()) {
+    if (status.work != status.frame && !status.frame.Empty()) {
       detail = std::format(" of {}x{} ({})", status.frame.width, status.frame.height, (settings_.upsampling == color::Upsampling::CLASSIC ? "Classic" : "Edge-aware"));
     }
     if (match_game_waiting) {
       detail += " (Match game: waiting for DLSS)";
     }
-    status.work_line = std::format("Working at {}x{}{}", status.canvas.width, status.canvas.height, detail);
+    status.work_line = std::format("Working at {}x{}{}", status.work.width, status.work.height, detail);
   }
   if (status_.nr_applied && pipeline_) {
     status.exposure_line = sources::ExposureLine(pipeline_->LastExposure());
@@ -1657,7 +1691,7 @@ ContextStatus VkDlssContext::Status() const {
   if (dlss_placement) {
     status.ui_correction_note = "Not needed here: the HUD is drawn after NR";
   } else if (native_present) {
-    status.ui_correction_note = "Unavailable here: the HUD is already in this image; use the NR mask";  // as Direct3D 12's Present path
+    status.ui_correction_note = "Unavailable here: the HUD is already in this image; use UpliftMask.fx";  // as Direct3D 12's Present path
   }
   status.keep_faces_supported = (!pipeline_ || pipeline_->KeepFacesSupported());
   return status;

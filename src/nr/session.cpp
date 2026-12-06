@@ -8,6 +8,7 @@
 
 #include "memory_units.hpp"
 #include "nr/log.hpp"
+#include "nvfp4/NrFfnV2.h"
 
 namespace uplift::nr {
 namespace {
@@ -123,10 +124,10 @@ void Session::SetPassCount(uint32_t passes) {
 }
 
 void Session::SetCreateOptions(const std::array<uint32_t, MAX_PASSES>& presets, uint32_t performance) {
-  const bool network_changed = (presets_ != presets);
+  const bool create_changed = (presets_ != presets || performance_ != performance);
   presets_ = presets;
   performance_ = performance;
-  if (!network_changed) return;
+  if (!create_changed) return;
   budget_.ResetCalibration();  // another network must not inherit a cheaper calibration from the previous configuration
   // All passes and Keep faces share the runtime pool; the existing retired-feature wait prevents old and new networks from overlapping.
   RetireAllFeatures();
@@ -177,11 +178,18 @@ void Session::SetChain(std::span<const StageSlice> groups) {
 }
 
 bool Session::SliceRuns(const StageSlice& slice) const {
-  uint32_t end = std::min(pass_count_, passes_limit_);
-  if (pass_view_limit_ != 0u) {
-    end = std::min(end, pass_view_limit_);
-  }
+  const uint32_t end = std::min(pass_count_, passes_limit_);
   return slice.count > 0u && slice.first < end;
+}
+
+bool Session::SliceHasIntensity(const StageSlice& slice, const Controls& controls,
+                                std::span<const std::optional<Controls>> later) const {
+  const uint32_t end = std::min({pass_count_, passes_limit_, slice.first + slice.count});
+  for (uint32_t pass = slice.first; pass < end; ++pass) {
+    const Controls& effective = pass > 0u && pass - 1u < later.size() && later[pass - 1u] ? *later[pass - 1u] : controls;
+    if (!(effective.intensity <= 0.f)) return true;
+  }
+  return false;
 }
 
 void Session::NoteFacesWanted(bool wanted) {
@@ -523,7 +531,7 @@ bool Session::EnsureFeatures(ID3D12GraphicsCommandList* list, const PassChain& c
     }
     return live;
   };
-  // A pass-count decrease keeps its surplus features live and idle, as the Defaults view does: Evaluate runs the
+  // A pass-count decrease keeps its surplus features live and idle: Evaluate runs the
   // first `desired`. Under the pool rule, releasing them frees nothing while pass 1 lives (tools/nrspike's e10). They go with the
   // next rebuild, yield or disable, all of which empty the pool.
   bool rebuild = false;
@@ -704,7 +712,7 @@ EvaluateResult Session::Evaluate(ID3D12GraphicsCommandList* list, const PassChai
   }
   stage.last_size = chain.size;
   if (!SliceRuns(slice)) {
-    // Split chain: none of this slice's passes runs (the budget cut its group to 0, or the Defaults view shows fewer passes), so its stage skips. Its
+    // Split chain: none of this slice's passes runs (the budget cut its group to 0), so its stage skips. Its
     // passes did not run this frame: when they do again, each restarts its history.
     stage.evaluated_end = slice.first;
     const bool budget_cut = (slice.first < pass_count_ && slice.first >= passes_limit_);
@@ -715,6 +723,10 @@ EvaluateResult Session::Evaluate(ID3D12GraphicsCommandList* list, const PassChai
   const bool faces_wanted = (inputs.faces.wanted && inputs.resolver != nullptr);
   stage.faces_requested = faces_wanted;
   stage.faces_surface_bytes = (faces_wanted ? inputs.faces.surface_bytes : 0u);
+  const Mark scratch_mark = timeline_.MarkNow();
+  NrFfnV2::RecordingScope scratch([this, scratch_mark](std::shared_ptr<void> keep) {
+    timeline_.ReleaseAfter(scratch_mark, [keep = std::move(keep)] {});
+  });
   SkipReason reason = SkipReason::NONE;
   if (!EnsureFeatures(list, chain, slice, faces_wanted, inputs.faces.output != nullptr, &reason)) return {nullptr, 0u, reason};
   const bool faces_run = (faces_wanted && inputs.faces.output != nullptr && stage.face_feature != nullptr && stage.faces_pause == FacesPause::NONE);
@@ -723,28 +735,26 @@ EvaluateResult Session::Evaluate(ID3D12GraphicsCommandList* list, const PassChai
   ID3D12Resource* color = chain.a;
   ID3D12Resource* output = chain.b;
   const bool reset = stage.reset_pending || inputs.reset_hint;
-  // A pass-count decrease keeps its surplus features idle; Evaluate runs only the first `desired`, exactly
-  // as the Defaults view's pass_view_limit_ already narrows it, without a rebuild either. A pass that did not run
-  // the previous frame starts its history afresh (index >= evaluated_end, below). Split chain: the slice's live passes,
-  // in order, by their global index.
+  // A pass-count decrease keeps its surplus features idle; Evaluate runs only the first `desired`, without a
+  // rebuild. A pass that did not run the previous frame starts its history afresh (index >= evaluated_end,
+  // below). Split chain: the slice's live passes, in order, by their global index.
   const uint32_t desired = std::min(pass_count_, passes_limit_);
   const uint32_t slice_end = slice.first + slice.count;
   uint32_t run_end = slice.first;
   while (run_end < std::min(slice_end, desired) && features_[run_end]) {
     ++run_end;
   }
-  if (pass_view_limit_ != 0u) {
-    run_end = std::max(slice.first, std::min(run_end, pass_view_limit_));
-  }
   // A slice whose first pass the budget left unmade (a later pass of it is live from an earlier chain) runs nothing.
   if (run_end == slice.first) {
     stage.evaluated_end = slice.first;
     return {nullptr, 0u, SkipReason::BUDGET};
   }
+  bool first_pass_reset = false;
   for (uint32_t index = slice.first; index < run_end; ++index) {
     auto& feature = features_[index];
     // Chained history off is a diagnostic: every pass after the first starts fresh each frame.
     const bool pass_reset = reset || (!inputs.chained_history && index > 0u) || index >= stage.evaluated_end || stage_reset_owed_[index];
+    if (index == slice.first) first_pass_reset = pass_reset;
     // Pass n ≥ 2 runs with its own controls unless it follows pass 1.
     const std::optional<Controls>* const own =
         (index > 0u && index - 1u < inputs.later_passes.size() ? &inputs.later_passes[index - 1u] : nullptr);
@@ -753,6 +763,7 @@ EvaluateResult Session::Evaluate(ID3D12GraphicsCommandList* list, const PassChai
         .color = color,
         .output = output,
         .motion = inputs.motion,
+        .depth = inputs.depth,
         .motion_scale_x = inputs.motion_scale_x,
         .motion_scale_y = inputs.motion_scale_y,
         .control_mask = inputs.control_mask,
@@ -773,6 +784,9 @@ EvaluateResult Session::Evaluate(ID3D12GraphicsCommandList* list, const PassChai
       // the previous frame starts afresh), then the recombination of the two into that pass's result.
       evaluate_inputs.output = inputs.faces.output;
       evaluate_inputs.reset = (pass_reset || !stage.faces_evaluated);
+      // The character-mask twin needs NR's AutoMask; a game control mask would disable it.
+      // The user's main/later passes above retain the native mask.
+      evaluate_inputs.control_mask = {};
       host_.Transition(list, inputs.faces.output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       const NVSDK_NGX_Result twin_result = stage.face_feature->Evaluate(list, evaluate_inputs, inputs.faces.controls);
       host_.Transition(list, inputs.faces.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -789,6 +803,7 @@ EvaluateResult Session::Evaluate(ID3D12GraphicsCommandList* list, const PassChai
       }
     }
     if (NVSDK_NGX_FAILED(result)) {
+      stage.reset_pending = true;  // A partial evaluation must not become the next frame's history.
       ++consecutive_failures_;
       message_ = std::format("NR evaluate failed: {:#010x}", static_cast<uint32_t>(result));
       Log(LogLevel::WARN, message_);
@@ -796,7 +811,7 @@ EvaluateResult Session::Evaluate(ID3D12GraphicsCommandList* list, const PassChai
         EnterFailed(std::format("NR disabled after {} failed frames (last {:#010x})", consecutive_failures_,
                                 static_cast<uint32_t>(result)));
       }
-      return {nullptr, 0u, SkipReason::EVALUATE_FAILED};
+      return {nullptr, 0u, SkipReason::EVALUATE_FAILED, first_pass_reset};
     }
     if (index > 0u && inputs.resolver != nullptr) {
       inputs.resolver->ResolvePass(list, index, color, output);
@@ -809,12 +824,14 @@ EvaluateResult Session::Evaluate(ID3D12GraphicsCommandList* list, const PassChai
   std::fill(stage_reset_owed_.begin() + slice.first, stage_reset_owed_.begin() + run_end, false);
   stage.faces_evaluated = faces_ran;
   const uint32_t run = run_end - slice.first;
-  uint32_t wanted_end = std::min(slice_end, pass_count_);
-  if (pass_view_limit_ != 0u) {
-    wanted_end = std::min(wanted_end, pass_view_limit_);
+  // Depth is optional and may come and go between frames or stages. Report its absence once per session.
+  if (inputs.depth.resource == nullptr && !depth_without_logged_ && IsLogEnabled(LogLevel::INFO)) {
+    depth_without_logged_ = true;
+    Log(LogLevel::INFO, "Depth input: NR is running without DLSSNR.Depth (no depth reached it)");
   }
+  const uint32_t wanted_end = std::min(slice_end, pass_count_);
   const uint32_t wanted = wanted_end - slice.first;
-  return {color, run, (run < wanted ? SkipReason::BUDGET : SkipReason::NONE)};
+  return {color, run, (run < wanted ? SkipReason::BUDGET : SkipReason::NONE), first_pass_reset};
 }
 
 void Session::OnDeviceDestroyed() {
@@ -885,7 +902,6 @@ SessionStatus Session::Status() const {
   status.state = state_;
   status.legacy_runtime = host_.LegacyRuntime();
   status.passes_requested = pass_count_;
-  status.passes_live = LiveFeatureCount();
   if (const auto first = std::ranges::find_if(features_, [](const auto& feature) { return feature != nullptr; }); first != features_.end()) {
     status.capacity = (*first)->Capacity();
   }

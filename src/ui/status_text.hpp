@@ -89,7 +89,9 @@ struct SetupFacts {
   bool motion_auto = true;                              // MotionVectors = Auto: DLSS, else Launchpad, else Lumenite, else Off
   ResolutionMode preferred_resolution = ResolutionMode::FULL;
   float custom_scale = 100.f;
-  // What is possible now.
+  bool resolution_asymmetric = false;  // Custom's two scales are separate: the label shows both
+  float custom_scale_y = 100.f;
+  // What is possible now (§1.2).
   std::string_view dlss_unavailable;  // fixed: the bridges, OpenGL, the helper, hooks, ReShade, the latch, Vulkan's native problems
   // A DLSS stage that cannot run here although DLSS runs (the Direct3D 11 bridge cannot share its image): a fixed cause for that stage
   // alone; Present and DLSS's vectors stay as they are.
@@ -118,7 +120,6 @@ struct SetupFacts {
   bool uplift_mv_lumenite = false;     // UPLIFT_MV holds Lumenite's vectors now (the running provider reads as Lumenite, not Launchpad)
   bool match_game_readable = true;     // false on the bridges, OpenGL, the helper and Vulkan at Present
   bool match_game_at_dlss_stages = false;  // unreadable here, but a DLSS stage on this device reads it (Vulkan at Present)
-  std::string_view below_full_fixed;   // why the modes below Full cannot run (fixed); current producers leave it empty
   // What runs.
   std::optional<SourcePick> stage;   // the shown context's decided placement; none without a context
   std::optional<MotionPick> motion;  // the latest recording's provider while NR works; none otherwise
@@ -129,16 +130,16 @@ struct SetupFacts {
   bool motion_copied = false;  // DLSS's vectors, copied for Present
   color::Upsampling upsampling = color::Upsampling::EDGE_AWARE;
   nr::Size work;    // the settled work image
-  nr::Size canvas;  // NR's size: `work`, or the floor canvas it is padded into
+  nr::Size canvas;  // NR's network size, matching `work`
   nr::Size frame;   // what the mode scales: the output region; Before upscaling, the render region
   std::string_view api;
   uint32_t passes_run = 0u;
   uint32_t passes_requested = 1u;
-  uint64_t vram_bytes = 0u;
+  uint64_t vram_bytes = 0u;      // NR's runtime plus Uplift's intermediates
   std::string_view latch_note;  // the note line when there is no Why: the first non-empty, in this order
   std::string_view passes_note;
   std::string_view chain_note;  // split chain: "Pass 3 runs at After DLSS: frame generation is on" (ChainPlan::note)
-  std::string_view frame_generation_line;
+  std::string_view frame_generation_line;  // the working card's lowest-priority note
   // Split chain: passes 2..N's "Runs at" rows. `chain`: where each pass runs now, from the shown context's chain; without one, the stored picks
   // from pass 1's highlight, never backwards.
   uint32_t pass_count = 1u;
@@ -170,10 +171,9 @@ struct SetupView {
   std::string why;  // without "Why: "; empty unless a highlight is a temporary fallback from the preference
   bool stopped = false;  // SetupFacts::stopped; the highlights stay greyed too (SetupSettle never un-greys them)
   // Split chain: passes 2..10's rows ([0] is pass 2; only those below the pass count are resolved), whether passes can run at several stages
-  // here (otherwise every row is greyed with ONE_STAGE_REASON), and whether some pass runs at another stage than pass 1 (the pass trees name the stage).
+  // here (otherwise every row is greyed with ONE_STAGE_REASON); each row's starts_group marks a change of stage.
   std::array<PassStageRow, MAX_PASSES - 1u> pass_stages = {};
   bool split_capable = false;
-  bool chain_split = false;
   // The game's DLSS is Ray Reconstruction and Before upscaling may run on it here: its tip says what NR then works on.
   bool before_upscaling_on_rr = false;
 };
@@ -253,14 +253,67 @@ struct StatusView {
 // One status line for the overlay; only ACTIVE shows the detail.
 [[nodiscard]] std::string FormatStatusLine(const StatusView& view);
 
-// "Frame generation: on (2x, NGX)", "Frame generation: on (3x)", "Frame generation: off".
+// The working card's frame-generation note, including the detector source.
 [[nodiscard]] std::string FormatFrameGenerationLine(bool active, uint32_t multiplier, bool from_ngx);
-// With frame generation on, every pass beyond the first can push it past its frame budget.
+// The frame-rate row (addon/frame_rate.hpp): real frames per second, and the rate frame generation
+// presents -- the provider's counted batch, or real x the measured multiplier (then `output_estimated`).
+// Empty while the measurement is stale or missing.
+[[nodiscard]] std::string FormatFrameRateLine(uint32_t real_milli, uint32_t output_milli, bool output_estimated, uint64_t age_ms);
+
+// The DLSS / Reflex card's status block: observed runtime state and explicitly named preset selections.
+// Each returns an empty string when it has nothing to say, and each is ONE format string
+// (Localize matches whole lines, never a concatenation).
+// Preset names describe the panel's selection, not proof of a backend model change.
+[[nodiscard]] std::string FormatDlssLive(const std::string& mode_name, const std::string& preset_name, uint32_t render_width,
+                                        uint32_t render_height, uint32_t output_width, uint32_t output_height);
+[[nodiscard]] std::string FormatRrLive(const std::string& preset_name);
+[[nodiscard]] std::string FormatFgPresetLive(const std::string& preset_name, bool pending_drain);
+[[nodiscard]] std::string FormatMultiplierLive(bool dynamic, uint32_t multiplier, bool panel_multiplier, uint32_t panel_choice);
+struct HudInputsFacts {
+  bool wanted = false, streamline = false, off_applied = false, refused = false, unsupported = false;
+  bool hudless_recent = false, opacity_recent = false;
+  uint64_t hudless_tags = 0u, opacity_tags = 0u, fg_evaluates = 0u;
+  uint32_t presented_batch = 0u;
+};
+[[nodiscard]] std::string FormatHudInputsLive(const HudInputsFacts& facts);
+[[nodiscard]] std::string FormatHudInputsTags(const HudInputsFacts& facts);
+[[nodiscard]] std::string FormatReflexLive(bool known, uint32_t mode, uint32_t fps_cap, bool rejected, bool unavailable);
+// The XMX mode's own line (src/xmx/): whether Intel's generator is the one producing frames, and
+// why it is not when the mode is on. Empty when the mode is off (the caller does not draw it).
+struct XmxFacts {
+  bool generation = false;   // XeFG produced the last frame (not the core's own generation)
+  bool hooked = false;       // the mode can serve this game's DLSS-G (its Intel files passed Preflight)
+  bool evaluating = false;   // DLSS-G called the generator within the last two seconds
+  std::string_view failure;  // why the mode could not start; empty when it did
+  std::string_view idle;     // why the last evaluate produced no frame; empty when it did
+  // The tensor-core route (src/xmx/vendor/cuda/): "active" only says it installed. Zero launches
+  // while generating, or any fallback at all, means layers stopped going through the tensor cores.
+  uint32_t layers = 0;
+  uint64_t launches = 0;
+  uint64_t fallbacks = 0;
+};
+[[nodiscard]] std::string FormatXmxLive(const XmxFacts& facts);
+
+// Dynamic MFG's own line: the panel's choice, and which gate holds it back when it is on but not in force.
+struct DynamicMfgFacts {
+  bool wanted = false;          // the panel turned it on
+  bool in_force = false;        // the runtime accepted eDynamic
+  bool ready = false;           // every gate allows it right now
+  bool support_known = false;   // the runtime has reported bIsDynamicMFGSupported
+  bool supported = false;       // ... and the answer was yes
+  bool declined = false;        // the runtime refused a submission
+  bool d3d12 = false;           // the game's API (Dynamic MFG is Direct3D 12 only)
+  uint32_t multiplier = 1u;      // the presented frames per real frame the runtime last accepted
+  uint32_t target_fps = 0u;      // the panel's dynamic target; 0 = the display's own refresh rate
+};
+[[nodiscard]] std::string FormatDynamicMfgLive(const DynamicMfgFacts& facts);
+
+// With frame generation on, every pass beyond the first can push it past its frame budget ([V7] §4.2).
 [[nodiscard]] std::optional<std::string> FrameGenerationWarning(bool active, uint32_t passes);
 
 // Keep faces: what decides whether Keep faces can run on the shown device. NR's Character mask (DLSSNR.UseAutoMask), which the extra run
-// needs, is forced off by NR whenever a DLSSNR.ControlMask is bound; Uplift binds none anywhere (its NR mask, UPLIFT_MASK, is applied after NR, in the
-// compose), so that never greys it.
+// needs, is forced off by NR whenever a DLSSNR.ControlMask is bound. The extra character-mask run always clears that binding.
+// UPLIFT_MASK is applied after NR, in the compose.
 struct KeepFacesFacts {
   bool nr_runs = true;       // Uplift runs NR on this kind of device
   bool gpu_ready = true;  // the GPU loads and stores the formats the recombination needs (as the look stage's), and its pipeline was built
@@ -298,9 +351,7 @@ enum class CardStage : uint8_t {
 };
 enum class CardButton : uint8_t {
   NONE,
-  TURN_ON,
-  RETRY_NOW,  // with the device-removal latch set, the overlay says "Retry now and clear the latch"
-  CLEAR_LATCH,
+  RETRY_NOW,
 };
 struct StatusCard {
   CardStage stage = CardStage::SWITCH;

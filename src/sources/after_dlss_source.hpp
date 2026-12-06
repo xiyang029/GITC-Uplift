@@ -5,10 +5,12 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <type_traits>
 
 #include "color/encoding.hpp"
 #include "ngx_hooks/dlss_capture.hpp"
 #include "nr/timeline.hpp"
+#include "nr/log.hpp"
 #include "nr/types.hpp"
 #include "sources/nr_pipeline.hpp"
 #include "state/compute_shadow.hpp"
@@ -28,17 +30,44 @@ class DlssFrameHost {
   virtual void ReplayState(state::RestoreMode mode) = 0;
   // The recording's completion token travels with the list: submitted and stamped with it.
   virtual void AttachToken(uint64_t token) = 0;
+  [[nodiscard]] virtual uint64_t RecordingToken() const { return 0u; }
+  [[nodiscard]] virtual ID3D12Resource* SharedMask() const { return nullptr; }
+  [[nodiscard]] virtual ID3D12Resource* PreSrOutput() const { return nullptr; }
+};
+
+// Adjacent input capture and NR share one token and one restore. A skipped source cannot
+// drop a token another source has already used. The wrapper lives only for one evaluate.
+class DlssRecordingBatch final : public DlssFrameHost {
+ public:
+  DlssRecordingBatch(DlssFrameHost& host, state::RestoreMode restore) : host_(host), restore_(restore) {}
+  ~DlssRecordingBatch() override {
+    if (token_ == 0u) return;
+    try { host_.ReplayState(restore_); } catch (...) {
+      try { nr::Log(nr::LogLevel::ERR, "could not restore compute state after an NR recording batch"); } catch (...) {}
+    }
+  }
+  ID3D12GraphicsCommandList* NativeList() override { return host_.NativeList(); }
+  bool StateKnown() override { return host_.StateKnown(); }
+  void ReplayState(state::RestoreMode restore) override { restore_ = restore; }
+  void AttachToken(uint64_t token) override { host_.AttachToken(token); token_ = token; }
+  uint64_t RecordingToken() const override { return token_; }
+  ID3D12Resource* SharedMask() const override { return host_.SharedMask(); }
+  ID3D12Resource* PreSrOutput() const override { return host_.PreSrOutput(); }
+ private:
+  DlssFrameHost& host_;
+  state::RestoreMode restore_;
+  uint64_t token_ = 0u;
 };
 
 struct AfterDlssConfig {
-  color::Encoding encoding = color::Encoding::AUTO;       // the Encoding setting; AUTO follows DLSS's IsHDR
+  color::Encoding encoding = color::Encoding::AUTO;       // native routes resolve AUTO from Uplift's output policy; ordinary DLSS follows IsHDR
   float diffuse_white_nits = 0.f;                         // 0: automatic for the resolved encoding
   float transfer_strength = 1.f;
   float color_strength = 1.f;
   bool motion_vectors = true;                             // false: MotionVectors = None, the all-zero texture
-  float motion_scale_x = 1.f;                             // MotionScaleX/Y, times DLSS's MV.Scale
+  float motion_scale_x = 1.f;                             // MotionScaleX/Y; ordinary DLSS additionally applies its MV.Scale
   float motion_scale_y = 1.f;
-  std::optional<bool> depth_inverted;                     // DepthDirection; nullopt = Game (DLSS's create flag)
+  std::optional<bool> depth_inverted;                     // DepthDirection; nullopt = ordinary DLSS's flag, non-inverted on native routes
   bool chained_history = true;                            // ChainedHistory
   state::RestoreMode restore = state::RestoreMode::FULL;  // StateRestore
   nr::Controls controls;
@@ -65,10 +94,25 @@ struct GameFrame {
 // Split chain: a recorded result carries that token, which a later stage group's recording waits to see completed (Timeline::StageWorkDone).
 template <class Record>
 PipelineResult RecordOnGameList(DlssFrameHost& host, nr::Timeline& timeline, state::RestoreMode restore, Record&& record) {
+  if (const uint64_t shared = host.RecordingToken(); shared != 0u) {
+    PipelineResult result;
+    if constexpr (std::is_invocable_v<Record, uint64_t>) result = record(shared);
+    else result = record();
+    if (result.recorded) {
+      host.ReplayState(restore);
+      result.token = shared;
+    }
+    return result;
+  }
   const uint64_t token = timeline.IssueToken();  // before recording, so every mark taken while recording includes it
   bool attached = false;
   try {
-    PipelineResult result = record();
+    PipelineResult result;
+    if constexpr (std::is_invocable_v<Record, uint64_t>) {
+      result = record(token);
+    } else {
+      result = record();
+    }
     if (!result.recorded) {
       timeline.Drop(std::span<const uint64_t>(&token, 1u));
       return result;
@@ -93,14 +137,12 @@ PipelineResult RecordOnGameList(DlssFrameHost& host, nr::Timeline& timeline, sta
 class AfterDlssSource {
  public:
   AfterDlssSource(NrPipeline& pipeline, nr::Timeline& timeline);
+  [[nodiscard]] NrPipeline& Pipeline() { return pipeline_; }
 
   PipelineResult Run(DlssFrameHost& host, const ngx_hooks::DlssFrame& frame, bool reset_hint, const AfterDlssConfig& config);
   // An evaluate Run never saw (the Direct3D 11 bridge skipped it before recording) did not apply NR either: the next one that
   // does starts its history afresh, as Run's own skips owe it.
   void OweReset() { reset_owed_ = true; }
-  [[nodiscard]] bool ResetOwed() const { return reset_owed_; }
-  // Auto is scene-linear (Linear BT.709) for an IsHDR feature and display-referred sRGB otherwise.
-  [[nodiscard]] static color::Encoding ResolveEncoding(color::Encoding setting, bool is_hdr);
 
  private:
   NrPipeline& pipeline_;

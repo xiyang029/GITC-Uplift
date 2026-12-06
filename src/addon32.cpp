@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -30,6 +31,7 @@
 #include "addon/nr_claim.hpp"
 #include "addon/removal_latch.hpp"
 #include "addon/reshade_api.hpp"
+#include "addon/panel_renderer.hpp"
 #include "addon/reshade_config_store.hpp"
 #include "addon/reshade_version.hpp"
 #include "addon/reshade_vk_host.hpp"
@@ -83,9 +85,12 @@ struct DeviceEntry32 {
 struct AddonState32 {
   std::shared_mutex mutex;
   addon::ReshadeConfigStore config;
+  addon::PanelRenderer panel_renderer;
   ui::Settings settings;
   ui::EnabledPoller poller;
   ui::OverlayState overlay;
+  addon::SwapchainSelector input_runtime;
+  std::unordered_set<api::effect_runtime*> reshade_open_runtimes;
   std::unordered_map<api::device*, DeviceEntry32> devices;
   std::vector<api::effect_runtime*> runtimes;
   addon::NrClaim claim;  // at most one device runs NR
@@ -218,7 +223,6 @@ void OnPresent(api::command_queue* queue, api::swapchain* swapchain, const api::
                                            .marker = entry.marker,
                                            .early_marker = early_marker,
                                            .settings = &settings,
-                                           .overlay = &state.overlay,
                                            .nr_allowed = nr_allowed,
                                            .claimed_elsewhere = (settings.enabled && !nr_allowed && state.claim.Owner() != device),
                                            .now = now,
@@ -253,24 +257,30 @@ void OnFinishEffects(api::effect_runtime* runtime, api::command_list* cmd_list, 
 
 void OnReshadePresent(api::effect_runtime* runtime) {
   try {
-    const std::unique_lock lock(g_state->mutex);
+    std::unique_lock lock(g_state->mutex);
     AddonState32& state = *g_state;
     const auto found = state.devices.find(runtime->get_device());
     if (found != state.devices.end() && found->second.runtime == runtime) {
       found->second.helper.trigger.EndFrame();
       found->second.motion_links.early.BeginObserving();
     }
+    if (!addon::host::OwnsPanelInput(state, runtime)) return;
     ui::ExpireKeyCapture(&state.overlay, std::chrono::steady_clock::now());
-    if (state.overlay.key_captured_this_frame) {
-      // The press that bound the hotkey is still in this frame's input: do not let it toggle Enable.
-      state.overlay.key_captured_this_frame = false;
+    // The panel hotkey toggles this panel only; ReShade's own key is never touched. The two windows exclude each other:
+    // opening this one closes ReShade's first, and ReShade opening its own closes this one (host::OnOpenOverlay).
+    const uint32_t panel_key = state.settings.panel_key;
+    const bool panel_key_pressed = panel_key != 0u && runtime->is_key_pressed(panel_key);
+    // Only capture game input if the standalone panel actually draws. A press that closes it blocks nothing: from the next
+    // frame on the panel is gone, so the game must have its input back at once.
+    const bool panel_drew = std::exchange(state.overlay.panel_drew, false);
+    if (state.overlay.panel_open && panel_drew && !panel_key_pressed) runtime->block_input_next_frame();
+    if (ui::ConsumeHotkeyInput(&state.overlay).capture_owns_press) return;
+    if (panel_key_pressed) {
+      addon::host::TogglePanel(state, runtime, lock, SaveAndApply);
       return;
     }
     const uint32_t key = state.settings.enable_key;
-    if (key == 0u || state.overlay.capturing_key || !runtime->is_key_pressed(key)) return;
-    if (found == state.devices.end()) return;
-    [[maybe_unused]] const auto& [device, entry] = *found;
-    if (entry.runtime != runtime) return;  // toggle once per frame: the primary swap chain's runtime only
+    if (key == 0u || !runtime->is_key_pressed(key)) return;
     state.settings.enabled = !state.settings.enabled;
     nr::Logf(nr::LogLevel::INFO, "Hotkey: NR {}", (state.settings.enabled ? "enabled" : "disabled"));
     SaveAndApply(&state);
@@ -278,10 +288,15 @@ void OnReshadePresent(api::effect_runtime* runtime) {
   UPLIFT_CATCH("reshade_present", )
 }
 
-void OnDrawOverlay(api::effect_runtime* runtime) {
+// Build the view and submit the panel only while it is open.
+void OnReshadeOverlay(api::effect_runtime* runtime) {
   try {
     const std::unique_lock lock(g_state->mutex);
     AddonState32& state = *g_state;
+    if (!addon::host::OwnsPanelInput(state, runtime) || !state.overlay.panel_open || state.overlay.reshade_overlay_open) {
+      state.panel_renderer.Suspend(runtime);
+      return;
+    }
     const auto now = std::chrono::steady_clock::now();
     ui::OverlayView view = {.status_line = "OFF", .last_key_pressed = runtime->last_key_pressed()};
     view.dlss_unavailable = std::string(ui::BRIDGED_DLSS_REASON);  // no DLSS placement without a Direct3D 12 game
@@ -307,10 +322,9 @@ void OnDrawOverlay(api::effect_runtime* runtime) {
     }
     view.before_fg_unavailable = "Before FG needs a game-facing 64-bit Streamline integration";
     view.AddStartupLocks(state.settings, overlay_api == api::device_api::vulkan, overlay_api == api::device_api::d3d9);
-    if (ui::DrawOverlay(view, &state.settings, &state.overlay)) {
+    const bool edited = state.panel_renderer.Draw(runtime, view, &state.settings, &state.overlay);
+    if (edited) {
       SaveAndApply(&state);
-    } else if (state.overlay.language_changed) {
-      ui::SaveSettings(state.settings, &state.config);
     }
     // Retry now, decided by the card's button: a stopped helper starts afresh; otherwise the next FRAME carries it.
     if (std::exchange(state.overlay.retry_now, false)) {
@@ -373,11 +387,15 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
   reshade::register_event<reshade::addon_event::present>(OnPresent);
   reshade::register_event<reshade::addon_event::reshade_render_technique>(OnRenderTechnique);
   reshade::register_event<reshade::addon_event::reshade_finish_effects>(OnFinishEffects);
-  reshade::register_event<reshade::addon_event::reshade_open_overlay>(addon::host::OnOpenOverlay<g_state>);
+  reshade::register_event<reshade::addon_event::reshade_open_overlay>(addon::host::OnOpenOverlay<g_state, SaveAndApply>);
+  // The panel's own window is drawn here: ReShade dispatches this inside its ImGui frame, so a window opened from it is
+  // drawn by the same frame (and block_input_next_frame is what keeps its clicks out of the game).
+  reshade::register_event<reshade::addon_event::reshade_overlay>(OnReshadeOverlay);
   reshade::register_event<reshade::addon_event::reshade_present>(OnReshadePresent);
   addon::RegisterCreateDeviceEvent(&addon::host::OnCreateDevice<g_state, NOTE_INSTANCE_API_VERSION>);
   addon::RegisterCreateSwapchainEvent(reshade_vulkan_events);  // copy access on a Vulkan swap chain's images (event 97, raw)
-  reshade::register_overlay(addon::host::OVERLAY_TITLE, OnDrawOverlay);
+  // No register_overlay: the panel is its own window (reshade_overlay above). A tab in ReShade's strip would draw the
+  // same rows a second time and leave "GITC Uplift" in the strip ReShade shows for every add-on.
 
   nr::Logf(nr::LogLevel::INFO, "Uplift {} (32-bit) registered (ReShade API {}, Dear ImGui {}, ReShade {})", UPLIFT_VERSION,
            RESHADE_API_VERSION, IMGUI_VERSION_NUM,
@@ -397,11 +415,15 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon_module, HMODULE 
 }
 
 BOOL APIENTRY DllMain(HMODULE /*module*/, DWORD reason, LPVOID reserved) {
-  // Outside ReShade the add-on refuses to load. Inside it, ReShade calls AddonInit next. The Ex pending marker is deleted only by a
-  // 9Ex device's second present event (its first Present returned) or its destruction, never here: a game that
+  // No ReShade check here: get_reshade_module_handle() finds ReShade by enumerating the process modules and
+  // caches that first answer for the process. In a game whose loader hides ReShade from that enumeration
+  // (Denuvo's virtualised loaders do), the call would refuse the load with ERROR_DLL_INIT_FAILED (1114) and
+  // leave the cached handle null for the AddonInit that never ran. ReShade passes its own module to AddonInit,
+  // where register_addon refuses a load without one: outside ReShade the add-on now only sits in memory.
+  // The Ex pending marker is deleted only by a
+  // 9Ex device's second present event (its first Present returned) or its destruction (design §2.9), never here: a game that
   // quits cleanly after a refused CreateDeviceEx is the case the marker exists for.
-  if (addon::host::RefusesLoad(reason)) return FALSE;
-  // The process is ending (not a FreeLibrary): a clean exit clears the Vulkan pending marker. No lock, no allocation.
+  // The process is ending (not a FreeLibrary): a clean exit clears the Vulkan pending marker (batch 2 review I-3). No lock, no allocation.
   if (addon::host::ProcessEnding(reason, reserved)) {
     vk::DeviceHook::NoteProcessExit();
   }

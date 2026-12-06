@@ -16,8 +16,10 @@ uint32_t BeforeFgConfigCount(const BeforeFgInputs& inputs) {
 
 bool BeforeFgActive(const BeforeFgInputs& inputs) {
   const bool detected = inputs.ngx_live || (inputs.route == BeforeFgRoute::DX12 && inputs.measured_cadence);
-  return inputs.enabled && inputs.requested == ui::Settings::FgPresent::BEFORE
-      && streamline::FrameGenerationActive(inputs.mode, detected);
+  if (!inputs.enabled) return false;
+  if (inputs.panel_multiplier_off) return inputs.ui_correction && inputs.game_requests_fg;
+  if (inputs.requested != ui::Settings::FgPresent::BEFORE) return false;
+  return streamline::FrameGenerationActive(inputs.mode, detected);
 }
 
 bool BeforeFgOuterMotionCandidate(const BeforeFgInputs& inputs) {
@@ -57,7 +59,6 @@ void ApplyOuterInputs(FrameSettings& settings, FrameFacts& facts, OuterInputActi
 BeforeFgDecision DecideBeforeFg(const BeforeFgInputs& inputs) {
   BeforeFgDecision decision;
   decision.active = BeforeFgActive(inputs);
-  decision.outer_motion_candidate = BeforeFgOuterMotionCandidate(inputs);
 
   if (inputs.route == BeforeFgRoute::UNSUPPORTED_BRIDGE) {
     decision.state = decision.active ? BeforeFgState::UNAVAILABLE : BeforeFgState::ORDINARY;

@@ -71,7 +71,6 @@ class RemoteNr final : public NrLink {
   [[nodiscard]] DWORD Pid() const { return pid_; }
   // Presents that could not send a FRAME because a request was still outstanding (the helper was busy) while its Session was ACTIVE:
   // the loads that answer late by design are not counted.
-  [[nodiscard]] uint64_t BusyFrames() const { return busy_frames_; }
 
   // NrLink:
   std::optional<ipc::Reply> Run(const ipc::Run& run) override;
@@ -115,7 +114,6 @@ class RemoteNr final : public NrLink {
   std::string failure_;
   Outstanding outstanding_;
   bool frame_sent_ = false;
-  uint64_t busy_frames_ = 0u;
   ipc::Status last_status_;
   uint64_t status_generation_ = 0u;  // the settings generation the last status was produced under
   uint64_t frame_generation_ = 0u;   // the settings generation of the newest FRAME sent (a RUN follows its FRAME's)

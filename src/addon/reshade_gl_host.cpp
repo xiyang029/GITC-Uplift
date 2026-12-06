@@ -1,8 +1,5 @@
 #include "addon/reshade_gl_host.hpp"
 
-#include <dxgi.h>
-#include <wrl/client.h>
-
 #include <optional>
 
 #include "addon/environment.hpp"
@@ -46,19 +43,7 @@ bool GlAdapterLuid(const gl::Functions& gl, LUID* luid, std::string* error) {
       found = true;
     }
   }
-  if (!found) {
-    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
-    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-    DXGI_ADAPTER_DESC1 description = {};
-    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
-      for (UINT index = 0u; !found && SUCCEEDED(factory->EnumAdapters1(index, &adapter)); ++index) {
-        if (SUCCEEDED(adapter->GetDesc1(&description)) && description.VendorId == NVIDIA_VENDOR_ID) {
-          *luid = description.AdapterLuid;
-          found = true;
-        }
-      }
-    }
-  }
+  if (!found) found = FindNvidiaAdapterLuid(luid);
   if (!found) {
     *error = "the game's adapter could not be identified";
   }

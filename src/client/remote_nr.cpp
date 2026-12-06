@@ -257,11 +257,6 @@ std::optional<ipc::Reply> RemoteNr::Present(bool enabled, const ipc::Frame& fram
         }
         break;
       case ipc::HelperLauncher::Wait::PENDING:
-        // "Busy" is a helper that could not keep up while NR was up. The first FRAME's NGX load (no status yet, or a Session that is
-        // not ACTIVE) answers late by design and is not counted, or every first enable would show the note.
-        if (have_status_ && last_status_.session_state == static_cast<uint32_t>(nr::SessionState::ACTIVE)) {
-          ++busy_frames_;
-        }
         if (const std::optional<std::chrono::seconds> waited = launcher_->Hung(now)) {
           Fail(std::format("It did not answer a request for {} s", waited->count()));
         }

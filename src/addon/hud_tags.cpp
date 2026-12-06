@@ -1,11 +1,12 @@
 #include "addon/hud_tags.hpp"
 
 #include <algorithm>
-#include <cstring>
+#include <string_view>
 
 #include <unknwn.h>
 
 #include "addon/sl_tag_layout.hpp"
+#include "nr/log.hpp"
 
 namespace uplift::addon {
 namespace {
@@ -16,15 +17,17 @@ constexpr uintptr_t NO_FRAME = 0u;
 
 IUnknown* AsUnknown(uint64_t native) { return reinterpret_cast<IUnknown*>(static_cast<uintptr_t>(native)); }
 
-uint32_t ViewportId(const void* viewport) {
-  if (viewport == nullptr) return 0u;
-  uint32_t id = 0u;
-  std::memcpy(&id, static_cast<const uint8_t*>(viewport) + sl_layout::VIEWPORT_ID_OFFSET, sizeof(id));
-  return id;
+std::string_view BufferTypeName(sl::BufferType type) {
+  switch (type) {
+    case sl::kBufferTypeHUDLessColor: return "HUDLessColor";
+    case sl::kBufferTypeUIColorAndAlpha: return "UIColorAndAlpha";
+    case sl::kBufferTypeUIAlpha: return "UIAlpha";
+    default: return "other";
+  }
 }
 
-TaggedImage Read(const sl_layout::ResourceTag& tag) {
-  const sl_layout::Resource& resource = *tag.resource;
+TaggedImage Read(const sl::ResourceTag& tag) {
+  const sl::Resource& resource = *tag.resource;
   TaggedImage image = {
       .native = reinterpret_cast<uint64_t>(resource.native),
       .state = resource.state,
@@ -34,13 +37,12 @@ TaggedImage Read(const sl_layout::ResourceTag& tag) {
       .extent_w = tag.extent.width,
       .extent_h = tag.extent.height,
   };
-  if (resource.base.type == sl_layout::RESOURCE_TYPE) {
+  if (HasHudResourceDescription(resource)) {
     image.described = true;
     image.width = resource.width;
     image.height = resource.height;
-    image.format = resource.native_format;
-    image.mips = resource.mip_levels;
-    image.layers = resource.array_layers;
+    image.format = resource.nativeFormat;
+    image.layers = resource.arrayLayers;
     image.samples = 1u;  // sl::Resource carries no sample count; Direct3D 12 asks the resource itself
     image.usage = resource.usage;
   }
@@ -64,31 +66,32 @@ void HudTags::SetStoring(bool storing) noexcept {
   if (!storing) ClearLocked();
 }
 
-void HudTags::Record(const void* viewport, const void* tags, uint32_t count) noexcept {
+void HudTags::Record(const sl::ViewportHandle* viewport, const sl::ResourceTag* tags, uint32_t count) noexcept {
   const std::lock_guard lock(mutex_);
   RecordLocked(NO_FRAME, viewport, tags, count);
 }
 
-void HudTags::RecordForFrame(const void* frame, const void* viewport, const void* tags, uint32_t count) noexcept {
-  // The token arrives as a reference to an abstract Streamline object; a game may pass a null one (MFG Unlocker
-  // records a crash from reading it). Test its address through a volatile so the null test is not folded away.
-  const void* volatile address = frame;
-  if (address == nullptr) return;
+void HudTags::RecordForFrame(const sl::FrameToken* frame, const sl::ViewportHandle* viewport, const sl::ResourceTag* tags, uint32_t count) noexcept {
+  if (frame == nullptr) return;
   const std::lock_guard lock(mutex_);
-  RecordLocked(reinterpret_cast<uintptr_t>(address), viewport, tags, count);
+  RecordLocked(reinterpret_cast<uintptr_t>(frame), viewport, tags, count);
 }
 
-void HudTags::RecordLocked(uintptr_t key, const void* viewport, const void* tags, uint32_t count) {
-  if (!storing_ || api_ == TagApi::UNKNOWN || tags == nullptr) return;
-  const uint32_t viewport_id = ViewportId(viewport);
-  const auto* const list = static_cast<const sl_layout::ResourceTag*>(tags);
+void HudTags::RecordLocked(uintptr_t key, const sl::ViewportHandle* viewport, const sl::ResourceTag* tags, uint32_t count) {
+  if (api_ == TagApi::UNKNOWN || tags == nullptr) return;
+  const uint32_t viewport_id = storing_ && viewport ? static_cast<uint32_t>(*viewport) : 0u;
   for (uint32_t index = 0u; index < count; ++index) {
-    const sl_layout::ResourceTag& tag = list[index];
-    if (!(tag.base.type == sl_layout::RESOURCE_TAG_TYPE)) continue;
+    const sl::ResourceTag& tag = tags[index];
+    if (tag.structType != sl::ResourceTag::s_structType) continue;
+    if (std::ranges::find(observed_types_, tag.type) == observed_types_.end()) {
+      observed_types_.push_back(tag.type);
+      nr::Logf(nr::LogLevel::INFO, "Streamline ResourceTag BufferType {} ({}) observed", tag.type, BufferTypeName(tag.type));
+    }
+    if (!storing_) continue;
     size_t slot = SLOTS;
-    if (tag.type == sl_layout::HUDLESS_COLOR) slot = SLOT_HUDLESS;
-    if (tag.type == sl_layout::UI_ALPHA) slot = SLOT_ALPHA;
-    if (tag.type == sl_layout::UI_COLOR_AND_ALPHA) slot = SLOT_COLOUR;
+    if (tag.type == sl::kBufferTypeHUDLessColor) slot = SLOT_HUDLESS;
+    if (tag.type == sl::kBufferTypeUIAlpha) slot = SLOT_ALPHA;
+    if (tag.type == sl::kBufferTypeUIColorAndAlpha) slot = SLOT_COLOUR;
     if (slot == SLOTS) continue;
     auto frame = std::ranges::find_if(frames_, [&](const Frame& f) { return f.viewport == viewport_id && f.key == key; });
     if (frame == frames_.end()) {
@@ -106,6 +109,8 @@ void HudTags::RecordLocked(uintptr_t key, const void* viewport, const void* tags
     if (slot == SLOT_HUDLESS) ++counts_.hudless;
     if (slot == SLOT_ALPHA) ++counts_.opacity;
     if (slot == SLOT_COLOUR) ++counts_.ui_colour;
+    if (slot == SLOT_HUDLESS) counts_.last_hudless_ms = GetTickCount64();
+    if (slot == SLOT_ALPHA || slot == SLOT_COLOUR) counts_.last_opacity_ms = GetTickCount64();
   }
   // Keep the newest HUD_FRAMES frames of each viewport.
   const auto in_viewport = [&](const Frame& f) { return f.viewport == viewport_id; };
@@ -124,7 +129,8 @@ void HudTags::ReleaseLocked(TaggedImage& image) noexcept {
   image = {};
 }
 
-void HudTags::ClearLocked() noexcept {
+void HudTags::ClearLocked(bool invalidate_freshness) noexcept {
+  if (invalidate_freshness) counts_.last_hudless_ms = counts_.last_opacity_ms = 0u;
   for (Frame& frame : frames_) {
     for (TaggedImage& image : frame.images) ReleaseLocked(image);
   }
@@ -134,20 +140,20 @@ void HudTags::ClearLocked() noexcept {
 TakeResult HudTags::Take() noexcept {
   const std::lock_guard lock(mutex_);
   TakeResult result;
+  uint32_t waiting = 0u;
   const Frame* only = nullptr;
   for (const Frame& frame : frames_) {
     if (frame.images[SLOT_HUDLESS].native == 0u) continue;
-    ++result.waiting;
+    ++waiting;
     only = &frame;
   }
-  counts_.frames_waiting_max = std::max<uint64_t>(counts_.frames_waiting_max, result.waiting);
-  if (result.waiting == 1u) {
+  counts_.frames_waiting_max = std::max<uint64_t>(counts_.frames_waiting_max, waiting);
+  if (waiting == 1u) {
     const bool alpha = (only->images[SLOT_ALPHA].native != 0u);
     result.frame = HudFrame{
         .hudless = only->images[SLOT_HUDLESS],
         .opacity = (alpha ? only->images[SLOT_ALPHA] : only->images[SLOT_COLOUR]),
         .opacity_is_ui_colour = (!alpha && only->images[SLOT_COLOUR].native != 0u),
-        .viewport = only->viewport,
     };
     result.reason = HudReason::USABLE;
     if (api_ == TagApi::D3D12) {
@@ -162,11 +168,16 @@ TakeResult HudTags::Take() noexcept {
         for (IUnknown* unknown : held) unknown->Release();
       });
     }
-  } else if (result.waiting > 1u) {
+  } else if (waiting > 1u) {
     result.reason = HudReason::MORE_THAN_ONE_FRAME;
   }
-  ClearLocked();
+  ClearLocked(false);  // Consumption does not invalidate the last non-empty submission's arrival time.
   return result;
+}
+
+TakeResult HudTags::TakeForBeforeFg(bool forced_off_correction, bool will_record) noexcept {
+  if (forced_off_correction && !will_record) return {};
+  return Take();
 }
 
 void HudTags::Clear() noexcept {

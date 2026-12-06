@@ -13,13 +13,7 @@ namespace uplift::addon {
 
 // HUD-less (design §1): which backbuffer images Uplift's NR changed before frame generation, and what DLSS-G's
 // evaluate does with the game's HUD-less image for each. No graphics calls: images are compared by their native
-// handles (ID3D12Resource* or VkImage) on their native device (ID3D12Device* or VkDevice).
-
-struct ImageKey {
-  uint64_t device = 0;
-  uint64_t image = 0;
-  friend bool operator==(const ImageKey&, const ImageKey&) = default;
-};
+// handles (ID3D12Resource* or VkImage).
 
 enum class HudlessAction : uint8_t { LEAVE, HIDE, USE };
 
@@ -50,22 +44,21 @@ class FgInput {
   // Every game-facing Present drops its image's replacement before NR can note a new one (design §1). Each counts one
   // Present on the retirement clock, unless `counts` is false: ReShade's own Present drops first on the early route, and the
   // Streamline callback for that same Present counts it (CountPresent), so each Present is counted once.
-  void Drop(ImageKey image, bool counts = true) noexcept;
-  void DropDevice(uint64_t device) noexcept;     // an image that cannot be named
+  void Drop(uint64_t image, bool counts = true) noexcept;
   void DropAll(bool counts = true) noexcept;     // a Vulkan present that cannot be named
   void CountPresent() noexcept;
   // A Present-stage recording completed at least one pass into this image.
-  void Note(ImageKey image, std::chrono::steady_clock::time_point now, Replacement replacement = {}, HudInputs inputs = {});
+  void Note(uint64_t image, std::chrono::steady_clock::time_point now, Replacement replacement = {}, HudInputs inputs = {});
   // At DLSS-G's evaluate: `backbuffer` is DLSSG.Backbuffer, `game_hudless` and `game_opacity` the block's images.
-  FgDecision Decide(ImageKey backbuffer, uint64_t game_hudless, uint64_t game_opacity, bool hide, std::chrono::steady_clock::time_point now);
+  FgDecision Decide(uint64_t backbuffer, uint64_t game_hudless, uint64_t game_opacity, bool hide, std::chrono::steady_clock::time_point now);
   // DLSS-G was seen reading an image Uplift's NR changed within the limit.
   bool FrameGenerationReads(std::chrono::steady_clock::time_point now) const noexcept;
   // Any image noted within the limit: the evaluate's first, lock-free test.
   bool AnyRecent(std::chrono::steady_clock::time_point now) const noexcept;
   uint64_t Presents() const noexcept;
   // The early route drops in ReShade's Present; the Streamline callback for that same Present must not drop again.
-  void MarkDroppedOnThisThread(ImageKey image) noexcept;
-  bool ConsumeThreadMark(ImageKey image) noexcept;
+  void MarkDroppedOnThisThread(uint64_t image) noexcept;
+  bool ConsumeThreadMark(uint64_t image) noexcept;
   // Details and the trace (design §9): the latest evaluate's decision, while it is within the limit, and the counts so far.
   struct LastDecision {
     bool recent = false;
@@ -81,7 +74,7 @@ class FgInput {
  private:
   FgDecision Record(FgDecision decision, std::chrono::steady_clock::time_point now) noexcept;
   struct Entry {
-    ImageKey image;
+    uint64_t image = 0;
     std::chrono::steady_clock::time_point time;
     Replacement replacement;
     HudInputs inputs;

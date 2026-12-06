@@ -19,6 +19,7 @@
 #include "sources/look_plan.hpp"
 #include "sources/nr_pipeline.hpp"
 #include "sources/present_motion_ring.hpp"
+#include "vk/nr_timeline.hpp"
 #include "vk/nr_functions.hpp"
 #include "vk/nr_image.hpp"
 
@@ -47,6 +48,8 @@ struct VkPresentTarget {
   VkImageLayout layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
   nr::Size size;
   VkFormat copy_format = VK_FORMAT_UNDEFINED;
+  // Exact native format only; UNDEFINED for typeless/mutable images whose native format is unknown.
+  VkFormat image_format = VK_FORMAT_UNDEFINED;
   color::Encoding encoding = color::Encoding::SRGB;  // resolved, never AUTO
   float diffuse_white_nits = 100.f;
   float transfer_strength = 1.f;
@@ -63,13 +66,15 @@ struct VkPresentTarget {
   VkFormat launchpad_format = VK_FORMAT_UNDEFINED;
   float motion_scale_x = 1.f;  // MotionScaleX/Y for UPLIFT_MV
   float motion_scale_y = 1.f;
+  uint64_t dlss_motion_age = 0u;
+  bool motion_enabled = true;  // false for an explicit None, not for a missed copy
 };
 
 // The Vulkan DLSS placements' recordings: encode DLSS's Output in place into A, the Session's NR passes, Direct3D 12's
 // change path and look stage (RecordAfterNr's port: the change field, the pyramids, the stabiliser, the shape), decode in place (After DLSS); or encode the
-// game's Color (sampled) into A on a padded canvas, the same, and decode into Uplift's own colour that DLSS reads instead (Before upscaling). Both work at a
-// settled work size below the output (the decode upsamples the change field), meter the input's exposure when InputExposure asks for it, give each later pass
-// its own Transfer and Colour strength (this class is the Session's nr::PassResolver), and bind the NR mask copy. Owns A, B, the change field, the all-zero
+// game's Color (sampled) into A, the same, and decode into Uplift's own colour that DLSS reads instead (Before upscaling). Both work at a
+// settled work size below the output (the decode upsamples the change field), meter the input's exposure when InputExposure asks for it, run Keep faces after each
+// later pass (this class is the Session's nr::PassResolver), and bind the NR mask copy. Owns A, B, the change field, the all-zero
 // motion image, Before upscaling's canvas motion and private colour (each an image with its NVSDK_NGX_Resource_VK, which is what the Session's opaque handles
 // point at: nr/vk_handles.hpp), the look surfaces, the exposure state, the mask copy and the VkColorPipeline; they are freed at their marks. Every Uplift image starts each recording
 // from UNDEFINED into GENERAL, except the stabiliser's histories and scene-cut state, which carry across frames in GENERAL; no game image is ever
@@ -88,8 +93,8 @@ class VkNrPipeline final : private nr::PassResolver {
   // The look stage, the colour fixes (InputExposure included: Auto or Game binds DLSS's exposure texture and scale, Metered the meter's
   // state, Manual none), the mask and passes 2..10's model controls and own strengths for the next recordings, with Δt per recording.
   void SetLookConfig(const LookConfig& config);
-  // The device can load and store the look's R16F and RGBA32F images (RGBA16F is native NR's own requirement); without them the look stage, the meter and the
-  // per-pass strengths are skipped, as on a Direct3D 12 device without typed UAV loads.
+  // The device can load and store the look's R16F and RGBA32F images (RGBA16F is native NR's own requirement); without them the look stage, the meter and
+  // Keep faces are skipped, as on a Direct3D 12 device without typed UAV loads.
   void SetLookStorage(bool supported) { look_storage_ = supported; }
   // Builds the encode, decode and look pipelines of `output_format` now (the caller warms them at enable, outside the hooked
   // evaluate). False when the format has no variant or one could not be built: nothing would be recorded for it.
@@ -101,17 +106,17 @@ class VkNrPipeline final : private nr::PassResolver {
   // The caller has checked the placement (the main handle, a tracked list), ticked the Session and issued its completion token before this call (the
   // token's event is set at the end of the hooked evaluate, whatever the result). `recorded` says whether anything went onto `buffer`. Nothing is recorded
   // for: Intensity 0 (nr::SkipReason::INTENSITY_ZERO: exact pass-through), an output format without a variant (nr::SkipReason::UNSUPPORTED_FORMAT),
-  // a variant whose pipelines cannot be built (nr::SkipReason::PIPELINE_FAILED), a region or a canvas below the NR floor (640x360)
-  // (nr::SkipReason::FRAME_TOO_SMALL).
+  // a variant whose pipelines cannot be built (nr::SkipReason::PIPELINE_FAILED), or an original region below the NR floor
+  // (nr::SkipReason::FRAME_TOO_SMALL). The effective work image is clamped to the floor within the original region.
   // Split chain: each recording below runs `part` of the chain (its Session slice, on its stage group's set); the default is the whole chain on
   // set 0, the single chain of before the split.
   PipelineResult RecordAfterDlss(VkCommandBuffer buffer, const VkDlssTarget& target, const nr::FrameInputs& inputs, const nr::Controls& controls,
                                  const WorkLayout& layout = {}, const ChainPart& part = {});
   // Before upscaling: NR on the region of the game's Color (`color.resource`: a sampled image view in
   // SHADER_READ_ONLY_OPTIMAL, only read) before DLSS-SR upscales it, inside the game's command buffer right before DLSS's evaluate. The region is resampled
-  // into the SETTLED work image of `layout` (the set is keyed on it, never on the per-frame render region), mirror-padded into the floor
-  // canvas (`layout.canvas`; the image itself when it meets the floor), the game's motion vectors are copied into a canvas motion image, NR runs at the
-  // canvas, and the decode composes NR's change into PrivateColor() at the region, upsampled from the work image (a render region that moves while
+  // into the SETTLED work image of `layout` (the set is keyed on it, never on the per-frame render region). Foveation remaps the game's motion
+  // vectors into a work-size motion image. NR runs at the work size, and the decode composes NR's change into PrivateColor() at the region,
+  // upsampled from the work image (a render region that moves while
   // the work size settles keeps NR running). DLSS reads that as its Color for this evaluate (the NGX detour swaps it in). Nothing is recorded for:
   // Intensity 0, a Color format the sampled encode cannot read (nr::SkipReason::UNSUPPORTED_FORMAT), a pipeline that cannot be built
   // (nr::SkipReason::PIPELINE_FAILED), motion vectors outside their image. The caller issued the token before this call; its event is set after DLSS
@@ -123,7 +128,7 @@ class VkNrPipeline final : private nr::PassResolver {
   // LookConfig says; DLSS's Present copy, else Launchpad's UPLIFT_MV converted, else none, NR's history restarting when that provider changes), and the
   // result copied back only when NR applied. The image is back in its layout on return either way, behind a global dependency on everything after. The
   // intermediates are used on ReShade's queue alone, so they go at their marks through FreeFinished (never the timeline's pending releases). Nothing is
-  // recorded for: Intensity 0, a frame or canvas below the NR floor, a pipeline that cannot be built, a busy descriptor slot, surfaces that cannot be made.
+  // recorded for: Intensity 0, a pipeline that cannot be built, a busy descriptor slot, surfaces that cannot be made.
   PipelineResult RecordPresent(VkCommandBuffer buffer, const VkPresentTarget& target, const nr::Controls& controls, bool reset_hint,
                                const WorkLayout& layout = {}, const ChainPart& part = {});
   // After RecordPreSr applied NR and until the next recording: what DLSS reads as Color (a pointer to the struct the pipeline owns, valid while the set is).
@@ -163,11 +168,12 @@ class VkNrPipeline final : private nr::PassResolver {
   // 1.1.6: `flip_y` when DLSS's images are upside down against the back buffer (ReShade's RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN).
   // Says why no copy was made (the per-second counters).
   PresentMotionWrite RecordPresentMotion(VkCommandBuffer buffer, const color::VkSampledView& motion, nr::Rect region, float scale_x, float scale_y,
-                                         uint64_t frame, bool flip_y = false, float offset_x = 0.f, float offset_y = 0.f);
-  // The copy for `frame` (PickPresentMotion: its own, else the newest at most PRESENT_MOTION_MAX_AGE frames older, whose age goes to `age`), or an empty one;
-  // stamps its last use with the current mark (NR or the bridge reads it in this frame).
-  [[nodiscard]] vk::NrImage PresentMotion(uint64_t frame, uint64_t* age = nullptr);
-  [[nodiscard]] bool HasPresentMotion(uint64_t frame) const;  // PresentMotion without the stamp
+                                         uint64_t frame, bool flip_y = false, float offset_x = 0.f, float offset_y = 0.f, std::shared_ptr<vk::NrCompletion::MotionProducer> producer = {});
+  // Pick the newest copy within `max_age` and mark it in use. Zero allows only this frame.
+  using MotionReady = std::function<bool(const vk::NrCompletion::MotionProducer&)>;
+  [[nodiscard]] vk::NrImage PresentMotion(uint64_t frame, uint64_t* age, uint64_t max_age, const MotionReady& ready);
+  // PresentMotion without the stamp: whether a present for `frame` would find a copy under the same readiness rule it binds with.
+  [[nodiscard]] bool HasPresentMotion(uint64_t frame, uint64_t max_age, const MotionReady& ready) const;
   // The motion copy's pipeline, built now so its first compile stays out of the hooked evaluate. False when it could not be built.
   bool PreparePresentMotion() { return color_.PrepareMotion(); }
   // The slots, freed now when the GPU has passed them, else at their marks (FreeFinished); the ring returns to PRESENT_MOTION_MIN_SLOTS.
@@ -192,16 +198,20 @@ class VkNrPipeline final : private nr::PassResolver {
     vk::NrImage a;  // the model texture NR reads first; RGBA16F at the canvas
     vk::NrImage b;
     // RG16F at the canvas. Made at the first frame that needs one, and freed with the set.
-    vk::NrImage zero_motion;    // MotionVectors = None (or Before upscaling's canvas without readable vectors)
-    vk::NrImage canvas_motion;  // Before upscaling in a canvas: the game's vectors copied in, mirrored like the image
+    vk::NrImage zero_motion;    // MotionVectors = None, or a remapped canvas without readable vectors
+    vk::NrImage canvas_motion;  // vectors remapped into a warped work image
     vk::NrImage private_color;  // Before upscaling: RGBA16F at the game's Color dimensions, what DLSS reads as Color
     vk::NrImage change;         // required RGBA16F change field at the work image
-    SetSizes sizes;             // the canvas is the work image, padded before upscaling below the floor
+    SetSizes sizes;             // the canvas matches the effective work image
     bool pre_sr = false;
+    // The warped work grid the set was made for (nr/foveation.hpp). A grid that moves while the surfaces still fit restarts
+    // the histories instead of reallocating (see RecordUav and RecordPreSr below).
+    nr::foveation::Grid foveation;
     uint64_t bytes = 0u;         // what the budget is charged for A, B, the change field and the private colour
     uint64_t motion_bytes = 0u;  // and for each motion image, while it exists
     bool reset_pending = true;   // a new set, or a new encoding: NR's history starts afresh
     color::Encoding encoding = color::Encoding::AUTO;
+    color::Primaries primaries = color::Primaries::AUTO;
     float input_scale = 0.f;
     nr::Mark last_use;  // the newest recording on this set: the GPU is done with it once complete
   };
@@ -209,6 +219,7 @@ class VkNrPipeline final : private nr::PassResolver {
   // As in Direct3D 12's LookSurfaces, the look stage's surfaces (sources::LookPlan), apart from the main set so that the look never restarts NR's history.
   struct LookSurfaces {
     LookPlan plan;
+    nr::Size history_size;
     look::Atlas atlas;
     vk::NrImage basis;                          // κ_M, RG16F
     vk::NrImage gauss;                          // the pyramid atlas, RGBA16F
@@ -216,8 +227,11 @@ class VkNrPipeline final : private nr::PassResolver {
     std::array<vk::NrImage, 2> history;         // the stabilised levels, ping-pong
     std::array<vk::NrImage, 2> detail_history;  // the stabilised fine band, ping-pong
     vk::NrImage state;                          // 1x1 RGBA32F: the scene cut
+    std::array<vk::NrImage, 2> change_history;  // the change field's own stabiliser's, ping-pong, at the work image
     uint32_t current = 0u;                      // the history this frame writes
+    uint32_t change_current = 0u;               // the change field's history this frame writes
     bool history_valid = false;                 // the histories hold a previous frame
+    bool change_valid = false;                  // and the change field's do
     bool carried = false;                       // the histories and the state were moved UNDEFINED -> GENERAL (once: they carry across frames)
     uint64_t bytes = 0u;
     nr::Mark last_use;
@@ -251,9 +265,11 @@ class VkNrPipeline final : private nr::PassResolver {
     VkImageView view = VK_NULL_HANDLE;            // the (shaped) change field
     std::optional<color::Upsampling> upsampling;  // unset: direct reads; set: resample the change field
     bool ok = true;                               // false: the change pass could not be recorded
+    bool fused = false;
+    VkImageView model_input = VK_NULL_HANDLE;
   };
 
-  // The governor's RGBA32F state, (2^E, E, the last anchor, set), which the encode and the decode read as their exposure. It carries across
+  // RGBA32F state, (final multiplier, independent meter EV, last anchor, set); the encode and decode read x as their exposure. It carries across
   // frames in GENERAL, as the stabiliser's histories do. 2x1, the second texel Auto's check (the game's exposure beside the meter's target).
   struct MeterState {
     vk::NrImage state;
@@ -279,6 +295,7 @@ class VkNrPipeline final : private nr::PassResolver {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     const std::byte* mapped = nullptr;  // host-coherent, mapped for the buffer's life
+    std::array<double, CHECK_SLOTS> recorded_seconds = {};
     std::array<nr::Mark, CHECK_SLOTS> marks = {};
     std::array<bool, CHECK_SLOTS> pending = {};
     uint32_t next = 0u;  // the oldest slot, written next
@@ -289,9 +306,10 @@ class VkNrPipeline final : private nr::PassResolver {
     vk::NrImage image;
     uint64_t frame = 0u;
     nr::Mark last_use;
+    std::shared_ptr<vk::NrCompletion::MotionProducer> producer;
   };
   static constexpr size_t PRESENT_MOTION_SLOTS = ::uplift::sources::PRESENT_MOTION_SLOTS;  // room for 8; 4 in use until the ring grows
-  [[nodiscard]] std::array<uint64_t, PRESENT_MOTION_SLOTS> PresentMotionFrames() const;
+  [[nodiscard]] std::array<uint64_t, PRESENT_MOTION_SLOTS> PresentMotionFrames(const MotionReady& ready = {}) const;
   static constexpr size_t MAX_OPENED = 24u;              // the images one recording moves UNDEFINED -> GENERAL at its start (Before upscaling: 20)
   static constexpr uint64_t EXPOSURE_STATE_BYTES = 32u;  // the meter's 2x1 RGBA32F state
 
@@ -306,6 +324,7 @@ class VkNrPipeline final : private nr::PassResolver {
     nr::Size size;
     VkFormat format = VK_FORMAT_UNDEFINED;
     nr::Size launchpad_size;
+    bool direct_blit = false;
     uint64_t bytes = 0u;  // the staging image and the intermediate, while they exist
     uint64_t launchpad_bytes = 0u;
     nr::Mark last_use;
@@ -329,7 +348,16 @@ class VkNrPipeline final : private nr::PassResolver {
     ExposureCheck check;
     AutoExposure auto_exposure;  // kept for the pipeline's life (a latch never flips back)
     ExposureReport exposure_report;
+    PresentChangeHistory present_change_history;
   };
+
+  struct PresentChangeInput {
+    PresentChangeMotion motion;
+    bool reset;  // excludes the model's per-frame provider switch hint
+  };
+  PipelineResult RecordAfterDlssImpl(VkCommandBuffer buffer, const VkDlssTarget& target, const nr::FrameInputs& inputs, const nr::Controls& controls,
+                                     const WorkLayout& layout, const ChainPart& part, bool motion_is_canvas,
+                                     std::optional<PresentChangeInput> present_change);
 
   // `set`'s surfaces, freed now if the GPU is done with them, else at their mark: the recording's set, or any from ReleaseNrSurfaces and RetireSetsFrom.
   void RetireSet(StageSet* set);
@@ -348,7 +376,7 @@ class VkNrPipeline final : private nr::PassResolver {
   void PollExposureChecks();   // reads the samples the GPU has passed into the set's auto_exposure
   // Frees `image` now when `mark` is complete, else keeps it in `reshade_retired_` (never in the timeline's pending releases).
   void RetireReshadeImage(const vk::NrImage& image, const nr::Mark& mark);
-  // The Session's nr::PassResolver: pass `index`'s own Transfer and Colour strength applied to its raw output in place (Direct3D 12's ResolvePass).
+  // The Session's nr::PassResolver: per-pass strengths followed by the Keep-faces recombination of pass `index`'s result (Direct3D 12's ResolvePass).
   void ResolvePass(ID3D12GraphicsCommandList* list, uint32_t index, ID3D12Resource* given, ID3D12Resource* returned) override;
   // Keep faces: pass 1's recombination, after the Session's twin evaluate (Direct3D 12's CombineFaces).
   void CombineFaces(ID3D12GraphicsCommandList* list, ID3D12Resource* lighting, ID3D12Resource* faces) override;
@@ -362,6 +390,8 @@ class VkNrPipeline final : private nr::PassResolver {
   void PrepareFaces(nr::Size canvas, const nr::Controls& controls, const nr::StageSlice& slice, nr::FrameInputs* frame_inputs);
   // The look set for `plan`, made now unless it is the one held. False (logged once): optional shaping is skipped this recording.
   bool EnsureLook(const LookPlan& plan);
+  bool EnsureIntermediates(const SetSizes& sizes, bool pre_sr, const nr::foveation::Grid& foveation);
+  bool EnsureChange(bool required);
   [[nodiscard]] LookPlan LookPlanFor(nr::Size image) const;  // sources::PlanLook for this device and this set
   [[nodiscard]] color::VkSampledView BoundMask(uint32_t slot);             // the mask copy for this recording, or none
   // A global memory dependency: everything written before `source_stage` is visible to everything after (every Uplift image stays in GENERAL).
@@ -385,11 +415,14 @@ class VkNrPipeline final : private nr::PassResolver {
   // The stabiliser's motion vectors (the game's own, current -> previous) with a resolved rect and their scale, or none: absent or unreadable vectors make
   // Motion change-gated static, as Direct3D 12's StabilizeMotionOf.
   [[nodiscard]] static color::VkStabilizeMotion StabilizeMotionOf(const nr::FrameInputs& inputs);
+  bool ConvertWorkMotion(VkCommandBuffer buffer, uint32_t slot, nr::FrameInputs& inputs, const color::VkStabilizeMotion& source,
+                         const WorkLayout& work);
   // The target's input scale, and NR's history restarting when the encoding or the scale changed.
   float NoteEncoding(const VkDlssTarget& target);
   // Generate the required change field, optionally shape it, and make the writes visible to composition.
   AfterNr RecordAfterNr(VkCommandBuffer buffer, uint32_t slot, const color::VkEncodePass& encode, VkImageView nr_output, uint32_t passes_run, bool reduced, bool look_ready,
-                        color::Upsampling upsampling, const color::VkStabilizeMotion& motion, bool reset);
+                        color::Upsampling upsampling, const color::VkStabilizeMotion& motion, bool reset,
+                        std::optional<ChangeStabilizeInput> change_input = std::nullopt);
   void LogAllocationFailure(nr::Size size);  // once until an allocation works again
 
   vk::NrFunctions functions_;
@@ -407,7 +440,7 @@ class VkNrPipeline final : private nr::PassResolver {
   bool faces_ran_ = false;
   uint32_t faces_first_ = 0u;
   MaskCopy mask_;
-  uint32_t resolve_slot_ = 0u;  // the recording's ring slot, for ResolvePass
+  uint32_t resolve_slot_ = 0u;  // the recording's ring slot, for per-pass strengths and Keep faces
   std::array<PresentMotionSlot, PRESENT_MOTION_SLOTS> present_motion_;
   nr::Size present_motion_size_;        // the slots' size: the motion region
   uint64_t present_motion_bytes_ = 0u;  // the slots in use, while they exist

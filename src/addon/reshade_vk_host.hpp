@@ -36,7 +36,7 @@ template <class VulkanHandle>
 // ReShade's description of a Vulkan image as the ReShade-free side wants it (api::format is DXGI-numbered). A null resource is an empty description.
 [[nodiscard]] vk::ImageInfo VulkanImageInfo(reshade::api::device* device, reshade::api::resource resource);
 
-// The LUID of the NVIDIA adapter `device` runs on: ReShade's adapter_luid property when supported, else DXGI's NVIDIA adapter.
+// The LUID of the NVIDIA adapter `device` runs on: ReShade 6.8's adapter_luid property (reshade_api_device.hpp), else DXGI's NVIDIA adapter.
 // False, with `error` set, when the device is not NVIDIA's or its adapter is unknown.
 [[nodiscard]] bool VulkanAdapterLuid(reshade::api::device* device, LUID* luid, std::string* error);
 
@@ -54,6 +54,7 @@ class ReshadeVkHost final : public vk::GameHost {
       : device_(device), queue_(queue), submit_(submit), list_(queue != nullptr ? queue->get_immediate_command_list() : nullptr) {}
 
   [[nodiscard]] bool Valid() const override { return list_ != nullptr; }
+  [[nodiscard]] VkQueue Queue() const override { return queue_ ? VulkanHandleOf<VkQueue>(queue_->get_native()) : VK_NULL_HANDLE; }
   void Barrier(VkImage image, vk::Usage before, vk::Usage after) override;
   void BarrierWithGlobal(VkImage image, vk::Usage before, vk::Usage after, vk::Usage global_before, vk::Usage global_after) override;
   void Copy(VkImage source, VkImage destination) override;

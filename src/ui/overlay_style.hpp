@@ -1,92 +1,361 @@
 #pragma once
 
+// The panel's style: the design tokens every control draws with (ui/overlay_widgets.hpp), and the scope that
+// lends them to ImGui's global style for exactly one panel frame.
+//
+//   - `tokens` and `icons` are the shared vocabulary for built-in and hand-drawn controls.
+//   - PanelStyle scopes those tokens to the draw in the panel's own context.
+//
+// The panel uses its own typeface and scopes its font size and spacing to its draw.
+
 #include <algorithm>
-#include <cstddef>
+#include <array>
+#include <cmath>
 #include <cstdint>
 
 #include "ui/localized_imgui.hpp"
 
 namespace uplift::ui::style {
 
-// The overlay's layout measures. One unit is 4 px at ReShade's 13 px reference font, so every inset and gap follows the live font size.
-constexpr float REFERENCE_FONT_PX = 13.f;
-constexpr float UNIT_PX = 4.f;
-constexpr float CONTROL_PADDING_UNITS = 1.f;      // a control's inner left and right inset
-constexpr float CONTROL_HEIGHT_UNITS = 4.5f;      // buttons, combos, checkboxes and slider rows
-constexpr float LABEL_GAP_UNITS = 0.5f;           // a caption to its control, and inside a control
-constexpr float ROW_GAP_UNITS = 0.75f;            // between rows
-constexpr float PANEL_INSET_UNITS = 1.5f;         // a panel's padding and the gutter between paired panels
-constexpr float BLOCK_GAP_UNITS = 2.f;            // between blocks inside a section
-constexpr float SECTION_GAP_UNITS = 3.f;          // between sections
-constexpr float SEPARATOR_UNITS = 0.25f;          // a section heading's rule
-constexpr float DISCLOSURE_HEIGHT_UNITS = 5.5f;   // a collapsible section's header
-constexpr float GROUP_RULE_GAP_UNITS = 1.f;       // under a group heading's rule, before the group's first row
-constexpr float PAIRED_GROUPS_MIN_WIDTH_UNITS = 112.f;  // narrower than this, paired panels stack
+// Shared control colours and spacing.
+namespace tokens {
 
-inline ImVec4 PassAccent(uint32_t first, size_t stage) {
-  const auto accent = gui::GetStyleColorVec4(ImGuiCol_CheckMark);
-  if (first == 0) return accent;
-  // ReShade themes can assign the same colour to every plot and control. Derive distinct pass colours from the active accent.
-  float h, s, v;
-  ImGui::ColorConvertRGBtoHSV(accent.x, accent.y, accent.z, h, s, v);
-  h += stage == 1 ? 1.f / 6.f : 0.5f;
-  ImVec4 result = accent;
-  ImGui::ColorConvertHSVtoRGB(h >= 1.f ? h - 1.f : h, std::max(s, 0.35f), v, result.x, result.y, result.z);
-  return result;
+constexpr ImVec4 Hex(std::uint32_t rgb, float alpha = 1.f) {
+  return ImVec4(static_cast<float>((rgb >> 16) & 0xff) / 255.f,
+                static_cast<float>((rgb >> 8) & 0xff) / 255.f,
+                static_cast<float>(rgb & 0xff) / 255.f, alpha);
 }
 
-// Safety locks always use red, with the shade chosen for the host background.
-inline ImVec4 SafetyRed() {
-  const ImVec4 bg = gui::GetStyleColorVec4(ImGuiCol_WindowBg);
-  return bg.x + bg.y + bg.z > 1.5f ? ImVec4(0.72f, 0.08f, 0.08f, 1.f) : ImVec4(1.f, 0.42f, 0.39f, 1.f);
+// Two colours blended, `t` weighting `to`: the pressed and active surfaces are the accent showing through
+// a control, so there is one accent and no hand-picked second colour to drift away from it.
+constexpr ImVec4 Mix(const ImVec4& from, const ImVec4& to, float t) {
+  return ImVec4(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t, from.z + (to.z - from.z) * t,
+                from.w + (to.w - from.w) * t);
 }
 
-inline ImVec4 Tint(ImVec4 accent, float tint) {
-  const ImVec4 base = gui::GetStyleColorVec4(ImGuiCol_WindowBg);
-  return {base.x + tint * (accent.x - base.x), base.y + tint * (accent.y - base.y), base.z + tint * (accent.z - base.z), base.w};
+constexpr ImVec4 Fade(const ImVec4& color, float alpha) {
+  return ImVec4(color.x, color.y, color.z, alpha);
 }
 
-inline ImVec4 SelectedFill(ImVec4 accent) { return Tint(accent, 0.28f); }
+constexpr ImVec4 kTransparent = ImVec4(0.f, 0.f, 0.f, 0.f);
 
-// ReShade's reference UI font is 13 px. Resolve every inset and gap from the live font size.
-inline float Units(float count) { return gui::GetFontSize() * (UNIT_PX / REFERENCE_FONT_PX) * count; }
-inline float ControlPadding() { return Units(CONTROL_PADDING_UNITS); }
-inline float ControlHeight() { return Units(CONTROL_HEIGHT_UNITS); }
-inline float LabelGap() { return Units(LABEL_GAP_UNITS); }
-inline float RowGap() { return Units(ROW_GAP_UNITS); }
-inline float PanelInset() { return Units(PANEL_INSET_UNITS); }
-inline float BlockGap() { return Units(BLOCK_GAP_UNITS); }
-inline float SectionGap() { return Units(SECTION_GAP_UNITS); }
-inline bool FitPairedGroups() { return gui::GetContentRegionAvail().x >= Units(PAIRED_GROUPS_MIN_WIDTH_UNITS); }
-inline ImVec4 Surface(float tint = 0.065f) {
-  return Tint(gui::GetStyleColorVec4(ImGuiCol_Text), tint);
+// Low-contrast neutral surfaces; colour is reserved for active controls and status.
+constexpr ImVec4 kBgWindow = Hex(0x0D0F13);
+constexpr ImVec4 kBgPanel = Hex(0x15171C);
+constexpr ImVec4 kBgControl = Hex(0x222429);
+constexpr ImVec4 kBgPopup = Hex(0x1C1E24);
+constexpr ImVec4 kBgControlHover = Hex(0x2B2E35);
+constexpr ImVec4 kBgControlActive = Hex(0x33363E);
+constexpr ImVec4 kBorder = Hex(0x2D3038);
+constexpr ImVec4 kTextPrimary = Hex(0xF4F5F7);
+constexpr ImVec4 kTextSecondary = Hex(0xC2C5CE);
+constexpr ImVec4 kTextTertiary = Hex(0x9DA2AF);
+constexpr ImVec4 kTextFaint = Hex(0x848997);
+constexpr ImVec4 kBad = Hex(0xF18B89);
+constexpr ImVec4 kAccent = Hex(0xA1ADFF);
+constexpr ImVec4 kPrimary = Hex(0x4D5CB7);
+constexpr ImVec4 kPrimaryHover = Hex(0x5765BF);
+constexpr ImVec4 kPrimaryActive = Hex(0x424E9D);
+constexpr ImVec4 kOnPrimary = Hex(0xFFFFFF);
+constexpr ImVec4 kAccentHalo = Fade(kAccent, 0.22f);
+constexpr ImVec4 kAccentStrong = Fade(kAccent, 0.70f);
+constexpr ImVec4 kSelected = Mix(kBgPanel, kAccent, 0.09f);
+constexpr ImVec4 kSurfaceHover = Fade(kTextPrimary, 0.065f);
+constexpr ImVec4 kSurfaceActive = Fade(kTextPrimary, 0.12f);
+constexpr ImVec4 kScrollbar = Fade(kTextPrimary, 0.16f);
+constexpr ImVec4 kScrollbarHover = Fade(kTextPrimary, 0.26f);
+constexpr ImVec4 kScrollbarActive = Fade(kTextPrimary, 0.36f);
+constexpr ImVec4 kNavHighlight = Fade(kTextPrimary, 0.70f);
+constexpr ImVec4 kNavDim = Hex(0x000000, 0.35f);
+constexpr ImVec4 kModalDim = Hex(0x000000, 0.55f);
+constexpr ImVec4 kIconDisabled = Fade(kTextTertiary, 0.32f);
+
+constexpr float kBaseFont = 13.f;      // unit reference for the existing panel geometry
+constexpr float kBodyFont = 19.f;      // body size in pixels at 96 DPI
+constexpr float kTitleScale = 1.22f;
+constexpr float kHeadingScale = 1.15f;
+constexpr float kGroupHeadingScale = 1.08f;
+constexpr float kDefaultDpi = 96.f;
+constexpr float kReferenceHeight = 640.f;
+constexpr float kMinFont = 14.f;
+constexpr float kMaxFont = 38.f;
+
+// Spacing is measured in whole grid steps; all controls share the same corner radius.
+constexpr float kGrid = 4.f;
+constexpr float kRowGap = 1.f;
+constexpr float kBlockGap = 2.f;
+constexpr float kCardInset = 3.f;
+constexpr float kCardGap = 4.f;
+constexpr float kRadius = 2.f;
+constexpr float kStroke = 0.8f;
+constexpr float kHeaderHeightEm = 1.95f;
+constexpr float kCloseSizeEm = 1.75f;
+constexpr float kWindowMinSize = 32.f;
+constexpr float kDisabledAlpha = 0.62f;
+constexpr float kHoverFeedback = 0.70f;
+constexpr float kTooltipDelay = 0.4f;
+constexpr float kScrollLines = 3.f;
+
+// Row geometry measured in the body font; the width limit is relative to the current column.
+constexpr float kLabelEm = 16.f;
+constexpr float kLabelShare = 0.46f;
+constexpr float kTooltipEm = 35.f;
+constexpr float kStatusValueMinEm = 12.f;
+constexpr float kChoiceArrowEm = 1.25f;
+constexpr float kChoiceMinValueEm = 2.f;
+constexpr float kChoiceSlideEm = 0.8f;
+constexpr float kOptionIconEm = 1.2f;
+constexpr float kOptionRadiusEm = 0.38f;
+constexpr float kOptionDotScale = 0.55f;
+constexpr float kOptionStroke = 1.5f;
+constexpr float kSliderThumbShare = 0.24f;
+constexpr float kSliderRailShare = 0.12f;
+constexpr float kSliderRail = 2.f;
+constexpr float kSliderGrabPadding = 2.f;  // matches ImGui's interaction geometry
+constexpr float kSliderMinWidth = 1.5f;
+constexpr float kSliderThumbHover = 1.10f;
+constexpr float kSliderThumbActive = 1.18f;
+constexpr float kSliderHalo = 2.f;
+constexpr float kSliderHaloActive = 2.8f;
+constexpr float kSwitchHeight = 0.87f;
+constexpr float kSwitchAspect = 1.82f;
+constexpr float kSwitchThumb = 0.39f;
+
+constexpr float kPanelWidth = 200.f;
+constexpr float kPanelHeight = 120.f;
+constexpr float kPanelMargin = 4.f;
+constexpr float kPanelOffsetX = 6.f;
+constexpr float kPanelOffsetY = 10.f;
+constexpr float kTitleGrab = 40.f;
+constexpr float kColumnStackEm = 42.f;
+constexpr float kSettingsHeightShare = 0.57f;
+constexpr float kDetailWidthShare = 0.36f;
+constexpr float kDialogWidth = 96.f;
+constexpr float kRestoreDialogWidth = 88.f;
+constexpr float kActionMinWidth = 16.f;
+
+namespace icon {
+constexpr float kStroke = 2.f;
+constexpr float kResetRadius = 6.5f;
+constexpr float kDegreesToRadians = 0.01745329252f;
+constexpr float kResetStart = -150.f * kDegreesToRadians;
+constexpr float kResetEnd = 139.f * kDegreesToRadians;
+constexpr std::array<ImVec2, 3> kResetHead{{{-5.5f, -7.5f}, {-5.5f, -3.25f}, {-1.f, -3.25f}}};
+constexpr std::array<ImVec2, 3> kChevron{{{-3.5f, -6.f}, {3.5f, 0.f}, {-3.5f, 6.f}}};
+constexpr std::array<ImVec2, 2> kCloseDown{{{-6.f, -6.f}, {6.f, 6.f}}};
+constexpr std::array<ImVec2, 2> kCloseUp{{{-6.f, 6.f}, {6.f, -6.f}}};
+}  // namespace icon
+
+namespace motion {
+constexpr float kSliderFollow = 0.06f;
+constexpr float kToggle = 0.12f;
+constexpr float kHover = 0.09f;
+constexpr float kChoiceFeedback = 0.075f;
+constexpr float kChoiceSlide = 0.16f;
+constexpr float kTabSlide = 0.15f;
+constexpr float kIntro = 0.22f;
+constexpr float kMaxDelta = 0.1f;
+constexpr float kEpsilon = 0.001f;
+constexpr float kIntroOffset = 2.f;
+constexpr float kTabOffset = 2.f;
+}  // namespace motion
+
+}  // namespace tokens
+
+namespace icons {
+enum class Action { Reset, Previous, Next, Close };
+}  // namespace icons
+
+// Resolution only caps the effective DPI scale; multiplying both would enlarge the panel twice on HiDPI displays.
+inline float PanelFontSize(float display_height, unsigned dpi) {
+  const float requested = tokens::kBodyFont * (dpi ? static_cast<float>(dpi) / tokens::kDefaultDpi : 1.f);
+  const float limit = std::clamp(tokens::kBodyFont * display_height / tokens::kReferenceHeight, tokens::kMinFont, tokens::kMaxFont);
+  return std::round(std::clamp(requested, tokens::kMinFont, limit));
 }
-inline ImU32 GroupSurface() { return gui::GetColorU32(Surface()); }
-inline ImU32 WellSurface() { return gui::GetColorU32(Surface(0.025f)); }
 
-class OverlayStyle {
+// Round the scaled 4 px step once so repeated gaps stay integral at fractional font scales.
+inline float Scale() { return gui::GetFontSize() / tokens::kBaseFont; }
+inline float Px(float value) { return value * Scale(); }
+inline float GridStep(float scale) { return (std::max)(1.f, std::round(tokens::kGrid * scale)); }
+inline float Units(float count) { return GridStep(Scale()) * count; }
+inline float RowGap() { return Units(tokens::kRowGap); }
+inline float BlockGap() { return Units(tokens::kBlockGap); }
+inline float CardInset() { return Units(tokens::kCardInset); }
+inline float CardGap() { return Units(tokens::kCardGap); }
+inline float SnapDown(float size) { const float step = Units(1); return std::floor(size / step) * step; }
+inline float SnapUp(float size) { const float step = Units(1); return std::ceil(size / step) * step; }
+inline float ControlRadius() { return Units(tokens::kRadius); }
+inline float Hairline() { return (std::max)(1.f, std::round(Px(tokens::kStroke))); }
+inline float HeaderHeight() { return SnapUp(gui::GetFontSize() * tokens::kHeaderHeightEm); }
+inline float CloseSize() { return SnapUp(gui::GetFontSize() * tokens::kCloseSizeEm); }
+
+inline ImU32 ToU32(const ImVec4& color) { return ImGui::GetColorU32(color); }
+
+inline void PanelSurface(ImDrawList* draw, const ImVec2& lo, const ImVec2& hi) {
+  draw->AddRectFilled(lo, hi, ToU32(tokens::kBgPanel), ControlRadius());
+}
+
+// Small, ID-backed transitions keep animation state with ImGui's window and disappear with it.
+inline ImGuiID AnimationID(const char* id) {
+  ImGui::PushID(id);
+  const ImGuiID animation_id = ImGui::GetID("##animation");
+  ImGui::PopID();
+  return animation_id;
+}
+
+inline float Animate(ImGuiID id, float target, float duration) {
+  float* const value = ImGui::GetStateStorage()->GetFloatRef(id, target);
+  const float delta = std::clamp(ImGui::GetIO().DeltaTime, 0.f, tokens::motion::kMaxDelta);
+  const float step = duration > 0.f ? std::min(1.f, delta / duration) : 1.f;
+  *value += (target - *value) * step;
+  if (std::abs(*value - target) < tokens::motion::kEpsilon) *value = target;
+  return *value;
+}
+
+constexpr float EaseOut(float t) { return 1.f - (1.f - t) * (1.f - t); }
+
+// Pushes and pops in one object, so a return from the middle of a panel cannot leave a colour or a variable
+// on ReShade's stacks. The named pairs are the two control roles the panel draws: its primary action, and a
+// quiet icon button.
+class StyleScope {
  public:
-  OverlayStyle() {
-    const auto& theme = gui::GetStyle();
-    const auto base = theme.Colors[ImGuiCol_WindowBg], accent = theme.Colors[ImGuiCol_CheckMark];
-    gui::PushStyleColor(ImGuiCol_Button, base);
-    gui::PushStyleColor(ImGuiCol_FrameBg, base);
-    gui::PushStyleColor(ImGuiCol_ButtonActive, SelectedFill(accent));
-    gui::PushStyleColor(ImGuiCol_SliderGrab, accent);
-    gui::PushStyleColor(ImGuiCol_SliderGrabActive, accent);
-    gui::PushStyleVar(ImGuiStyleVar_FramePadding, {ControlPadding(), (ControlHeight() - gui::GetFontSize()) * 0.5f});
-    gui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, {LabelGap(), LabelGap()});
-    gui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {RowGap(), RowGap()});
-    gui::PushStyleVar(ImGuiStyleVar_SeparatorTextBorderSize, Units(SEPARATOR_UNITS));
-    gui::PushStyleVar(ImGuiStyleVar_FrameRounding, std::max(theme.FrameRounding, LabelGap()));
-    gui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, std::max(theme.FrameBorderSize, 1.f));
+  StyleScope() = default;
+  StyleScope(const StyleScope&) = delete;
+  StyleScope& operator=(const StyleScope&) = delete;
+  ~StyleScope() {
+    if (vars_ != 0) ImGui::PopStyleVar(vars_);
+    if (colors_ != 0) ImGui::PopStyleColor(colors_);
   }
-  ~OverlayStyle() {
-    gui::PopStyleVar(6);
-    gui::PopStyleColor(5);
+  StyleScope& Color(ImGuiCol index, const ImVec4& color) {
+    ImGui::PushStyleColor(index, color);
+    ++colors_;
+    return *this;
   }
-  OverlayStyle(const OverlayStyle&) = delete;
-  OverlayStyle& operator=(const OverlayStyle&) = delete;
+  StyleScope& Var(ImGuiStyleVar index, float value) {
+    ImGui::PushStyleVar(index, value);
+    ++vars_;
+    return *this;
+  }
+  StyleScope& Var(ImGuiStyleVar index, const ImVec2& value) {
+    ImGui::PushStyleVar(index, value);
+    ++vars_;
+    return *this;
+  }
+  StyleScope& AccentButton() {
+    return Button(tokens::kPrimary, tokens::kPrimaryHover, tokens::kPrimaryActive, tokens::kOnPrimary);
+  }
+  // A button with no surface of its own: the reset arrows and other quiet icon actions.
+  StyleScope& FlatButton() {
+    return Button(tokens::kTransparent, tokens::kSurfaceHover, tokens::kSurfaceActive, tokens::kTextSecondary);
+  }
+ private:
+  // A button's four colours: its surface at rest, hovered and pressed, and the words on it.
+  StyleScope& Button(const ImVec4& base, const ImVec4& hovered, const ImVec4& active, const ImVec4& text) {
+    return Color(ImGuiCol_Button, base)
+        .Color(ImGuiCol_ButtonHovered, hovered)
+        .Color(ImGuiCol_ButtonActive, active)
+        .Color(ImGuiCol_Text, text);
+  }
+  int colors_ = 0;
+  int vars_ = 0;
+};
+
+namespace detail {
+
+// Native widgets share the same roles as the custom-drawn controls.
+struct SlotColor {
+  ImGuiCol slot;
+  ImVec4 color;
+};
+
+constexpr SlotColor kPalette[] = {
+    {ImGuiCol_Text, tokens::kTextPrimary},
+    {ImGuiCol_TextDisabled, tokens::kTextFaint},
+    {ImGuiCol_WindowBg, tokens::kBgWindow},
+    {ImGuiCol_ChildBg, tokens::kBgPanel},
+    {ImGuiCol_PopupBg, tokens::kBgPopup},
+    {ImGuiCol_Border, tokens::kBorder},
+    {ImGuiCol_BorderShadow, tokens::kTransparent},
+
+    // Text fields and native slider fallbacks.
+    {ImGuiCol_FrameBg, tokens::kBgControl},
+    {ImGuiCol_FrameBgHovered, tokens::kBgControlHover},
+    {ImGuiCol_FrameBgActive, tokens::kBgControlActive},
+
+    {ImGuiCol_Button, tokens::kBgControl},
+    {ImGuiCol_ButtonHovered, tokens::kBgControlHover},
+    {ImGuiCol_ButtonActive, tokens::kBgControlActive},
+
+    // A thin, nearly invisible scrollbar: the panel is the content, the bar only a hint of it.
+    {ImGuiCol_ScrollbarBg, tokens::kTransparent},
+    {ImGuiCol_ScrollbarGrab, tokens::kScrollbar},
+    {ImGuiCol_ScrollbarGrabHovered, tokens::kScrollbarHover},
+    {ImGuiCol_ScrollbarGrabActive, tokens::kScrollbarActive},
+
+    // Native sliders remain available for narrow rows and for text input.
+    {ImGuiCol_SliderGrab, tokens::kTextSecondary},
+    {ImGuiCol_SliderGrabActive, tokens::kAccent},
+    {ImGuiCol_InputTextCursor, tokens::kAccent},
+    {ImGuiCol_NavCursor, tokens::kAccentStrong},
+    {ImGuiCol_TextSelectedBg, tokens::kAccentHalo},
+
+    {ImGuiCol_NavWindowingHighlight, tokens::kNavHighlight},
+    {ImGuiCol_NavWindowingDimBg, tokens::kNavDim},
+    {ImGuiCol_ModalWindowDimBg, tokens::kModalDim},
+};
+
+// Override the metrics and palette for the panel and its controls.
+inline void ApplyPanelStyle() {
+  ImGuiStyle& style = ImGui::GetStyle();
+  style.WindowBorderSize = 0.f;
+  style.ChildBorderSize = 0.f;
+  style.FrameBorderSize = 0.f;
+  style.PopupBorderSize = Hairline();
+
+  const float step = RowGap();
+  style.WindowRounding = ControlRadius();
+  style.ChildRounding = ControlRadius();
+  style.PopupRounding = ControlRadius();
+  style.ScrollbarRounding = ControlRadius();
+  style.WindowPadding = ImVec2(CardInset(), CardInset());
+  style.FramePadding = ImVec2(BlockGap(), RowGap());
+  style.FrameRounding = ControlRadius();
+  style.GrabRounding = ControlRadius();
+  style.ItemSpacing = ImVec2(step, step);
+  style.ItemInnerSpacing = ImVec2(step, step);
+
+  style.ScrollbarSize = step;
+  style.ScrollbarPadding = 0.f;
+  style.WindowMinSize = ImVec2(Px(tokens::kWindowMinSize), Px(tokens::kWindowMinSize));
+
+  style.DisabledAlpha = tokens::kDisabledAlpha;
+  style.HoverDelayNormal = tokens::kTooltipDelay;
+
+  for (const SlotColor& entry : kPalette) {
+    style.Colors[entry.slot] = entry.color;
+  }
+}
+
+}  // namespace detail
+
+// Keep nested font and style overrides scoped to the panel frame.
+class PanelStyle {
+ public:
+  explicit PanelStyle(float font_size) : saved_(ImGui::GetStyle()) {
+    auto& style = ImGui::GetStyle();
+    style.FontScaleMain = style.FontScaleDpi = 1.f;
+    ImGui::PushFont(nullptr, font_size);
+    detail::ApplyPanelStyle();
+  }
+  PanelStyle(const PanelStyle&) = delete;
+  PanelStyle& operator=(const PanelStyle&) = delete;
+  ~PanelStyle() {
+    ImGui::PopFont();
+    ImGui::GetStyle() = saved_;
+  }
+
+ private:
+  ImGuiStyle saved_;
 };
 
 }  // namespace uplift::ui::style

@@ -53,7 +53,6 @@ cbuffer FacesConstants : register(b0) {
 
 static const uint FACES_MODE_LEVEL = UPLIFT_FACES_MODE_LEVEL;
 static const uint FACES_MODE_FIRST = UPLIFT_FACES_MODE_FIRST;    // pass 1: L1 rewritten with its result, F1 with the mask
-static const uint FACES_MODE_LATER = UPLIFT_FACES_MODE_LATER;    // a later pass's raw output rewritten with its result
 static const uint FACES_MODE_SHOW = UPLIFT_FACES_MODE_SHOW;     // Show the face mask: the mask tinted into the result
 static const uint FACES_MODE_DESPIKE = UPLIFT_FACES_MODE_DESPIKE;  // `changed` - `reference`, clamped to its ring's range, into the detail image
 static const uint FLAG_FIRST = UPLIFT_FACES_FLAG_FIRST;          // LEVEL: pass 1 (the weights from |D|), else a later pass (the weights are pass 1's mask)

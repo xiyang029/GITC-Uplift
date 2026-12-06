@@ -1,56 +1,36 @@
 #pragma once
 
-#include <array>
 #include <chrono>
 #include <optional>
 
-#include "nr/types.hpp"
-#include "ui/settings.hpp"
-
 namespace uplift::ui {
 
-// Which history-resetting sliders the user is dragging this frame (ImGui::IsItemActive).
-struct DragState {
-  bool local_structure = false;
-  bool local_tone = false;
-  bool skin_structure = false;
-  bool resolution_scale = false;
-  bool pass_slider = false;  // any pass's history-resetting slider
-  bool face_protection = false;  // Keep faces
-  bool resolution_scale_after_dlss = false;  // split chain: a later stage group's Custom scale, held as Setup's
-  bool resolution_scale_present = false;
-};
+struct SettingDescriptor;
+struct Settings;
 
-// Controls that reset NR history apply live, but a dragged slider
-// (LocalStructure, LocalTone, SkinStructure) applies at DRAG_PERIOD intervals and applies its final
-// value once on release. Discrete ones (Style, AutoMask) and Intensity apply on the frame they change.
-class ControlsCoalescer {
+// History-resetting sliders apply at most every 100 ms while dragged, then once on release.
+// Resolution and other release-only controls keep their draft until release or focus loss.
+class NumericEdit {
  public:
-  nr::Controls Update(const Settings& live, const DragState& drag, std::chrono::steady_clock::time_point now);
-  // Passes 2..10's own controls (nullopt follows pass 1), held while one of their history-resetting
-  // sliders is dragged and applied at DRAG_PERIOD intervals then, like pass 1's.
-  std::array<std::optional<nr::Controls>, MAX_PASSES - 1u> LaterPasses(const Settings& live, bool dragging,
-                                                                       std::chrono::steady_clock::time_point now);
-  // Keep faces: Face protection is the extra run's Skin structure, so a drag applies it as Skin structure's is (at DRAG_PERIOD intervals).
-  float FaceProtection(const Settings& live, bool dragging, std::chrono::steady_clock::time_point now) {
-    return face_protection_.Update(live.face_protection, dragging, now);
-  }
+  using Clock = std::chrono::steady_clock;
+  void BeginFrame() { seen_ = false; }
+  double Preview(const SettingDescriptor& row, double fallback) const;
+  bool Update(Settings& settings, const SettingDescriptor& row, double value, bool edited, bool active,
+              Clock::time_point now = Clock::now());
+  bool EndFrame(Settings& settings);  // the page or row can disappear before ImGui reports release
+  bool Commit(Settings& settings);
+  void Cancel() { draft_.reset(); }
+  void Cancel(const SettingDescriptor& row);
 
  private:
-  struct Slider {
-    float applied = 1.f;
-    std::optional<std::chrono::steady_clock::time_point> last_apply;
-
-    float Update(float live, bool dragging, std::chrono::steady_clock::time_point now);
+  struct Draft {
+    const SettingDescriptor* row;
+    double original;
+    double value;
+    std::optional<Clock::time_point> last_apply;
   };
-
-  Slider local_structure_;
-  Slider local_tone_;
-  Slider skin_structure_;
-  Slider face_protection_;
-  bool initialized_ = false;
-  std::array<std::optional<nr::Controls>, MAX_PASSES - 1u> later_ = {};
-  std::optional<std::chrono::steady_clock::time_point> later_applied_;
+  std::optional<Draft> draft_;
+  bool seen_ = false;
 };
 
 }  // namespace uplift::ui
