@@ -1,6 +1,9 @@
 # Porting XMX from MFGAdaUnlock-RenoDx
 
-One upstream for the XMX half: `github.com/mavismmg/MFGAdaUnlock-RenoDx`. The port started from `0d55206`;
+Current runtime inputs, hardware terminology and the 2026-12-07 module cleanup are documented in
+[xmx-runtime.md](xmx-runtime.md).
+
+The generator upstream is `github.com/mavismmg/MFGAdaUnlock-RenoDx`. The port started from `0d55206`;
 the comparison base is `8b854ff` (the 1.10.1 source; everything after it is README/CI -- see the
 2026-11-22 sweep). Each sweep is recorded here: what was taken, what was left, why.
 
@@ -338,6 +341,118 @@ in this pass.
 Runtime loading, version validation, model publication and CUDA route setup now run once; context recreation reuses the retained module without incrementing its DLL reference count. Unsupported loaded modules release the new reference before refusal. The existing ABI checks, context limits and 2x/multi-frame fallback remain. Copy batches share one source lookup for membership and state conflicts.
 
 `uplift_native_nr_regression` checks reuse of an initialized runtime and GPU pixel copies with shared sources, conflicting destinations and conflicting source states. It does not run Intel's provider or its context factory in a game.
+
+## Caller command-list CUDA adoption, 2026-12-07
+
+Reference: realdody/dlssg-to-xefg-xmx commit 7d9c0db6476613cfc40b0c96e7a25a708e66fd84,
+src/MfgPort/Cuda/cuda_route.cpp (its MIT-licensed MFG-Unlocker port) and FrameGenerator.cpp.
+
+The generator now calls xefg_cuda::Adopt immediately before every actual XeFG Execute. This adopts
+the caller list even when it predates route installation. It does not close or reset the recording list.
+ClassifyList also accepts the known device wrapper image table, following that reference, while keeping
+unknown image tables refused. DP4A remains available on every refusal and failed CUDA launch.
+
+Local recording state now retains eight lists per thread and tracks nested wrapper/native forwarding.
+The innermost hooked list handles Dispatch; separate records prevent forwarded bindings from erasing
+one another. Cache eviction/incomplete state retains the original Dispatch.
+
+Diagnostics: cuda_list with created=execute records newly adopted tables (first 16); cuda_list_refused
+records refused Execute adoption attempts (first 8). cuda_first_launch is written once after the first
+successful NvAPI convolution launch. Every five seconds while evaluated, xmx: tensor cores reports
+recognized PSOs (layers), recognized bindings (binds), intercepted convolution dispatches, successful
+launches, fallbacks, newly adopted Execute tables and adoption refusals. A separate warning identifies
+intervals with actual XeFG Execute calls but no CUDA launches. These are session counters except for
+the +launches interval delta. Layer/launch activity proves interception for those layers, not coverage
+of every operation in the complete XeFG pipeline.
+
+For an in-game test, enable XMX plus the game frame generation and stay in gameplay for 10-20 seconds.
+Search ReShade.log for cuda_first_launch, cuda_list_refused, cuda_dispatch_fallback, and xmx: tensor cores.
+A positive launch delta confirms actual CUDA convolution launches; active alone does not. Zero launches
+with zero fallbacks can still mean no recognized dispatch reached the hook. Test both native DLSS-G
+games and Streamline/NGX games, checking image correctness and stability.
+
+Automated checks: tools/xmx_cuda_regression.cpp exercises the real route with COM-shaped recording
+lists, a real WARP descriptor heap and substituted NVAPI launch/descriptor callbacks. It covers direct
+and compute caller lists created before Install, repeated adoption, interleaved lists, unsupported and
+unknown-table bypass, read-only wrapper tables, nested wrapper/native forwarding, successful dispatch
+replacement, incomplete bindings, failed launches, and disabled-route fallback. It does not validate
+NVIDIA driver execution or Intel model output. Existing uplift_native_nr_regression covers XMX runtime
+reuse and GPU copy correctness.
+
+Build/test: build.cmd release; build the uplift_xmx_cuda_regression and uplift_native_nr_regression
+targets in build/release and run both executables. Actual game verification remains user testing.
+
+## Native descriptor and list conversion, 2026-12-07
+
+The NarakaBladepoint ReShade.log test recognized 21 PSOs and adopted an Execute wrapper list,
+then faulted on its first descriptor_object call (0xC0000005, fc1b8a04). The route stopped after
+one dispatch with zero launches. ReShade 6.8.0 returns tagged wrapper CPU descriptor handles;
+its GPU descriptor base already belongs to the native heap. Passing that CPU token to NvAPI
+with the native device caused the descriptor conversion failure.
+
+Launch now resolves descriptor heaps and command lists through public ReShade/Streamline
+QueryInterface contracts, with bounded identity/cycle checks and balanced references. It uses
+the native heap's CPU base, checks GPU base, native device, descriptor alignment and bounds,
+and passes the native list to LaunchCubinShader. A known wrapper that cannot expose its
+original keeps DP4A. No private object offsets or tagged-handle decoding are used.
+
+Source contracts: crosire/reshade v6.8.0 source/com_utils.hpp (IUnwrappedObject) and
+source/d3d12/d3d12_descriptor_heap.cpp (QueryInterface and GetCPUDescriptorHandleForHeapStart).
+New cuda_native_objects diagnostics report heap/list conversion; cuda_descriptor_failed
+identifies the binding, descriptor index and NVAPI result. A driver exception disables the
+route for the session and Snapshot/Install now report unavailable with the call and exception
+code, instead of continuing to report active.
+
+Validation: release build and both regression executables passed. The CUDA regression now
+covers poisoned wrapper CPU handles, original-list launch, opaque wrapper fallback, unwrap
+cycles, descriptor bounds, retained references and driver access-violation fallback/status.
+The optional hardware run passed on NVIDIA GeForce RTX 5070 Ti:
+
+    build/release/uplift_xmx_cuda_regression.exe --driver build/release/xmx-inputs/xefg_cuda_layers.fatbin
+
+This uses the production Launch with wrapped heap/list objects, real driver descriptor
+conversion and the shipped 9481d452 INT8 MMA convolution kernel. All 1024 output bytes match
+a scalar 3x3 convolution oracle, including zero padding and per-channel biases; D3D12 debug
+validation passed. This validates that representative kernel and the native-object conversion,
+not the full XeFG model or a game session. In-game confirmation still requires cuda_first_launch
+and increasing launch counts with correct images. DP4A remains enabled on failures.
+
+## CUDA cleanup after game confirmation, 2026-12-07
+
+NarakaBladepoint ReShade.log confirmed 191,331 intercepted convolution dispatches and
+191,331 CUDA launches with zero fallbacks. The first launch was fc1b8a04, with both the
+heap and list resolved to their native objects. This confirms interception in that session.
+
+Device, heap and list unwrapping now share native_objects.h. The duplicate overlay_native.h
+and image_slots.h implementations were removed, including the swapchain-only Special K IID
+probe from the D3D12 device path. Device image/function validation, private Agility list
+tables, COM reference/cycle checks and fence-based device resolution remain supported.
+
+Removed the duplicate fault-log flag, redundant provider-origin strict flag/helper, unused
+classification output parameter, repeated Dispatch table check and coarse shader size bounds.
+Exact known shader sizes and nonzero bytecode remain required. Recording state and the
+architecture gate are private implementation details now. Periodic CUDA reporting is kept
+in a separate helper so Evaluate contains the frame-generation flow.
+
+Validation: release build, CUDA regression, native NR regression and the real RTX 5070 Ti
+1024-byte convolution oracle passed. Regression also checks the shared device resolver,
+Streamline-only unwrapping and duplicate fault reporting. DP4A fallback and diagnostic
+counter meanings are unchanged. The cleaned build still needs a new in-game session.
+
+## MFG-Unlocker v1.7.3 input sweep, 2026-12-07
+
+Checked the official latest stable release (2026-12-03) and commit
+753953773d4925bece82f92f191d0747b9973105. The release DLL changed, but all 63 extracted
+payload files (54 program files, manifest, seven shaders and CUDA fatbin) are byte-identical
+to the previous inputs. The 104-byte CUDA parameters and all 17 layer launch mappings match.
+The fetch/extraction path now follows latest stable releases and reads their own source
+contracts, with published checksums, explicit offline mode and recorded provenance.
+
+Reviewed ReShade interception, NGX frame counts, AMD shader selection and XeFG-owned
+latency pacing. Existing native-object/list adoption remains; the NGX-owned generator
+has no XeFG swapchain pacing controller to update. No new image algorithm or faster
+kernel is claimed. Full 2x/6x and atlas checks produced identical output images, correct
+counts and zero CUDA fallbacks. See xmx-input-upgrade-20261207.md for details and limits.
 
 ## The next sweep
 

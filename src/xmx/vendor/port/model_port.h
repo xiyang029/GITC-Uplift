@@ -1,9 +1,15 @@
-// Exact-build, process-local research only. Restore metadata after context teardown.
+#pragma once
+// Exact-build, process-local model metadata. Restore at process teardown.
+#include "xmx/host.hpp"
+#include "../runtime_layout.h"
+#include <array>
+#include <cstring>
 #include <map>
-#include <memory>
-#include <set>
+#include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <vector>
 
 class ModelPort {
     struct GraphNode { uint32_t op; std::string key; bool flag; };
@@ -17,7 +23,6 @@ class ModelPort {
     std::unordered_map<std::string,Descriptor<0xe0>> reconstruction;
     std::unordered_map<std::string,Descriptor<0xd8>> output;
     std::vector<std::string> outputInputs;
-    bool active{};
     static std::vector<unsigned char> read(uintptr_t address, size_t size) {
         if (!address || !size || size > 1000000) throw std::runtime_error("port_read_bounds");
         std::vector<unsigned char> bytes(size); SIZE_T got{};
@@ -86,7 +91,6 @@ public:
         if (value<uint32_t>(donor + 0x50) != 15 || value<uint32_t>(fallback + 0x50) != 18 ||
             value<uint32_t>(models.at("i62") + 0x50) != 17 ||
             name(donor + 0x30) != "468cb740f9dd46bc919741718b1fe210") throw std::runtime_error("port_model_identity");
-        for (auto [key,p] : models) if (value<uint32_t>(p+0x50)==16) throw std::runtime_error("port_model_16_exists");
         // The numeric model lookup scans the validated string-keyed catalog.
         // The original Intel record is restored before its static destructor.
         plan<uint32_t>(donor + 0x50, 15, 16);
@@ -220,15 +224,14 @@ public:
             catch (...) { TerminateProcess(GetCurrentProcess(),91); }
             throw;
         }
-        active = true;
-        logEvent("model_port_applied", "\"donor_model\":15,\"target_model\":16,\"edits\":" + std::to_string(edits.size()) +
+        xess_mod::WriteLog("model_port_applied", "\"donor_model\":15,\"target_model\":16,\"edits\":" + std::to_string(edits.size()) +
                  ",\"mfg_weights_preserved\":true,\"real_vendor_preserved\":true");
     }
-    void restore() {
-        if (!active) return;
-        for (auto it=edits.rbegin(); it!=edits.rend(); ++it) write(*it,true);
-        active = false;
-        logEvent("model_port_restored", "\"all_expected_values\":true");
+    ~ModelPort() {
+        // Only a completed constructor has a destructor; partial application rolls back above.
+        try {
+            for (auto it=edits.rbegin(); it!=edits.rend(); ++it) write(*it,true);
+            xess_mod::WriteLog("model_port_restored", "\"all_expected_values\":true");
+        } catch (...) { TerminateProcess(GetCurrentProcess(),92); }
     }
-    ~ModelPort() { if (active) { try { restore(); } catch (...) { TerminateProcess(GetCurrentProcess(),92); } } }
 };

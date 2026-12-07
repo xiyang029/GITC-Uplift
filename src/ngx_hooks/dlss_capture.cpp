@@ -86,7 +86,8 @@ DlssFrame CaptureNativeNrFrame(const NVSDK_NGX_Parameter& parameters, const NVSD
       .color = color, .output = output, .motion_vectors = motion, .depth = depth,
       .color_region = region(nr::keys::COLOR, color), .motion_region = region(nr::keys::MVEC, motion),
       .depth_region = region(nr::keys::DEPTH, depth), .output_region = region(nr::keys::OUTPUT, output),
-      .native_nr = NativeNrInputs{.enabled = flag(nr::keys::ENABLED).value_or(true)},
+      .native_nr = NativeNrInputs{.enabled = flag(nr::keys::ENABLED).value_or(true),
+                                  .depth_inverted = flag(nr::keys::DEPTH_INVERTED).value_or(false)},
   };
   frame.render = {frame.color_region.width, frame.color_region.height};
   return frame;

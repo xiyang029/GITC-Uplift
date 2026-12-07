@@ -1,0 +1,192 @@
+// Offline XeFG evaluation using the production generator and a deterministic translating scene.
+// This measures generator GPU work; there is no presentation or input-to-display latency here.
+#include "native_nr_test_gpu.hpp"
+#include "nr/log.hpp"
+#ifdef UPLIFT_XMX_BASELINE_HEADER
+#include UPLIFT_XMX_BASELINE_HEADER
+#else
+#include "xmx/generator.hpp"
+#endif
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <numeric>
+
+using namespace uplift;
+using namespace uplift::native_nr_test;
+namespace generator = uplift::xmx::generator;
+namespace {
+uint32_t Pixel(double x, double y, double time, unsigned width, unsigned height) {
+  const double sx = x - time * 2.0;
+  unsigned r = 24 + unsigned(std::clamp(y / height, 0.0, 1.0) * 80);
+  unsigned g = 32 + unsigned(std::clamp(x / width, 0.0, 1.0) * 80), b = 48;
+  if (sx >= width * .2 && sx < width * .65 && y >= height * .2 && y < height * .8) {
+    const bool check = (int(sx / 16) + int(y / 16)) & 1;
+    r = check ? 220 : 48; g = check ? 170 : 210; b = check ? 50 : 160;
+  }
+  return r | (g << 8) | (b << 16) | 0xff000000u;
+}
+void Save(const std::filesystem::path& path, const Gpu::Read& image, unsigned width, unsigned height) {
+  std::ofstream file(path, std::ios::binary);
+  file << "P6\n" << width << ' ' << height << "\n255\n";
+  void* mapped{}; Hr(image.buffer->Map(0, nullptr, &mapped));
+  for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < width; ++x)
+    file.write(static_cast<const char*>(mapped) + y * image.pitch + x * 4, 3);
+  image.buffer->Unmap(0, nullptr);
+}
+// Reuse the game's textures. Record uploads before each timed interval; keep their backing
+// buffers alive until the whole command list completes so GPU work can run without CPU gaps.
+void Upload(Gpu& gpu, ID3D12Resource* image, const void* pixels, unsigned pixelBytes, D3D12_RESOURCE_STATES state) {
+  const auto desc = image->GetDesc();
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{}; uint64_t bytes{};
+  gpu.device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, &bytes);
+  auto upload = gpu.Buffer(bytes, D3D12_HEAP_TYPE_UPLOAD);
+  void* mapped{}; Hr(upload->Map(0, nullptr, &mapped));
+  for (unsigned y = 0; y < desc.Height; ++y)
+    std::memcpy(static_cast<char*>(mapped) + y * footprint.Footprint.RowPitch,
+                static_cast<const char*>(pixels) + size_t(y) * desc.Width * pixelBytes, size_t(desc.Width) * pixelBytes);
+  upload->Unmap(0, nullptr);
+  Barrier(gpu.list.Get(), image, state, D3D12_RESOURCE_STATE_COPY_DEST);
+  D3D12_TEXTURE_COPY_LOCATION from{}; from.pResource = upload.Get();
+  from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; from.PlacedFootprint = footprint;
+  const D3D12_TEXTURE_COPY_LOCATION to{image, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+  gpu.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+  Barrier(gpu.list.Get(), image, D3D12_RESOURCE_STATE_COPY_DEST, state);
+  gpu.uploads.push_back(std::move(upload));
+}
+}
+int main(int argc, char** argv) { try {
+  Check(argc == 7 || argc == 10, "usage: benchmark runtime-dir output-dir width height generated-frames atlas[0/1] [pairs warmup batch-size]");
+  const std::filesystem::path runtime = std::filesystem::absolute(argv[1]), output = std::filesystem::absolute(argv[2]);
+  const unsigned width = std::stoul(argv[3]), height = std::stoul(argv[4]), frames = std::stoul(argv[5]);
+  const bool atlas = std::stoul(argv[6]) != 0;
+  const unsigned pairs = argc == 10 ? std::stoul(argv[7]) : 40;
+  const unsigned warmup = argc == 10 ? std::stoul(argv[8]) : 8;
+  const unsigned batchSize = argc == 10 ? std::stoul(argv[9]) : 1;
+  Check(pairs >= 2 && pairs <= 512 && warmup < pairs - 1 && batchSize >= 1 && batchSize <= pairs, "invalid sample count/batch size");
+  Check(width >= 640 && height >= 360 && width <= 3840 && height <= 2160 && frames >= 1 && frames <= 5, "invalid benchmark dimensions/count");
+  std::filesystem::create_directories(output);
+  nr::SetLogSink([](nr::LogLevel, std::string_view text, void*) { std::cout << text << '\n'; }, nullptr, nr::LogLevel::INFO);
+  // Preserve production loading semantics using byte-verified copies of the supplied DLLs.
+  for (const auto* name : {L"libxess_fg.dll", L"libxell.dll"}) {
+    const auto destination = xmx::AddonDirectory() / name;
+    if (!std::filesystem::exists(destination)) std::filesystem::copy_file(runtime / name, destination);
+    const auto hash = [](const std::filesystem::path& path) {
+      std::ifstream file(path, std::ios::binary);
+      const std::vector<unsigned char> bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+      return xess_payload::Hash(bytes);
+    };
+    Check(hash(runtime / name) == hash(destination), "benchmark directory contains a different runtime DLL");
+  }
+  // Benchmark native driver execution. The debug-layer device is deliberately refused by the
+  // production CUDA route when it cannot expose its original device; regression tests keep it on.
+  Gpu gpu(true, 30000u, false);
+  Parameters params;
+  const unsigned ox = atlas ? 64 : 0, oy = atlas ? 36 : 0;
+  const unsigned iw = width + ox * 2, ih = height + oy * 2;
+  std::vector<float> depths(iw * ih, 1.f), motion(iw * ih * 2, 0.f);
+  std::vector<uint32_t> colors(width * height);
+  auto interpolated = gpu.Texture(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, nullptr, 4, UAV);
+  auto color = gpu.Texture(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, nullptr, 4, READ);
+  auto depth = gpu.Texture(iw, ih, DXGI_FORMAT_R32_FLOAT, nullptr, 4, generator::kInputState, D3D12_RESOURCE_FLAG_NONE);
+  auto mvec = gpu.Texture(iw, ih, DXGI_FORMAT_R32G32_FLOAT, nullptr, 8, generator::kInputState, D3D12_RESOURCE_FLAG_NONE);
+  params.Set("DLSSG.Backbuffer", color.Get()); params.Set("DLSSG.Depth", depth.Get()); params.Set("DLSSG.MVecs", mvec.Get());
+  params.Set("DLSSG.OutputInterpolated", interpolated.Get());
+  params.Set("DLSSG.MultiFrameCount", frames);
+  params.Set("DLSSG.MvecScaleX", 1.f); params.Set("DLSSG.MvecScaleY", 1.f);
+  params.Set("DLSSG.DepthInverted", 0); params.Set("DLSSG.MvecJittered", 0);
+  std::array<float, 16> projection{};
+  projection[0] = 1.f; projection[5] = float(width) / height; projection[10] = 1.0001f;
+  projection[11] = 1.f; projection[14] = -.10001f;
+  params.Set("DLSSG.CameraViewToClip", static_cast<void*>(projection.data()));
+  for (const auto* prefix : {"DLSSG.Depth", "DLSSG.MVecs"}) {
+    const std::string key(prefix);
+    params.Set((key + "SubrectBaseX").c_str(), ox); params.Set((key + "SubrectBaseY").c_str(), oy);
+    params.Set((key + "SubrectWidth").c_str(), width); params.Set((key + "SubrectHeight").c_str(), height);
+  }
+  ComPtr<ID3D12QueryHeap> queries; D3D12_QUERY_HEAP_DESC queryDesc{};
+  queryDesc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; queryDesc.Count = pairs * 2;
+  Hr(gpu.device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(&queries)));
+  auto timing = gpu.Buffer(pairs * 16ull, D3D12_HEAP_TYPE_READBACK);
+  uint64_t frequency{}; Hr(gpu.queue->GetTimestampFrequency(&frequency));
+  std::vector<double> gpuUs, cpuUs; unsigned generated = 0, repeated = 0;
+  std::vector<Gpu::Read> finalImages(frames);
+  for (unsigned pair = 0; pair < pairs; ++pair) {
+    for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < width; ++x) {
+      colors[y * width + x] = Pixel(x + .5, y + .5, pair, width, height);
+      const double sx = x + .5 - pair * 2.;
+      const bool foreground = sx >= width * .2 && sx < width * .65 && y >= height * .2 && y < height * .8;
+      const auto at = size_t(y + oy) * iw + x + ox;
+      depths[at] = foreground ? .3f : .9f; motion[at * 2] = foreground ? -2.f : 0.f;
+    }
+    Upload(gpu, color.Get(), colors.data(), 4, READ);
+    Upload(gpu, depth.Get(), depths.data(), 4, generator::kInputState);
+    Upload(gpu, mvec.Get(), motion.data(), 8, generator::kInputState);
+    gpu.list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, pair * 2);
+    const auto started = std::chrono::steady_clock::now();
+    for (unsigned index = 1; index <= frames; ++index) {
+      params.Set("DLSSG.MultiFrameIndex", index);
+      bool realWritten = false;
+      Check(generator::Generate(gpu.list.Get(), &params, realWritten), "production Generate refused; see diagnostics");
+      if (pair >= warmup) {
+        // lastGenerated also selects the cached source for repeats beyond the model's capacity.
+        if (index <= generator::Get().maxFrames && generator::Get().lastGenerated) ++generated;
+        else ++repeated;
+      }
+      if (pair == pairs - 1) finalImages[index - 1] = gpu.Readback(interpolated.Get(), UAV);
+    }
+    const double cpu = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count();
+    gpu.list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, pair * 2 + 1);
+    gpu.list->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, pair * 2, 2, timing.Get(), pair * 16ull);
+    if ((pair + 1) % batchSize == 0 || pair == pairs - 1) gpu.Submit();
+    if (pair >= warmup && pair != pairs - 1) cpuUs.push_back(cpu);
+    if (pair == pairs - 1) {
+      Save(output / "generated.ppm", finalImages.back(), width, height);
+      for (unsigned i = 0; i < frames; ++i)
+        Save(output / ("generated-" + std::to_string(i + 1) + ".ppm"), finalImages[i], width, height);
+      std::ofstream reference(output / "reference.ppm", std::ios::binary);
+      reference << "P6\n" << width << ' ' << height << "\n255\n";
+      const double time = pair - 1. + double(frames) / (frames + 1);
+      for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < width; ++x) {
+        const uint32_t pixel = Pixel(x + .5, y + .5, time, width, height);
+        reference.write(reinterpret_cast<const char*>(&pixel), 3);
+      }
+    }
+  }
+  void* mapped{}; const D3D12_RANGE range{0, pairs * 16ull}; Hr(timing->Map(0, &range, &mapped));
+  const auto* stamp = static_cast<const uint64_t*>(mapped);
+  // The last pair saves every output and includes readbacks: exclude it from timing. Counts and
+  // image checks still include it. All query data is read after a fence, never by frame-age guess.
+  for (unsigned pair = warmup; pair + 1 < pairs; ++pair) {
+    Check(stamp[pair * 2 + 1] > stamp[pair * 2], "invalid pipeline timestamps");
+    gpuUs.push_back(double(stamp[pair * 2 + 1] - stamp[pair * 2]) * 1e6 / frequency);
+  }
+  const D3D12_RANGE none{}; timing->Unmap(0, &none);
+  std::sort(gpuUs.begin(), gpuUs.end()); std::sort(cpuUs.begin(), cpuUs.end());
+  const auto route = xefg_cuda::Snapshot();
+  uint64_t captureBytes{};
+  std::vector<ID3D12Resource*> captures;
+  for (const auto& frame : generator::Get().frames) {
+    for (auto* image : {frame.backbuffer.Get(), frame.depth.Get(), frame.motion.Get(), frame.hudless.Get()}) {
+      if (!image || std::find(captures.begin(), captures.end(), image) != captures.end()) continue;
+      captures.push_back(image);
+      const auto desc = image->GetDesc();
+      captureBytes += gpu.device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+    }
+  }
+  const double mean = std::accumulate(gpuUs.begin(), gpuUs.end(), 0.) / gpuUs.size();
+  std::ofstream report(output / "metrics.json");
+  report << std::setprecision(10) << "{\n  \"width\": " << width << ", \"height\": " << height
+    << ", \"frames_requested\": " << frames << ", \"atlas\": " << atlas
+    << ", \"pairs\": " << pairs << ", \"warmup\": " << warmup << ", \"batch_size\": " << batchSize
+    << ", \"capture_allocation_bytes\": " << captureBytes << ", \"timed_pairs\": " << gpuUs.size()
+    << ",\n  \"gpu_pair_mean_us\": " << mean << ", \"gpu_pair_median_us\": " << gpuUs[gpuUs.size()/2]
+    << ", \"gpu_pair_p95_us\": " << gpuUs[size_t(gpuUs.size()*.95)]
+    << ", \"cpu_pair_median_us\": " << cpuUs[cpuUs.size()/2]
+    << ",\n  \"generated\": " << generated << ", \"repeated\": " << repeated
+    << ", \"cuda_launches\": " << route.counters.launches << ", \"cuda_fallbacks\": " << route.counters.fallbacks << "\n}\n";
+  std::cout << "RESULT gpu pair mean " << mean << " us, generated " << generated << ", repeated " << repeated
+            << ", CUDA launches " << route.counters.launches << ", fallbacks " << route.counters.fallbacks << '\n';
+  return repeated == 0 && generated != 0 ? 0 : 2;
+} catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; } }

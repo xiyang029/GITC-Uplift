@@ -33,19 +33,33 @@ The XMX mode (`src/xmx/`) runs Intel's XeSS Frame Generation multi-frame model i
 `EvaluateFeature`. It embeds compute shader programs (DXIL) that run that model on non-Intel GPUs:
 46 of the 54 are derived from programs in Intel's XeSS SDK (`libxess_fg.dll`) and were modified by
 MFG Unlocker; the others are MFG Unlocker's own. Seven replacement shaders shipped here are
-MFG Unlocker's own HLSL (`src/xmx/vendor/port/*.hlsl`), compiled by this build.
+MFG Unlocker's own HLSL (`src/xmx/vendor/port/*.hlsl`); this build extracts their compiled DXIL
+from the latest stable release, alongside the CUDA fatbin. The local shader/kernel sources are retained
+for inspection and offline rebuilding.
 
 These programs remain subject to Intel's licence terms for the XeSS SDK.
-They are never committed: `tools/fetch_deps.cmd` downloads the pinned
+They are never committed: `tools/fetch_deps.cmd` checks and downloads the latest stable
 MFG Unlocker ASI into `third_party/_deps/mfgunlocker/` (ignored by git), and
 `tools/prepare_xemfg_inputs.py` reads the programs out of its RCDATA section at build time, verifying
-the ASI's SHA-256 and every program against the pinned manifest. Do not redistribute `gitc-uplift.addon64`.
+the DLL against published SHA-256 checksums and every program against that release's manifest.
+The matching source contracts validate CUDA parameters, layer geometry and kernel identities.
+`release-info.json` and the build's `xmx-inputs/input-provenance.json` record the exact release,
+commit and payload digests. Do not redistribute `gitc-uplift.addon64`.
 
 No Intel XeSS SDK binary, model weights or tensors are included. The mode uses the `libxess_fg.dll`
 and `libxell.dll` the user supplies beside the add-on. Intel and XeSS are trademarks of Intel
 Corporation or its subsidiaries.
-Source: https://github.com/dashdogy/MFG-Unlocker (v1.6.0, ASI SHA-256 `161b9e12…`), derived from
+Source: https://github.com/dashdogy/MFG-Unlocker (latest stable by default; v1.7.3 verified on
+2026-12-07, DLL SHA-256 `ae31d1d4…`), derived from
 https://github.com/intel/xess
+
+## XeFG CUDA route and caller-list adoption (MIT)
+The tensor-core route and kernels in `src/xmx/vendor/cuda/` derive from MFG-Unlocker,
+Copyright (c) 2026 Michael Robles. The caller-list adoption and known-wrapper table handling follow
+`src/MfgPort/Cuda/cuda_route.cpp` in realdody/dlssg-to-xefg-xmx at commit
+`7d9c0db6476613cfc40b0c96e7a25a708e66fd84`, whose NOTICE.md identifies this CUDA port as MIT-licensed.
+Its full permission notice is retained in `LICENSES/MFG-Unlocker-MIT.txt`.
+Sources: https://github.com/dashdogy/MFG-Unlocker and https://github.com/realdody/dlssg-to-xefg-xmx
 
 ## Intel XeSS SDK headers
 Fetched at build time from https://github.com/intel/xess at tag v3.0.2 into `third_party/_deps/xess/`

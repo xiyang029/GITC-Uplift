@@ -5,7 +5,7 @@ The fatbin holds SASS for sm_75 (RTX 20; m8n8k16 mma), sm_86 (RTX 30; also runs 
 keeps the DXIL port (the route requires compute capability 7.5 with tensor cores, 8.6, 8.9 or 12.0).
 The compiler is the pinned CUDA Toolkit 13.2 nvcc, run in the pinned MSVC toolset's environment, and the output is pinned by SHA-256 (nvcc output is deterministic), so a
 different compiler or an edited kernel fails the build instead of shipping silently. Re-validate with
-tests/xess_cuda before updating the pin.
+tools/xmx_cuda_regression.cpp and upstream's full kernel equivalence suite before updating the pin.
 """
 from pathlib import Path
 import argparse
@@ -55,6 +55,7 @@ if digest != PINNED_FATBIN:
                      "tests/xess_cuda passes with this fatbin")
 
 header = ['#pragma once', '#include "runtime_payload.h"', 'namespace xefg_cuda::embedded {',
+          'inline constexpr char releaseTag[] = "local CUDA rebuild";',
           f'inline constexpr xess_payload::Asset fatbin{{{RESOURCE_ID}, "cuda/xefg_cuda_layers.fatbin", "{digest}", {len(data)}}};',
           '}']
 rc = ['#include <windows.h>', 'LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL',

@@ -570,12 +570,8 @@ void DrawWorkingSize(const OverlayView& view, const Settings& settings) {
   if (input.Empty() && view.setup.stage == SourcePick::PRESENT) input = view.output_size;
   nr::Size size = view.first_stage_canvas;
   if (settings.resolution_mode == ResolutionMode::CUSTOM && !input.Empty()) {
-    // WorkSize scales the target it is given, and `input` is already that target (SetupFacts::frame, what the mode
-    // scales), so it belongs in the first two arguments unscaled; scaling it here too made a 50 % Custom read as the
-    // NR floor instead of the size that runs.
-    const double scale = settings.resolution_scale / 100.0;
-    const double scale_y = (settings.resolution_asymmetric ? settings.resolution_scale_y / 100.0 : scale);
-    size = sources::WorkSize(input.width * scale, input.height * scale_y, input);
+    const auto axes = sources::CustomWorkScale::FromPercent(settings.resolution_scale, settings.resolution_scale_y, settings.resolution_asymmetric);
+    size = sources::WorkSize(input.width * axes.width, input.height * axes.height, input);
     size = FovAdjustedSize(size, view, settings);
   } else if (size.Empty() && settings.resolution_mode == ResolutionMode::FULL && view.setup.stage == SourcePick::PRESENT) {
     size = input;

@@ -11,23 +11,49 @@
 namespace uplift::xmx {
 namespace {
 
-// Counts evaluates, for the periodic report: a mode that waits must say why.
-std::atomic<uint32_t> g_evaluates{0};
+// Report soon enough to diagnose a short game test, without logging every evaluate.
+std::atomic<uint64_t> g_next_report{};
 std::atomic<bool> g_reported_generating{false};
+
+// Installation alone does not prove activity; report interception and launch counts too.
+void ReportCudaRoute() {
+  const auto route = xefg_cuda::Snapshot();
+  // Launches are cumulative; only the delta says whether the route is serving this interval.
+  static std::atomic<uint64_t> reportedLaunches{}, reportedExecutes{};
+  const uint64_t launches = route.counters.launches - reportedLaunches.exchange(route.counters.launches);
+  const auto totalExecutes = generator::g_total_executes.load(std::memory_order_relaxed);
+  const uint64_t executes = totalExecutes - reportedExecutes.exchange(totalExecutes);
+  const char* state = "not attempted";
+  switch (route.state) {
+    case xefg_cuda::State::Active: state = "active"; break;
+    case xefg_cuda::State::Unavailable: state = "unavailable"; break;
+    case xefg_cuda::State::NotAttempted: break;
+  }
+  nr::Logf(nr::LogLevel::INFO, "xmx: tensor cores {} ({} layer(s), {} bind(s), {} dispatch(es), {} launch(es), +{} this interval, {} fallback(s), {} execute-list(s), {} list refusal(s)){}",
+           state, route.counters.layers, route.counters.binds, route.counters.dispatches,
+           route.counters.launches, launches, route.counters.fallbacks, route.counters.executeLists, route.counters.listRefusals,
+           route.reason.empty() ? std::string() : (" [" + route.reason + "]"));
+  if (executes && !launches) {
+    const char* reason = route.state != xefg_cuda::State::Active ? "CUDA route unavailable" :
+        !route.counters.layers ? "no convolution pipeline recognized" :
+        !route.counters.binds ? "no recognized convolution binding intercepted" :
+        !route.counters.dispatches ? "no recognized convolution dispatch intercepted" :
+        "see cuda_dispatch_fallback and cuda_list_refused for refusals";
+    nr::Logf(nr::LogLevel::WARN, "xmx: no CUDA convolution launches during {} XeFG execute(s); {}; DXIL/DP4A fallback remains enabled",
+             executes, reason);
+  }
+}
 
 }  // namespace
 
 bool Evaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* parameters) {
   if (!Enabled()) return false;
-  const uint32_t seen = g_evaluates.fetch_add(1, std::memory_order_relaxed) + 1u;
   // Read by the panel asynchronously: a game that stops calling DLSS-G (a menu, a cutscene, frame
   // generation switched off in its own settings) is pausing the mode, not failing it.
-  generator::g_last_evaluate_tick.store(GetTickCount64(), std::memory_order_relaxed);
-  // One report every kReportEvaluates frame-generation evaluates: a refused mode always explains
-  // itself, and a running one keeps saying what the tensor cores are doing. At 6x five evaluates
-  // make one presented frame, so this is roughly one line a minute at 200 fps.
-  constexpr uint32_t kReportEvaluates = 6000u;
-  const bool report = (seen % kReportEvaluates) == 1u;
+  const uint64_t now = GetTickCount64();
+  generator::g_last_evaluate_tick.store(now, std::memory_order_relaxed);
+  uint64_t due = g_next_report.load(std::memory_order_relaxed);
+  const bool report = now >= due && g_next_report.compare_exchange_strong(due, now + 5000u, std::memory_order_relaxed);
   if (!generator::Preflight()) {
     if (report) {
       const generator::Report state = generator::Snapshot();
@@ -39,25 +65,7 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* parame
   // The generator writes into DLSSG.OutputInterpolated/OutputReal and returns false on any refusal,
   // in which case the core runs its own generation for this frame.
   const bool generated = generator::Evaluate(list, parameters);
-  // At every report, what the tensor-core route has actually done: "active" only says it
-  // installed. A route whose launches stay at 0 while fallbacks climb is not serving the layers at
-  // all, and the frame rate would not show that on its own.
-  if (report) {
-    const auto route = xefg_cuda::Snapshot();
-    // Launches are cumulative; only the delta says whether the route is serving this interval.
-    static uint64_t reportedLaunches = 0;
-    const uint64_t launches = route.counters.launches - reportedLaunches;
-    reportedLaunches = route.counters.launches;
-    const char* state = "not attempted";
-    switch (route.state) {
-      case xefg_cuda::State::Active: state = "active"; break;
-      case xefg_cuda::State::Unavailable: state = "unavailable"; break;
-      case xefg_cuda::State::NotAttempted: break;
-    }
-    nr::Logf(nr::LogLevel::INFO, "xmx: tensor cores {} ({} layer(s), {} launch(es), +{} this interval, {} fallback(s)){}",
-             state, route.counters.layers, route.counters.launches, launches, route.counters.fallbacks,
-             route.reason.empty() ? std::string() : (" [" + route.reason + "]"));
-  }
+  if (report) ReportCudaRoute();
   return generated;
 }
 

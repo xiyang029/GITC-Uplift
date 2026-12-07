@@ -135,7 +135,7 @@ enum class ReflexOverride : uint32_t {
   OFF = 3u,
 };
 
-// DLSSNR.DepthInverted: GAME follows native NR's evaluate flag, falling back to DLSS's DepthInverted create flag.
+// DLSSNR.DepthInverted: GAME follows native NR's evaluate flag (default false), or DLSS's create flag on ordinary DLSS routes.
 // No effect in NR 310.8 (tools/nrspike's e8).
 enum class DepthDirection : uint32_t {
   GAME = 0u,

@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <filesystem>
+#include "nr/log.hpp"
 
 namespace xess_mod {
 

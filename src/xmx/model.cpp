@@ -7,7 +7,6 @@
 
 #include "xmx/host.hpp"
 #include "xmx/vendor/host_unlock.h"
-#include "xmx/vendor/port/port_support.h"  // logEvent/log helpers the two ports below call
 #include "xmx/vendor/port/model_port.h"
 #include "xmx/vendor/port/shader_port.h"
 #include "xmx/vendor/runtime_layout.h"
@@ -42,8 +41,7 @@ bool Publish(HMODULE frame_generation, HMODULE latency, std::string& error) {
     // Both ports stay alive for the process: contexts may still be in flight.
     static auto shaders = std::make_unique<ShaderPort>(frame_generation, xess_mod::Self());
     static auto models = std::make_unique<ModelPort>(frame_generation);
-    static auto unlock = std::make_unique<xess_host_unlock::Unlock>(
-        frame_generation, latency, static_cast<uint8_t>(kGeneratedFrames));
+    xess_host_unlock::Apply(frame_generation, latency, static_cast<uint8_t>(kGeneratedFrames));
     g_published = true;
     xess_mod::WriteLog("model_port_published", std::string("\"generated\":") + std::to_string(kGeneratedFrames));
     return true;

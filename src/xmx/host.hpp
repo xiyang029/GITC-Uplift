@@ -8,8 +8,6 @@
 #include <filesystem>
 #include <string>
 
-#include "nr/log.hpp"
-
 namespace xess_mod {
 
 // The module the ported RCDATA payload is read from: this add-on.

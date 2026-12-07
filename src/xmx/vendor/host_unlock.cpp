@@ -2,11 +2,20 @@
 #include "runtime_layout.h"
 #include <cstring>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace xess_host_unlock
 {
 namespace
 {
+constexpr uint32_t kLlGate = 0xD1C9, kLlUngatedSetter = 0xD1B0;
+struct Site {
+    const char* name;
+    bool fg;
+    uint32_t rva;
+    std::vector<uint8_t> before, after;
+};
 void Write(uint8_t* address, const std::vector<uint8_t>& from, const std::vector<uint8_t>& to, DWORD protection,
     const char* name)
 {
@@ -23,9 +32,9 @@ void Write(uint8_t* address, const std::vector<uint8_t>& from, const std::vector
     if (!flushed || !restored || !queried || now.Protect != protection || memcmp(address, to.data(), to.size()) != 0)
         throw std::runtime_error(std::string(name)+"_write_verification");
 }
-std::vector<Site> Sites(uint8_t n, bool llGate, const xess_layout::Fields& fields)
+std::vector<Site> Sites(uint8_t n, bool llGate, uint32_t overrideCount)
 {
-    const auto low = uint8_t(fields.overrideCount), high = uint8_t(fields.overrideCount >> 8);
+    const auto low = uint8_t(overrideCount), high = uint8_t(overrideCount >> 8);
     std::vector<Site> all{
         {"fg_override_clamp", true, 0x1A45C2, {0xC7,0x87,low,high,0,0,0x01,0,0,0}, {0xC7,0x87,low,high,0,0,n,0,0,0}},
         {"fg_default_ceiling", true, 0x1A517D, {0xBB,0x03,0,0,0}, {0xBB,n,0,0,0}},
@@ -40,7 +49,7 @@ std::vector<Site> Sites(uint8_t n, bool llGate, const xess_layout::Fields& field
 }
 }
 
-Unlock::Unlock(HMODULE fg, HMODULE ll, uint8_t generated)
+void Apply(HMODULE fg, HMODULE ll, uint8_t generated)
 {
     if (generated < 2 || generated > 5) throw std::runtime_error("generated_count_range");
     const auto& fgLayout = xess_layout::Get(fg);
@@ -52,7 +61,7 @@ Unlock::Unlock(HMODULE fg, HMODULE ll, uint8_t generated)
         // The witnessed ungated setter is still the one in the image (no gate added since discovery).
         llLayout.VerifyFunction(ll, kLlUngatedSetter);
     }
-    auto sites = Sites(generated, llGated, fgLayout.fields);
+    auto sites = Sites(generated, llGated, fgLayout.overrideCount);
     struct Target { const Site* site; uint8_t* address; DWORD protection; };
     std::vector<Target> targets;
     targets.reserve(sites.size());

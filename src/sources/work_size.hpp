@@ -31,6 +31,9 @@ inline constexpr double PERFORMANCE_SCALE = 0.5;
 struct CustomWorkScale {
   double width;
   double height;
+  static CustomWorkScale FromPercent(float width, float height, bool separate) {
+    return {width / 100.0, (separate ? height : width) / 100.0};
+  }
   bool operator==(const CustomWorkScale&) const = default;
 };
 

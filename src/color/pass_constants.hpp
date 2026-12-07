@@ -37,16 +37,28 @@ std::array<uint32_t, PASS_CONSTANTS> EncodeConstants(const Pass& pass, uint32_t 
   };
 }
 
-// look_stabilize_cs.hlsl's constants for one mode.
+// All callers use compact histories. Keep the shader ABI bit to preserve the measured GPU program.
 template <class Pass>
 std::array<uint32_t, PASS_CONSTANTS> StabilizeConstants(uint32_t mode, const Pass& pass, nr::Rect rect, bool vectors) {
   const uint32_t flags = (pass.reset ? UPLIFT_STABILIZE_FLAG_RESET : 0u) | (pass.motion_mode ? UPLIFT_STABILIZE_FLAG_MOTION : 0u)
-                         | (vectors ? UPLIFT_STABILIZE_FLAG_VECTORS : 0u) | (pass.packed_history ? UPLIFT_STABILIZE_FLAG_PACKED_HISTORY : 0u);
+                         | (vectors ? UPLIFT_STABILIZE_FLAG_VECTORS : 0u) | UPLIFT_STABILIZE_FLAG_PACKED_HISTORY;
   return {
       pass.atlas.image.width, pass.atlas.image.height, pass.atlas.levels, mode, pass.bands.stable_level, flags,
       Bits(pass.rate), Bits(pass.bands.low_level), Bits(pass.motion.scale_x), Bits(pass.motion.scale_y), rect.x,
       rect.y, (vectors ? rect.width : 1u), (vectors ? rect.height : 1u), 0u, 0u,
   };
+}
+
+template <class Pass>
+std::array<uint32_t, 20> ShapeConstants(const Pass& pass, bool history, bool detail) {
+  const auto& shape = pass.settings;
+  const uint32_t flags = (pass.sdr ? UPLIFT_SHAPE_FLAG_SDR : 0u) | (history ? UPLIFT_SHAPE_FLAG_STABILIZED : 0u)
+                        | (detail ? UPLIFT_SHAPE_FLAG_DETAIL : 0u) | UPLIFT_SHAPE_FLAG_PACKED_HISTORY;
+  return {pass.atlas.image.width, pass.atlas.image.height, pass.atlas.levels, flags,
+      Bits(pass.bands.low_level), pass.bands.peak_level, Bits(shape.tone), Bits(shape.detail),
+      Bits(shape.halo), Bits(shape.brighten), Bits(shape.darken), Bits(shape.color), Bits(shape.hue),
+      Bits(shape.shadows), Bits(shape.midtones), Bits(shape.highlights), Bits(shape.edit_strength),
+      Bits(shape.max_brighten), Bits(shape.max_darken), Bits(shape.max_color)};
 }
 
 // change_stabilize_cs.hlsl's constants: no modes, so no atlas.

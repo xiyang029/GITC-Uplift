@@ -169,9 +169,9 @@ target_link_libraries(uplift_nr PUBLIC d3d12 dxgi version)
 
 # The XMX mode (MFGAdaUnlock-RenoDx 1.8): XeFG's own context generates frames inside
 # nvngx_dlssg.dll's EvaluateFeature, and NGX keeps owning presentation. The ported model needs
-# Intel's XeSS headers, the ported DXIL programs (extracted at build time from the pinned
-# MFGUnlocker ASI, see tools/prepare_xemfg_inputs.py) and the six replacement shaders compiled
-# here by the same dxc as every other shader. Nothing Intel ships is committed or redistributed.
+# Intel's XeSS headers, 54 ported DXIL programs, seven replacement shaders and the CUDA fatbin
+# (extracted from the latest stable MFGUnlocker release by tools/prepare_xemfg_inputs.py). Intel's runtime
+# DLLs come from the game/user; they are not embedded in the addon.
 set(UPLIFT_XESS_INCLUDE "${CMAKE_SOURCE_DIR}/third_party/_deps/xess/inc" CACHE PATH "Intel XeSS SDK include directory")
 if(NOT EXISTS "${UPLIFT_XESS_INCLUDE}/xess_fg/xefg_swapchain_d3d12.h")
   message(FATAL_ERROR "XeSS SDK headers not found in ${UPLIFT_XESS_INCLUDE}; run tools\\fetch_deps.cmd")
@@ -180,7 +180,7 @@ set(UPLIFT_XMX_INPUTS "${CMAKE_BINARY_DIR}/xmx-inputs")
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 set(UPLIFT_XMX_ASI "${CMAKE_SOURCE_DIR}/third_party/_deps/mfgunlocker/MFGUnlocker.dll")
 if(NOT EXISTS "${UPLIFT_XMX_ASI}")
-  message(FATAL_ERROR "the pinned MFGUnlocker ASI is missing at ${UPLIFT_XMX_ASI}; run tools\\fetch_deps.cmd")
+  message(FATAL_ERROR "MFGUnlocker inputs are missing at ${UPLIFT_XMX_ASI}; run tools\\fetch_deps.cmd")
 endif()
 set(UPLIFT_XMX_RESOURCES
   "${UPLIFT_XMX_INPUTS}/embedded_xess_programs.rc"
@@ -194,8 +194,12 @@ add_custom_command(OUTPUT ${UPLIFT_XMX_RESOURCES}
              "${UPLIFT_XMX_INPUTS}/input-provenance.json"
   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/prepare_xemfg_inputs.py"
           --asi "${UPLIFT_XMX_ASI}" --output "${UPLIFT_XMX_INPUTS}"
-  DEPENDS "${CMAKE_SOURCE_DIR}/tools/prepare_xemfg_inputs.py" "${UPLIFT_XMX_ASI}"
-  COMMENT "xmx inputs: the pinned ASI's programs, shaders and CUDA kernels"
+  DEPENDS "${CMAKE_SOURCE_DIR}/tools/prepare_xemfg_inputs.py"
+          "${CMAKE_SOURCE_DIR}/tools/fetch_xemfg_release.py" "${UPLIFT_XMX_ASI}"
+          "${CMAKE_SOURCE_DIR}/third_party/_deps/mfgunlocker/release-info.json"
+          "${CMAKE_SOURCE_DIR}/src/xmx/vendor/cuda/cuda_layers.h"
+          "${CMAKE_SOURCE_DIR}/src/xmx/vendor/cuda/xefg_cuda_params.h"
+  COMMENT "xmx inputs: verified release programs, shaders and CUDA kernels"
   VERBATIM)
 
 add_library(uplift_ngx_hooks STATIC
@@ -418,6 +422,7 @@ target_include_directories(uplift_xmx PUBLIC "${CMAKE_SOURCE_DIR}/src/xmx/vendor
 target_link_libraries(uplift_xmx PUBLIC uplift_nr PRIVATE uplift_minhook_once bcrypt d3d12 dxgi)
 # The header consumers must wait for resource generation. The .rc files are linked on the add-on.
 set_source_files_properties(src/xmx/vendor/runtime_payload.cpp src/xmx/vendor/cuda/cuda_route.cpp
+  src/xmx/hook.cpp tools/native_nr_regression.cpp tools/xmx_pipeline_benchmark.cpp
   PROPERTIES OBJECT_DEPENDS "${UPLIFT_XMX_RESOURCES}")
 
 
@@ -573,6 +578,19 @@ add_executable(uplift_native_nr_regression EXCLUDE_FROM_ALL tools/native_nr_regr
 target_include_directories(uplift_native_nr_regression SYSTEM PRIVATE "${UPLIFT_SL_INCLUDE}")
 target_compile_definitions(uplift_native_nr_regression PRIVATE VK_USE_PLATFORM_WIN32_KHR)
 target_link_libraries(uplift_native_nr_regression PRIVATE uplift_addon_core uplift_xmx uplift_minhook uplift_minhook_once version)
+add_executable(uplift_xmx_cuda_regression EXCLUDE_FROM_ALL tools/xmx_cuda_regression.cpp)
+target_include_directories(uplift_xmx_cuda_regression PRIVATE "${CMAKE_SOURCE_DIR}/src")
+target_include_directories(uplift_xmx_cuda_regression SYSTEM PRIVATE "${UPLIFT_NGX_INCLUDE}")
+target_link_libraries(uplift_xmx_cuda_regression PRIVATE d3d12 dxgi bcrypt)
+add_executable(uplift_xmx_pipeline_benchmark EXCLUDE_FROM_ALL tools/xmx_pipeline_benchmark.cpp ${UPLIFT_XMX_RESOURCES})
+target_link_libraries(uplift_xmx_pipeline_benchmark PRIVATE uplift_xmx)
+# Optional local pre-change snapshot for controlled comparisons; never needed by a release build.
+set(UPLIFT_XMX_BASELINE_HEADER "" CACHE FILEPATH "Optional pre-change generator header for XeFG benchmarking")
+if(UPLIFT_XMX_BASELINE_HEADER)
+  add_executable(uplift_xmx_pipeline_baseline EXCLUDE_FROM_ALL tools/xmx_pipeline_benchmark.cpp ${UPLIFT_XMX_RESOURCES})
+  target_compile_definitions(uplift_xmx_pipeline_baseline PRIVATE UPLIFT_XMX_BASELINE_HEADER="${UPLIFT_XMX_BASELINE_HEADER}")
+  target_link_libraries(uplift_xmx_pipeline_baseline PRIVATE uplift_xmx)
+endif()
 add_executable(uplift_hud_present_regression EXCLUDE_FROM_ALL tools/hud_present_regression.cpp src/addon/before_fg_device.cpp)
 target_include_directories(uplift_hud_present_regression SYSTEM PRIVATE "${UPLIFT_SL_INCLUDE}" "${UPLIFT_RESHADE_INCLUDE}" "${UPLIFT_IMGUI_INCLUDE}")
 target_compile_definitions(uplift_hud_present_regression PRIVATE ImTextureID=ImU64 IMGUI_DISABLE_OBSOLETE_FUNCTIONS VK_USE_PLATFORM_WIN32_KHR)
@@ -589,10 +607,10 @@ add_executable(uplift_dlss_swap_regression EXCLUDE_FROM_ALL tools/dlss_swap_regr
 target_link_libraries(uplift_dlss_swap_regression PRIVATE uplift_addon_core)
 add_executable(uplift_nvfp4_scratch_regression EXCLUDE_FROM_ALL tools/nvfp4_scratch_regression.cpp)
 target_include_directories(uplift_nvfp4_scratch_regression SYSTEM PRIVATE "${UPLIFT_NVAPI_INCLUDE}")
-target_link_libraries(uplift_nvfp4_scratch_regression PRIVATE uplift_nr bcrypt)
+target_link_libraries(uplift_nvfp4_scratch_regression PRIVATE uplift_nr)
 add_executable(uplift_nvfp4_failure_regression EXCLUDE_FROM_ALL tools/nvfp4_failure_regression.cpp)
 target_include_directories(uplift_nvfp4_failure_regression SYSTEM PRIVATE "${UPLIFT_NVAPI_INCLUDE}")
-target_link_libraries(uplift_nvfp4_failure_regression PRIVATE uplift_bridge bcrypt)
+target_link_libraries(uplift_nvfp4_failure_regression PRIVATE uplift_bridge)
 add_executable(uplift_helper64 WIN32 ${UPLIFT_HELPER_SOURCES})
 set_target_properties(uplift_helper64 PROPERTIES OUTPUT_NAME "gitc-uplift-helper64")
 target_include_directories(uplift_helper64 PRIVATE "${UPLIFT_GENERATED}")

@@ -6,14 +6,10 @@
 // runtime's block, 32-bit constants, the address of our record and an options word. Ours is launched with the
 // runtime's grid and block. The runtime's neighbours wait for a kernel's flags without a time limit, so a kernel of
 // ours must publish exactly what the runtime's does; that is proven per family before its assets exist.
-#include <windows.h>
-#include <bcrypt.h>
-#include <d3d12.h>
-#include <dxgi1_6.h>
-#include <wrl/client.h>
-#include <nvapi.h>
 
-#include <algorithm>
+#include "NrNet4.h"
+#include "Nvfp4Support.h"
+
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -23,24 +19,25 @@
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
-#include "NrNet4.h"
 #include "NrEvaluation.h"
 #include "NrFfnV2.h"
-#include "Nvfp4Support.h"    // the asset reader, buffer allocation and error checks every loader shares
-
-#pragma comment(lib, "bcrypt.lib")
 
 namespace NrNet4 {
 namespace {
 using Microsoft::WRL::ComPtr;
+using nvfp4::Buffer;
 using nvfp4::Check;
 using nvfp4::CreateBuffer;
 using nvfp4::NvCheck;
 using nvfp4::ReadAsset;
+using nvfp4::UavBarrier;
 namespace fs = std::filesystem;
 
+enum Family : unsigned { Split, Vit, kFamilies };
+constexpr unsigned kMaxGroups = 8, kMaxSlots = 128, kMaxSets = 14;
 constexpr unsigned kMaxParams = 512;        // a parameter block, the runtime's or ours
 constexpr unsigned kMaxPartners = 8;
 constexpr const char* kFamilyName[kFamilies] = {"split", "vit"};
@@ -71,16 +68,10 @@ int GroupOf(unsigned family, const std::string& name) {
     return -1;
 }
 
-struct Buffer {
-    ComPtr<ID3D12Resource> resource;
-    uint64_t bytes = 0;
-    uint64_t Address() const { return resource->GetGPUVirtualAddress(); }
-};
-
 struct Slot {
     std::string name;                           // the runtime's kernel
-    unsigned group = 0, kernel = 0, block[3]{}, launchBlock[3]{}, params = 0, record = 0, size = 0, w = 0, options = 0;
-    uint64_t offset = 0, bytes = 0;
+    unsigned group = 0, kernel = 0, block[3]{}, launchBlock[3]{}, params = 0, size = 0, w = 0, options = 0;
+    uint64_t offset = 0;
     struct Copy { unsigned dst, src, bytes; };
     std::vector<Copy> map;
     std::vector<std::pair<unsigned, uint32_t>> set;         // offset in our block, value
@@ -121,8 +112,7 @@ struct Device {
 struct FamilyRun {
     unsigned launches = 0;                      // launches of the family's kernels since the evaluation's cc_cb_clear
     bool sequence = true;                       // ... all of them the manifest's, in its order, so far
-    std::array<uint8_t, kMaxSlots> state{};     // per slot: 0 not launched yet, 1 left to the runtime, 2 replaced
-    std::array<uint8_t, kMaxSlots> promised{};  // per replaced slot: bit i = it counts on its i-th partner being replaced too
+    std::array<uint8_t, kMaxSlots> promised{};  // written only after replacement succeeds; bit i requires the i-th partner
 };
 // Where an evaluation is among the bottleneck's residual blocks, for the blocks a set leaves out.
 struct DepthRun {
@@ -162,7 +152,7 @@ struct Target {
     unsigned params = 0, record = 0;
 };
 
-struct State {
+struct State : nvfp4::KernelApi {
     std::recursive_mutex mutex;
     bool enabled = false;
     bool paused = false;                        // Pause(): this evaluation is the runtime's
@@ -171,18 +161,13 @@ struct State {
     unsigned generation = 1;                    // changes when a manifest is loaded or dropped
     std::string notice;                         // why launches were last left alone
     std::array<SetInfo, kMaxSets> sets;
-    unsigned passSet = kDefaultSet;             // UseSet()
+    unsigned passSet = 1;                       // SelectSet()
     std::array<bool, kFamilies> active{};       // a launch of the family was replaced since the last Enable()
     std::array<uint64_t, kFamilies> replaced{}, passed{};
     void (*log)(const char*) = nullptr;
     std::map<NVDX_ObjectHandle, Target> targets;
     std::map<ID3D12Device*, Device> devices;
     std::map<ID3D12GraphicsCommandList*, ListState> lists;
-    decltype(&NvAPI_D3D12_CreateCuModule) createModule = nullptr;
-    decltype(&NvAPI_D3D12_CreateCuFunction) createFunction = nullptr;
-    decltype(&NvAPI_D3D12_LaunchCuKernelChain) launch = nullptr;
-    decltype(&NvAPI_D3D12_DestroyCuModule) destroyModule = nullptr;
-    decltype(&NvAPI_D3D12_DestroyCuFunction) destroyFunction = nullptr;
 };
 State& S() { static State* state = new State; return *state; }
 
@@ -294,20 +279,16 @@ Manifest LoadManifest(const fs::path& folder, unsigned family) {
     }
     std::ifstream file(folder / (stem + ".txt"));
     if (!file) throw std::runtime_error("missing NVFP4 asset " + (folder / (stem + ".txt")).string());
-    bool familySeen = false, evaluationSeen = false;
+    bool familySeen = false;
     for (std::string line; std::getline(file, line);) {
         std::istringstream in(line);
         std::vector<std::string> t;
         for (std::string word; in >> word;) t.push_back(word);
         if (t.empty() || t[0][0] == '#') continue;
         const auto invalid = [&](const char* why) { return std::runtime_error(std::string("invalid NVFP4 manifest line (") + why + "): " + line); };
-        if (t[0] == "runtime" && t.size() == 2) continue; // legacy package annotation
+        // Legacy runtime hashes and evaluation fingerprints are metadata; actual launches establish compatibility.
+        if ((t[0] == "runtime" && t.size() == 2) || (t[0] == "evaluation" && t.size() == 3)) continue;
         else if (t[0] == "family" && t.size() == 2) { if (t[1] != kFamilyName[family]) throw invalid("another family"); familySeen = true; }
-        else if (t[0] == "evaluation" && t.size() == 3) {
-            // Keep accepting and validating the evaluation line in existing manifests.
-            evaluationSeen = unsigned(Number(t[1])) != 0;
-            Number(t[2], 16);
-        }
         else if (t[0] == "kernel" && t.size() == 6 && t[2] == "file" && t[4] == "entry") {
             if (Number(t[1]) != m.kernels.size()) throw invalid("kernels are numbered from 0 in order");
             if (t[3].find_first_of("/\\:") != std::string::npos || t[3].find("..") != std::string::npos) throw invalid("a kernel file is a plain file name");
@@ -333,6 +314,8 @@ Manifest LoadManifest(const fs::path& folder, unsigned family) {
         } else if (t[0] == "slot" && t.size() >= 4 && t.size() % 2 == 0) {
             if (Number(t[1]) != m.slots.size() || m.slots.size() >= kMaxSlots) throw invalid("slots are numbered from 0 in order, at most 128");
             Slot s;
+            unsigned record = 0;
+            uint64_t bytes = 0;
             bool have[13]{};
             for (size_t i = 2; i + 1 < t.size(); i += 2) {
                 const std::string& key = t[i]; const std::string& value = t[i + 1];
@@ -347,12 +330,12 @@ Manifest LoadManifest(const fs::path& folder, unsigned family) {
                     have[4] = true;
                 }
                 else if (key == "params") { s.params = unsigned(Number(value)); have[5] = true; }
-                else if (key == "record") { s.record = unsigned(Number(value)); have[6] = true; }
+                else if (key == "record") { record = unsigned(Number(value)); have[6] = true; }
                 else if (key == "size") { s.size = unsigned(Number(value)); have[7] = true; }
                 else if (key == "w") { s.w = unsigned(Number(value)); have[8] = true; }
                 else if (key == "options") { s.options = unsigned(Number(value)); have[9] = true; }
                 else if (key == "offset") { s.offset = Number(value); have[10] = true; }
-                else if (key == "bytes") { s.bytes = Number(value); have[11] = true; }
+                else if (key == "bytes") { bytes = Number(value); have[11] = true; }
                 else if (key == "launch_block") {
                     const auto parts = Pieces(value, 'x');
                     if (parts.size() != 3) throw invalid("launch_block");
@@ -389,10 +372,10 @@ Manifest LoadManifest(const fs::path& folder, unsigned family) {
             if (s.kernel >= m.kernels.size()) throw invalid("unknown kernel");
             if (!s.block[0] || !s.block[1] || !s.block[2] || uint64_t(s.block[0]) * s.block[1] * s.block[2] > 1024) throw invalid("block shape");
             if (s.params > kMaxParams || s.size > kMaxParams || s.size < 16 || s.size % 8) throw invalid("parameter block size");
-            if (s.record % 8 || s.record + 8 > s.params || s.w % 8 || s.w + 8 > s.size || s.options % 4 || s.options + 4 > s.size ||
+            if (record % 8 || record + 8 > s.params || s.w % 8 || s.w + 8 > s.size || s.options % 4 || s.options + 4 > s.size ||
                 (s.options < s.w + 8 && s.w < s.options + 4))
                 throw invalid("record, w or options");
-            if (s.offset % 256 || s.bytes > m.blob.size() || s.offset > m.blob.size() - s.bytes) throw invalid("the record is outside the weight file");
+            if (s.offset % 256 || bytes > m.blob.size() || s.offset > m.blob.size() - bytes) throw invalid("the record is outside the weight file");
             const auto overlaps = [](unsigned a, unsigned an, unsigned b, unsigned bn) { return a < b + bn && b < a + an; };
             for (const auto& c : s.map)
                 if (!c.bytes || c.dst > s.size || c.bytes > s.size - c.dst || c.src > s.params || c.bytes > s.params - c.src ||
@@ -403,14 +386,14 @@ Manifest LoadManifest(const fs::path& folder, unsigned family) {
             if (s.partners.size() > kMaxPartners) throw invalid("too many partners");
             for (const auto& [at, value] : s.require) if (at % 4 || at + 4 > s.params) throw invalid("require");
             const auto known = m.names.find(s.name);
-            if (known == m.names.end()) m.names[s.name] = {s.params, s.record};
-            else if (known->second != std::pair<unsigned, unsigned>{s.params, s.record}) throw invalid("the same runtime kernel with another parameter block");
+            if (known == m.names.end()) m.names[s.name] = {s.params, record};
+            else if (known->second != std::pair<unsigned, unsigned>{s.params, record}) throw invalid("the same runtime kernel with another parameter block");
             m.slots.push_back(std::move(s));
         } else {
             throw invalid("unknown line");
         }
     }
-    if (!familySeen || !evaluationSeen || m.slots.empty())
+    if (!familySeen || m.slots.empty())
         throw std::runtime_error("the NVFP4 manifest of family " + std::string(kFamilyName[family]) + " is incomplete");
     for (size_t n = 0; n < m.slots.size(); ++n)
         for (const auto& partner : m.slots[n].partners)
@@ -528,7 +511,7 @@ void Replace(State& s, ID3D12GraphicsCommandList* commands, ID3D12Device* device
     for (const auto& c : slot.map) memcpy(ours + c.dst, theirs + c.src, c.bytes);
     for (const auto& [at, value] : slot.set) memcpy(ours + at, &value, 4);
     uint64_t records = d.weights[family].trained;
-    if (s.passSet != kDefaultSet) {
+    if (s.passSet != 1) {
         if (s.passSet >= kMaxSets || !s.sets[s.passSet].present || !d.weights[family].setAt[s.passSet])
             throw std::runtime_error(std::string(kFamilyName[family]) + "4_set" + std::to_string(s.passSet) + ".bin is missing");
         records = d.weights[family].setAt[s.passSet];
@@ -633,10 +616,6 @@ void Resolve(State& s, Target& t) {
     }
 }
 
-NvAPI_Status __cdecl CreateModule(ID3D12Device* device, const void* blob, NvU32 bytes, NVDX_ObjectHandle* out) {
-    return S().createModule(device, blob, bytes, out);
-}
-
 NvAPI_Status __cdecl CreateFunction(ID3D12Device* device, NVDX_ObjectHandle module, const char* name, NVDX_ObjectHandle* out) {
     auto& s = S();
     const auto result = s.createFunction(device, module, name, out);
@@ -661,10 +640,6 @@ NvAPI_Status __cdecl CreateFunction(ID3D12Device* device, NVDX_ObjectHandle modu
     return result;
 }
 
-void PoolBarrier(ID3D12GraphicsCommandList* commands) {
-    D3D12_RESOURCE_BARRIER barrier{}; barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    commands->ResourceBarrier(1, &barrier);
-}
 uint64_t PoolBuffer(Device& d, ID3D12Device* device, uint64_t original, unsigned tokens) {
     if (!original) throw std::runtime_error("null transformer activation");
     auto& b = d.poolBuffers[{original, tokens}];
@@ -702,7 +677,7 @@ int PoolRewrite(State& s, ListState& list, Target& target, ID3D12GraphicsCommand
         struct Params { uint64_t full,stream,base,out; unsigned h,w; } args{p.full,PoolBuffer(d,target.device,r.output,p.tokens),p.base,0,p.h,p.w};
         out=in;out.hFunction=d.poolKernel;out.pParams=&args;out.paramSize=sizeof args;
         out.gridDim={unsigned((p.tokens+127)/128*128*1024/256),1,1};out.blockDim={256,1,1};out.dynSharedMemBytes=0;
-        PoolBarrier(commands);NvCheck(s.launch(commands,&out,1),"pooled repack");PoolBarrier(commands);
+        UavBarrier(commands);NvCheck(s.launch(commands,&out,1),"pooled repack");UavBarrier(commands);
         p.active=true;
         Notice(s,"ViT pooling " + std::to_string(p.h) + "x" + std::to_string(p.w) + " -> " + std::to_string((p.h+1)/2) + "x" + std::to_string((p.w+1)/2));
         return 2;
@@ -714,7 +689,7 @@ int PoolRewrite(State& s, ListState& list, Target& target, ID3D12GraphicsCommand
         struct Params { uint64_t full,stream,base,out; unsigned h,w; } args{p.full,PoolBuffer(d,target.device,ptr[0],p.tokens),p.base,ptr[1],p.h,p.w};
         out=in;out.hFunction=d.unpoolKernel;out.pParams=&args;out.paramSize=sizeof args;
         out.gridDim={unsigned((uint64_t(p.h)*p.w*1024+255)/256),1,1};out.blockDim={256,1,1};out.dynSharedMemBytes=0;
-        PoolBarrier(commands);NvCheck(s.launch(commands,&out,1),"unpooled repack");PoolBarrier(commands);
+        UavBarrier(commands);NvCheck(s.launch(commands,&out,1),"unpooled repack");UavBarrier(commands);
         p.active=false;return 2;
     }
     unsigned dims=0;
@@ -779,7 +754,7 @@ bool SideLaunch(State& s,ListState& list,Target& target,ID3D12GraphicsCommandLis
     struct Params {uint64_t in,out,weights,skip,pflags,oflags,pool;int h,w,sx,sy,psx,psy,dh,dw,eh,ew;unsigned options,reserved;};
     Params args{p.input,output,native.weights.Address(),0,0,flags,pool,p.h,p.w,0,0,0,0,dh,dw,p.h,p.w,0,0};
     NVAPI_CU_KERNEL_LAUNCH_PARAMS k{};k.hFunction=native.function;k.gridDim={unsigned((p.w+7)/8),unsigned((p.h+7)/8),1};k.blockDim={32,2,1};k.pParams=&args;k.paramSize=sizeof args;
-    PoolBarrier(commands);NvCheck(s.launch(commands,&k,1),"Side4 launch");PoolBarrier(commands);
+    UavBarrier(commands);NvCheck(s.launch(commands,&k,1),"Side4 launch");UavBarrier(commands);
     p = {};
     return true;
 }
@@ -875,7 +850,7 @@ NvAPI_Status __cdecl Launch(ID3D12GraphicsCommandList* commands, const NVAPI_CU_
                     // request bits included, whatever the settings have become since.
                     const auto& theirs = m.slots[other].partners;
                     for (unsigned j = 0; j < theirs.size(); ++j)
-                        if (theirs[j].slot == unsigned(number) && run.state[other] == 2 && ((run.promised[other] >> j) & 1)) { bits |= partner.bits | partner.request; forced = true; }
+                        if (theirs[j].slot == unsigned(number) && ((run.promised[other] >> j) & 1)) { bits |= partner.bits | partner.request; forced = true; }
                 } else if (wanted && (word & partner.request) == partner.request && (Word(s, f, other) & partner.request) == partner.request &&
                            WillReplace(s, target->device, f, other)) {
                     bits |= partner.bits;
@@ -884,13 +859,12 @@ NvAPI_Status __cdecl Launch(ID3D12GraphicsCommandList* commands, const NVAPI_CU_
             }
         }
         if (!wanted && !forced) {
-            if (list) list->family[f].state[number] = 1;
             if (s.enabled && !s.paused) ++s.passed[f];
             return s.launch(commands, kernels, count);
         }
         if (!nvfp4::RuntimeLoaded()) throw std::runtime_error("no NR runtime is loaded");
         Replace(s, commands, target->device, *kernels, f, slot, word | bits);
-        if (list) { list->family[f].state[number] = 2; list->family[f].promised[number] = promise; }
+        if (list) list->family[f].promised[number] = promise;
         ++s.replaced[f];
         if (!s.active[f]) {
             s.active[f] = true;
@@ -905,7 +879,6 @@ NvAPI_Status __cdecl Launch(ID3D12GraphicsCommandList* commands, const NVAPI_CU_
         }
         // Nothing of ours was recorded for this launch: the runtime's own kernel runs.
         if(list && list->side.active) { Notice(s,std::string("Side4 failed after suppression: ")+error.what());return NVAPI_ERROR; }
-        if (list && number >= 0) list->family[f].state[number] = 1;
         Notice(s, std::string(kFamilyName[f]) + (forced ? ": a launch was left to the runtime after a kernel of ours had written its own format for it (this frame's picture is wrong): "
                                                         : ": a launch was left to the runtime: ") + error.what());
         ++s.passed[f];
@@ -913,7 +886,6 @@ NvAPI_Status __cdecl Launch(ID3D12GraphicsCommandList* commands, const NVAPI_CU_
     } catch (...) {
         if (nvfp4::EvaluationScope::For(commands)) { ++s.passed[f]; return NVAPI_ERROR; }
         if(list && list->side.active)return NVAPI_ERROR;
-        if (list && number >= 0) list->family[f].state[number] = 1;
         Notice(s, std::string(kFamilyName[f]) + ": a launch was left to the runtime: unknown error");
         ++s.passed[f];
         return s.launch(commands, kernels, count);
@@ -921,27 +893,13 @@ NvAPI_Status __cdecl Launch(ID3D12GraphicsCommandList* commands, const NVAPI_CU_
 }
 
 NvAPI_Status __cdecl DestroyFunction(ID3D12Device* device, NVDX_ObjectHandle function) {
-    auto& s = S();
-    const auto result = s.destroyFunction(device, function);
-    if (result == NVAPI_OK) {
-        std::lock_guard guard(s.mutex);
-        const auto found = s.targets.find(function);
-        if (found != s.targets.end() && --found->second.refs == 0) s.targets.erase(found);
-    }
-    return result;
-}
-
-NvAPI_Status __cdecl DestroyModule(ID3D12Device* device, NVDX_ObjectHandle module) {
-    return S().destroyModule(device, module);
+    return nvfp4::DestroyTrackedFunction(S(), device, function);
 }
 
 }   // namespace
 
 void* WrapNvapi(unsigned id, void* original) {
-    if (!original) return original;
-    return nvfp4::WrapKernelNvapi(S(), id, original,
-        {static_cast<void*>(&CreateModule), static_cast<void*>(&CreateFunction), static_cast<void*>(&Launch),
-         static_cast<void*>(&DestroyModule), static_cast<void*>(&DestroyFunction)});
+    return nvfp4::WrapKernelNvapi(S(), id, original, {&CreateFunction, &Launch, &DestroyFunction});
 }
 
 void SetLog(void (*log)(const char*)) {
@@ -996,13 +954,7 @@ void Pause(bool paused) {
     s.paused = paused;
 }
 
-void UseSet(unsigned set) {
-    auto& s = S();
-    std::lock_guard guard(s.mutex);
-    s.passSet = set;
-}
-
-bool SetComplete(unsigned set, std::string* missing) {
+bool SelectSet(unsigned set, std::string& missing) {
     auto& s = S();
     std::lock_guard guard(s.mutex);
     for (unsigned f = 0; f < kFamilies; ++f) {
@@ -1010,17 +962,18 @@ bool SetComplete(unsigned set, std::string* missing) {
         const std::string stem = std::string(kFamilyName[f]) + "4";
         bool complete = s.enabled && m.loaded;
         std::string file = stem + ".txt";
-        if (complete && set == kDefaultSet) {
+        if (complete && set == 1) {
             complete = !m.trained.empty() || m.trainedIsFirst;
             file = stem + "_trained.bin";
         } else if (complete) {
-            complete = set < kMaxSets && !m.blob.empty() && s.sets[set].blob[f].size() == m.blob.size();
+            complete = set >= 2 && set < kMaxSets && s.sets[set].blob[f].size() == m.blob.size();
             file = stem + "_set" + std::to_string(set) + ".bin";
         }
         if (complete) continue;
-        if (missing) *missing = stem + "/" + file;
+        missing = stem + "/" + file;
         return false;
     }
+    s.passSet = set;
     return true;
 }
 

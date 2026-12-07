@@ -1,6 +1,7 @@
 # Build output and fetched dependencies (tools\fetch_deps.cmd)
 /build/
 /third_party/_deps/
+/tools/__pycache__/
 
 # Visual Studio
 .vs/

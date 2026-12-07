@@ -650,36 +650,58 @@ void LookHistory() {
     auto peak = gpu.Texture(atlas.size.width, atlas.size.height, DXGI_FORMAT_R16_FLOAT, peaks.data(), 2u);
     auto chroma = gpu.Texture(image.width, image.height, DXGI_FORMAT_R16G16_FLOAT, basis.data(), 4u);
     auto mv = gpu.Texture(image.width, image.height, DXGI_FORMAT_R16G16_FLOAT, vectors.data(), 4u);
-    auto previous_full = gpu.Texture(atlas.size.width, atlas.size.height, DXGI_FORMAT_R16G16B16A16_FLOAT, previous.data(), 8u);
+    // CPU reference for the two compact levels; no production legacy-atlas mode is needed.
+    auto expected = packed;
+    const auto value = [&](const auto& data, size_t i) { return DirectX::PackedVector::XMConvertHalfToFloat(data[i]); };
+    for (uint32_t level = bands.stable_level; level <= std::min(bands.stable_level + 1u, atlas.levels); ++level) {
+      const auto size = look::LevelSize(image, level);
+      const auto base = look::LevelOffset(image, level);
+      for (uint32_t y = 0; y < size.height; ++y) for (uint32_t x = 0; x < size.width; ++x) {
+        const float px = std::clamp(float(x) + (motion ? value(vectors, 0) * size.width / image.width : 0.f), 0.f, float(size.width - 1));
+        const float py = std::clamp(float(y) + (motion ? value(vectors, 1) * size.height / image.height : 0.f), 0.f, float(size.height - 1));
+        const uint32_t x0 = uint32_t(px), y0 = uint32_t(py);
+        const uint32_t x1 = std::min(x0 + 1, size.width - 1), y1 = std::min(y0 + 1, size.height - 1);
+        const size_t i = (size_t(y) * atlas.size.width + base + x) * 4u;
+        std::array<float, 4> history{};
+        for (uint32_t c = 0; c < 4; ++c) {
+          const auto tap = [&](uint32_t xx, uint32_t yy) { return value(previous, (size_t(yy) * atlas.size.width + base + xx) * 4u + c); };
+          history[c] = std::lerp(std::lerp(tap(x0, y0), tap(x1, y0), px - x0), std::lerp(tap(x0, y1), tap(x1, y1), px - x0), py - y0);
+        }
+        const float weight = reset ? 1.f : motion ? 1.f - .8f * (1.f - look::SmoothStep(.25f, 1.f, std::abs(value(gauss, i + 3u) - history[3]))) : .2f;
+        for (uint32_t c = 0; c < 4; ++c)
+          expected[(size_t(y) * packed_size.width + base - offset + x) * 4u + c] = half(history[c] + weight * (value(gauss, i + c) - history[c]));
+      }
+    }
+    auto reference_history = gpu.Texture(packed_size.width, packed_size.height, DXGI_FORMAT_R16G16B16A16_FLOAT, expected.data(), 8u);
     auto previous_small = gpu.Texture(packed_size.width, packed_size.height, DXGI_FORMAT_R16G16B16A16_FLOAT, packed.data(), 8u);
-    auto full = gpu.Texture(atlas.size.width, atlas.size.height, DXGI_FORMAT_R16G16B16A16_FLOAT);
     auto compact_history = gpu.Texture(packed_size.width, packed_size.height, DXGI_FORMAT_R16G16B16A16_FLOAT);
     const std::array<float, 4> zero{};
-    auto full_state = gpu.Texture(1u, 1u, DXGI_FORMAT_R32G32B32A32_FLOAT, zero.data(), 16u);
     auto small_state = gpu.Texture(1u, 1u, DXGI_FORMAT_R32G32B32A32_FLOAT, zero.data(), 16u);
-    for (auto* resource : {full_state.Get(), small_state.Get()}) gpu.Barrier(resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    color::StabilizePass stabilize{.gauss = g.Get(), .previous = previous_full.Get(), .current = full.Get(), .state = full_state.Get(),
+    gpu.Barrier(small_state.Get(), native_nr_test::READ, native_nr_test::UAV);
+    color::StabilizePass stabilize{.gauss = g.Get(), .previous = previous_small.Get(), .current = compact_history.Get(), .state = small_state.Get(),
       .atlas = atlas, .bands = bands, .rate = .2f, .motion_mode = motion, .reset = reset,
       .motion = {.vectors = {.resource = mv.Get(), .rect = {.width = image.width, .height = image.height}}, .view_format = DXGI_FORMAT_R16G16_FLOAT}};
-    Check(gpu.color.RecordStabilize(gpu.list.Get(), 0u, stabilize), "full history stabilization failed");
-    stabilize.previous = previous_small.Get(); stabilize.current = compact_history.Get(); stabilize.state = small_state.Get(); stabilize.packed_history = true;
     Check(gpu.color.RecordStabilize(gpu.list.Get(), 1u, stabilize), "packed history stabilization failed");
-    for (auto* resource : {full.Get(), compact_history.Get()}) gpu.Barrier(resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    gpu.Barrier(compact_history.Get(), native_nr_test::UAV, native_nr_test::READ);
     auto reference = gpu.Texture(image.width, image.height, DXGI_FORMAT_R16G16B16A16_FLOAT, changes.data(), 8u);
     auto compact = gpu.Texture(image.width, image.height, DXGI_FORMAT_R16G16B16A16_FLOAT, changes.data(), 8u);
     for (auto* resource : {reference.Get(), compact.Get()}) gpu.Barrier(resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    color::ShapePass shape{.change = reference.Get(), .basis = chroma.Get(), .gauss = g.Get(), .peaks = peak.Get(), .history = full.Get(),
+    color::ShapePass shape{.change = reference.Get(), .basis = chroma.Get(), .gauss = g.Get(), .peaks = peak.Get(), .history = reference_history.Get(),
       .atlas = atlas, .bands = bands, .settings = {.tone = .7f, .detail = .8f, .halo = .3f}};
-    Check(gpu.color.RecordShape(gpu.list.Get(), 0u, shape), "full history shape failed");
-    shape.change = compact.Get(); shape.history = compact_history.Get(); shape.packed_history = true;
+    Check(gpu.color.RecordShape(gpu.list.Get(), 0u, shape), "reference history shape failed");
+    shape.change = compact.Get(); shape.history = compact_history.Get();
     Check(gpu.color.RecordShape(gpu.list.Get(), 1u, shape), "packed history shape failed");
     const auto a = gpu.Readback(reference.Get()), b = gpu.Readback(compact.Get()); gpu.Submit();
     void *pa = nullptr, *pb = nullptr; Hr(a.buffer->Map(0u, nullptr, &pa)); Hr(b.buffer->Map(0u, nullptr, &pb));
-    for (UINT y = 0u; y < image.height; ++y)
-      Check(std::memcmp(static_cast<std::byte*>(pa) + y * a.pitch, static_cast<std::byte*>(pb) + y * b.pitch, image.width * 8u) == 0, "packed Look history changed output pixels");
+    for (UINT y = 0u; y < image.height; ++y) for (UINT x = 0u; x < image.width * 4u; ++x) {
+      const auto av = reinterpret_cast<const uint16_t*>(static_cast<const std::byte*>(pa) + y * a.pitch)[x];
+      const auto bv = reinterpret_cast<const uint16_t*>(static_cast<const std::byte*>(pb) + y * b.pitch)[x];
+      Check(std::abs(DirectX::PackedVector::XMConvertHalfToFloat(av) - DirectX::PackedVector::XMConvertHalfToFloat(bv)) < .0005f,
+            "compact Look history disagrees with CPU reference");
+    }
     a.buffer->Unmap(0u, nullptr); b.buffer->Unmap(0u, nullptr); ++cases;
   }
-  std::cout << "PASS " << cases << " GPU bit-exact compact Look history cases: radius, motion reprojection, reset and shaped output" << std::endl;
+  std::cout << "PASS " << cases << " GPU/CPU compact Look history cases: radius, motion reprojection, reset and shaped output" << std::endl;
 }
 
 
@@ -704,7 +726,7 @@ void LookSceneCutGpu() {
     gpu.Barrier(state.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     Check(gpu.color.RecordStabilize(gpu.list.Get(), 0u,
         {.gauss = gauss.Get(), .previous = old_history.Get(), .current = current.Get(), .state = state.Get(), .atlas = atlas,
-         .bands = look::MakeBands(2.f, image.height, atlas.levels), .rate = .25f, .packed_history = true}), "Look scene-cut dispatch failed");
+         .bands = look::MakeBands(2.f, image.height, atlas.levels), .rate = .25f}), "Look scene-cut dispatch failed");
     const auto read = gpu.Readback(state.Get()); gpu.Submit();
     void* mapped = nullptr; Hr(read.buffer->Map(0u, nullptr, &mapped));
     const auto* values = static_cast<const float*>(mapped);

@@ -726,7 +726,7 @@ NrPipeline::AfterNr NrPipeline::RecordAfterNr(ID3D12GraphicsCommandList* list, u
           .gauss = gauss, .previous = look_surfaces.history[1u - current].Get(), .current = history, .state = state, .atlas = atlas,
           .bands = bands, .rate = look::StabilizeRate(config_.frame_seconds, config_.look.stabilize_ms),
           .motion_mode = (config_.look.stabilize == look::StabilizeMode::MOTION), .reset = (reset || !look_surfaces.history_valid),
-          .motion = motion, .packed_history = true,
+          .motion = motion,
       };
       Transition(list, history, COMPUTE_READ, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       Transition(list, state, COMPUTE_READ, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -749,7 +749,7 @@ NrPipeline::AfterNr NrPipeline::RecordAfterNr(ID3D12GraphicsCommandList* list, u
     Transition(list, change, COMPUTE_READ, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     color_.RecordShape(list, slot,
                        {.change = change, .basis = basis, .gauss = gauss, .peaks = peaks, .history = history, .detail = detail,
-                        .atlas = atlas, .bands = bands, .settings = config_.look.shape, .sdr = color::IsSdr(encode.encoding), .packed_history = true});
+                        .atlas = atlas, .bands = bands, .settings = config_.look.shape, .sdr = color::IsSdr(encode.encoding)});
     Transition(list, change, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, COMPUTE_READ);
   }
   // 5. The change field's own stabiliser: the same field, after the shape, averaged along the vectors so NR's

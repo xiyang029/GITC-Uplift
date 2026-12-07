@@ -277,7 +277,7 @@ void LookSceneCutGpu(Gpu& gpu) {
     auto state = gpu.Image(1u, 1u, VK_FORMAT_R32G32B32A32_SFLOAT, previous.data(), 16u);
     Check(gpu.color.RecordStabilize(gpu.commands, 0u,
         {.gauss = gauss.view, .previous = old_history.view, .current = current.view, .state = state.view, .atlas = atlas,
-         .bands = look::MakeBands(2.f, image.height, atlas.levels), .rate = .25f, .packed_history = true}), "Vulkan Look scene-cut dispatch failed");
+         .bands = look::MakeBands(2.f, image.height, atlas.levels), .rate = .25f}), "Vulkan Look scene-cut dispatch failed");
     gpu.color.ComputeBarrier(gpu.commands);
     const auto read = gpu.Read(state, 1u, 1u, 16u); gpu.Submit();
     const auto* values = static_cast<const float*>(read.mapped);

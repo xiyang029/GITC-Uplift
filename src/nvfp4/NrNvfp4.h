@@ -35,7 +35,7 @@ constexpr unsigned WeightSet(unsigned preset) {
     switch (preset) {
     case ModelTwoDouble: return 10;
     case ModelTwoTriple: return 11;
-    default: return 0; // the trained 4-bit codes
+    default: return 1; // the trained 4-bit codes
     }
 }
 // What the runtime is asked for: the model our kernels have the weights of.

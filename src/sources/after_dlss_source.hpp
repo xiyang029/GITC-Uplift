@@ -67,7 +67,7 @@ struct AfterDlssConfig {
   bool motion_vectors = true;                             // false: MotionVectors = None, the all-zero texture
   float motion_scale_x = 1.f;                             // MotionScaleX/Y; ordinary DLSS additionally applies its MV.Scale
   float motion_scale_y = 1.f;
-  std::optional<bool> depth_inverted;                     // DepthDirection; nullopt = ordinary DLSS's flag, non-inverted on native routes
+  std::optional<bool> depth_inverted;                     // DepthDirection; nullopt = native NR's evaluate flag (default false), otherwise DLSS's create flag
   bool chained_history = true;                            // ChainedHistory
   state::RestoreMode restore = state::RestoreMode::FULL;  // StateRestore
   nr::Controls controls;

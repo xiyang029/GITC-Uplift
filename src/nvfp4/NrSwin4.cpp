@@ -6,12 +6,9 @@
 // We launch nr_swin4 instead, with the same grid and block shape, the runtime's own buffers and flags, and our weight
 // record. The runtime's neighbours wait for a block's flags without a time limit, so a kernel of ours must publish
 // every window's flag exactly as the runtime's does; it does so unconditionally at its end.
-#include <windows.h>
-#include <bcrypt.h>
-#include <d3d12.h>
-#include <dxgi1_6.h>
-#include <wrl/client.h>
-#include <nvapi.h>
+
+#include "NrSwin4.h"
+#include "Nvfp4Support.h"
 
 #include <algorithm>
 #include <array>
@@ -23,21 +20,19 @@
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
-#include "NrSwin4.h"
 #include "NrEvaluation.h"
-#include "Nvfp4Support.h"    // the asset reader, buffer allocation and error checks every loader shares
-
-#pragma comment(lib, "bcrypt.lib")
 
 namespace NrSwin4 {
 namespace {
 using Microsoft::WRL::ComPtr;
-using nvfp4::Check;
+using nvfp4::Buffer;
 using nvfp4::CreateBuffer;
 using nvfp4::NvCheck;
 using nvfp4::ReadAsset;
+using nvfp4::UavBarrier;
 
 constexpr unsigned kLayers = 44;            // fused Swin blocks of one Model A evaluation
 constexpr unsigned kMaxSets = 14;            // weight sets: swin4.bin, swin4_trained.bin, swin4_set2.bin ... swin4_set13.bin
@@ -84,13 +79,7 @@ Kind KindOf(const char* name) {
     return k;
 }
 
-struct Buffer {
-    ComPtr<ID3D12Resource> resource;
-    uint64_t bytes = 0;
-    uint64_t Address() const { return resource->GetGPUVirtualAddress(); }
-};
-
-struct Layer { unsigned index = 0, heads = 0, variant = 0; uint64_t offset = 0, bytes = 0; };
+struct Layer { unsigned index = 0, heads = 0, variant = 0; uint64_t offset = 0; };
 struct Manifest {
     bool loaded = false;
     std::string failure;
@@ -104,7 +93,7 @@ struct Manifest {
     bool partial256 = false; // `partial 8`: whole4x4 tiles, partial8x8 windows, padded coarse views.
     std::vector<unsigned char> blob;
     bool trainedIsFirst = false;                // swin4.bin is not there: `blob` holds swin4_trained.bin
-    // Sets 1..7 (Options::set). `blob`: the 4-bit records in swin4.bin's layout (empty: the set has none of its own);
+    // Sets 1..13. `blob`: the 4-bit records in swin4.bin's layout (empty: the set has none of its own);
     // `skip`: bit n = block n is not launched; `fp8`: records in the runtime's layout for the runtime's own kernels.
     struct Record { bool present = false; uint64_t offset = 0, bytes = 0; };
     struct LevelRecord { bool thin = false; bool present = false; unsigned stages = 0, hidden = 0, blocks = 4; uint64_t offset = 0, bytes = 0; };
@@ -159,16 +148,16 @@ struct ListState {
 };
 struct Target { ID3D12Device* device; NVDX_ObjectHandle module; Kind kind; unsigned refs; };
 
-struct State {
+struct State : nvfp4::KernelApi {
     std::recursive_mutex mutex;
     bool enabled = false;
     bool paused = false;                        // Pause(): this evaluation is the runtime's
-    unsigned passSet = kDefaultSet;             // UseSet(): the set of the evaluations that follow
+    unsigned passSet = 1;                       // SelectSet(): validated before the evaluation
     Options options;
     Manifest manifest;
     std::string notice;                         // why launches were last left alone
     bool active = false;                        // a block was replaced since the last Enable()
-    uint64_t replaced = 0, passed = 0, smallReplaced = 0, partialReplaced = 0;
+    uint64_t replaced = 0, passed = 0;
     uint64_t ioPassed = 0;                      // input/output blocks left to the runtime while enabled
     uint64_t rerecorded = 0;                    // launches of the runtime's kernels given a record of the set
     std::array<uint64_t, 4> levelReplaced{}, encoderReplaced{};
@@ -177,11 +166,6 @@ struct State {
     std::map<NVDX_ObjectHandle, Target> targets;
     std::map<ID3D12Device*, Device> devices;
     std::map<ID3D12GraphicsCommandList*, ListState> lists;
-    decltype(&NvAPI_D3D12_CreateCuModule) createModule = nullptr;
-    decltype(&NvAPI_D3D12_CreateCuFunction) createFunction = nullptr;
-    decltype(&NvAPI_D3D12_LaunchCuKernelChain) launch = nullptr;
-    decltype(&NvAPI_D3D12_DestroyCuModule) destroyModule = nullptr;
-    decltype(&NvAPI_D3D12_DestroyCuFunction) destroyFunction = nullptr;
 };
 State& S() { static State* state = new State; return *state; }
 
@@ -201,11 +185,6 @@ void Notice(State& s, const std::string& text) noexcept {
 
 unsigned Log2(unsigned heads) { return heads == 1 ? 0 : heads == 2 ? 1 : heads == 4 ? 2 : 3; }
 
-void UavBarrier(ID3D12GraphicsCommandList* commands) noexcept {
-    D3D12_RESOURCE_BARRIER barrier{};
-    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    commands->ResourceBarrier(1, &barrier);
-}
 void LoadManifest(State& s) {
     auto& m = s.manifest;
     if (!m.failure.empty()) throw std::runtime_error(m.failure);
@@ -243,12 +222,12 @@ void LoadManifest(State& s) {
                 continue;
             }
             if (key != "layer") continue;
-            unsigned number; std::string k1, k2, k3, k4, k5; Layer l;
-            in >> number >> k1 >> l.index >> k2 >> l.heads >> k3 >> l.variant >> k4 >> l.offset >> k5 >> l.bytes;
+            unsigned number; uint64_t bytes = 0; std::string k1, k2, k3, k4, k5; Layer l;
+            in >> number >> k1 >> l.index >> k2 >> l.heads >> k3 >> l.variant >> k4 >> l.offset >> k5 >> bytes;
             if (!in || number >= kLayers || seen[number] || k1 != "index" || k2 != "heads" || k3 != "variant" || k4 != "offset" || k5 != "bytes" ||
                 (l.heads != 1 && l.heads != 2 && l.heads != 4 && l.heads != 8) || l.variant > 4)
                 throw std::runtime_error("invalid NVFP4 manifest line: " + line);
-            if (l.bytes > m.blob.size() || l.offset > m.blob.size() - l.bytes || l.offset % 256)
+            if (bytes > m.blob.size() || l.offset > m.blob.size() - bytes || l.offset % 256)
                 throw std::runtime_error("NVFP4 manifest points outside swin4.bin");
             m.layers[number] = l; seen[number] = true;
         }
@@ -431,7 +410,6 @@ void LoadWeights(State& s, Device& d, ID3D12Device* device) {
         for (unsigned n = 1; n < kMaxSets; ++n) {
             const auto& set = s.manifest.sets[n];
             if (!set.blob.empty()) { cursor = (cursor + 255) / 256 * 256; d.setBase[n] = cursor; cursor += set.blob.size(); }
-            else if (n > 1) d.setBase[n] = d.setBase[1];        // a set without 4-bit records of its own runs the trained ones
             if (!set.fp8.empty()) { cursor = (cursor + 4096 + 511) / 512 * 512; d.fp8Base[n] = cursor; cursor += set.fp8.size(); }
             if (!set.levelBlob.empty()) { cursor = (cursor + 255) / 256 * 256; d.levelBase[n] = cursor; cursor += set.levelBlob.size(); }
             if (!set.postBlob.empty()) { cursor = (cursor + 255) / 256 * 256; d.postBase[n] = cursor; cursor += set.postBlob.size(); }
@@ -483,12 +461,6 @@ NVDX_ObjectHandle KernelFor(State& s, Device& d, ID3D12Device* device, unsigned 
     }
 }
 
-// The set in use: Options::set where the folder has it, else the first (0).
-unsigned ChosenSet(const State& s) {
-    if (s.passSet == 0 || (s.passSet < kMaxSets && s.manifest.sets[s.passSet].present)) return s.passSet;
-    return s.options.set < kMaxSets && s.manifest.sets[s.options.set].present ? s.options.set : 0;
-}
-
 NVDX_ObjectHandle LevelKernelFor(State& s, Device& d, ID3D12Device* device, unsigned heads, const Manifest::LevelRecord& r) {
     auto& k = d.levelKernels[(heads << 20) | (r.hidden << 8) | r.stages];
     if (!k.failure.empty()) throw std::runtime_error(k.failure);
@@ -521,7 +493,7 @@ static_assert(sizeof(Params) == 104, "nr_swin4 parameter block");
 
 // The runtime's parameter block, either size, in one form.
 struct Original {
-    uint64_t in = 0, out = 0, w = 0, skip = 0, pflags = 0, oflags = 0, dsOut = 0;
+    uint64_t in = 0, out = 0, skip = 0, pflags = 0, oflags = 0, dsOut = 0;
     int32_t H = 0, W = 0, sx = 0, sy = 0, psx = 0, psy = 0, dims[2]{}, skipDims[2]{};
 };
 Original Read(const NVAPI_CU_KERNEL_LAUNCH_PARAMS& k, unsigned heads) {
@@ -529,7 +501,7 @@ Original Read(const NVAPI_CU_KERNEL_LAUNCH_PARAMS& k, unsigned heads) {
     const auto u64 = [&](unsigned at) { uint64_t v; memcpy(&v, p + at, 8); return v; };
     const auto s32 = [&](unsigned at) { int32_t v; memcpy(&v, p + at, 4); return v; };
     Original o;
-    o.in = u64(0); o.out = u64(8); o.w = u64(16);
+    o.in = u64(0); o.out = u64(8);
     if (heads == 1) {
         if (k.paramSize != 96) throw std::runtime_error("the runtime's width-32 parameter block is not 96 bytes");
         o.H = s32(24); o.W = s32(28); o.sx = s32(32); o.sy = s32(36); o.pflags = u64(40); o.psx = s32(48); o.psy = s32(52);
@@ -547,7 +519,6 @@ Original Read(const NVAPI_CU_KERNEL_LAUNCH_PARAMS& k, unsigned heads) {
 void Replace(State& s, ID3D12GraphicsCommandList* commands, ID3D12Device* device, const NVAPI_CU_KERNEL_LAUNCH_PARAMS& k, const Kind& kind,
              unsigned number) {
     const Layer& layer = s.manifest.layers[number];
-    if (layer.heads != kind.heads || layer.variant != unsigned(kind.variant)) throw std::runtime_error("the launch is not the kernel this block uses in Model A");
     if (!k.pParams) throw std::runtime_error("the launch has no parameter block");
     const Original o = Read(k, kind.heads);
     const auto shift = [](int v) { return v == 0 || v == -4; };
@@ -565,7 +536,7 @@ void Replace(State& s, ID3D12GraphicsCommandList* commands, ID3D12Device* device
     auto& d = s.devices[device];
     LoadWeights(s, d, device);
     Params p{};
-    p.in = o.in; p.out = o.out; p.w = d.weights.Address() + d.setBase[ChosenSet(s)] + layer.offset;
+    p.in = o.in; p.out = o.out; p.w = d.weights.Address() + d.setBase[s.passSet] + layer.offset;
     p.pflags = kind.waits ? o.pflags : 0;
     p.oflags = kind.publishes ? o.oflags : 0;
     p.H = o.H; p.W = o.W; p.sx = o.sx; p.sy = o.sy; p.psx = o.psx; p.psy = o.psy;
@@ -607,8 +578,6 @@ void Replace(State& s, ID3D12GraphicsCommandList* commands, ID3D12Device* device
     launch.paramSize = sizeof p;
     launch.dynSharedMemBytes = 0;
     NvCheck(s.launch(commands, &launch, 1), "NVFP4 kernel launch");
-    if (smallMap) ++s.smallReplaced;
-    if (partialMap) ++s.partialReplaced;
 }
 
 // Where the runtime's parameter block (88 bytes; 96 at width 32) holds what a block after left-out blocks is given.
@@ -719,10 +688,6 @@ bool LevelLaunch(State& s, ID3D12GraphicsCommandList* commands, ID3D12Device* de
     save(); list->carry = {}; result = NVAPI_OK; return true;
 }
 
-NvAPI_Status __cdecl CreateModule(ID3D12Device* device, const void* blob, NvU32 bytes, NVDX_ObjectHandle* out) {
-    return S().createModule(device, blob, bytes, out);
-}
-
 NvAPI_Status __cdecl CreateFunction(ID3D12Device* device, NVDX_ObjectHandle module, const char* name, NVDX_ObjectHandle* out) {
     auto& s = S();
     const auto result = s.createFunction(device, module, name, out);
@@ -783,9 +748,9 @@ NvAPI_Status __cdecl Launch(ID3D12GraphicsCommandList* commands, const NVAPI_CU_
             uint64_t record = 0;
             if (readable) memcpy(&record, static_cast<const char*>(kernels->pParams) + at, 8);
             const bool ours = list && list->sequence && list->blocks == (kind.post ? kLayers : 0u);
-            const unsigned chosen = s.manifest.loaded ? ChosenSet(s) : 0;
-            if (s.enabled && !s.paused && readable && record && ours && chosen &&
-                (kind.pre ? s.manifest.sets[chosen].pre.present : s.manifest.sets[chosen].post.present) && nvfp4::RuntimeLoaded()) {
+            const unsigned chosen = s.passSet;
+            const bool replace = s.enabled && !s.paused && readable && record && ours && nvfp4::RuntimeLoaded();
+            if (replace && (kind.pre ? s.manifest.sets[chosen].pre.present : s.manifest.sets[chosen].post.present)) {
                 const auto& set = s.manifest.sets[chosen]; const auto& r = kind.pre ? set.pre : set.post;
                 const unsigned size = kind.pre ? 272 : 184;
                 if (kernels->paramSize != size) throw std::runtime_error("unsupported Pre/PostPair4 parameter size");
@@ -805,7 +770,7 @@ NvAPI_Status __cdecl Launch(ID3D12GraphicsCommandList* commands, const NVAPI_CU_
                 const auto function = LevelKernelFor(s, d, target->device, kind.pre ? 16 : 0, r);
                 const uint64_t bundle = d.weights.Address() + (kind.pre ? d.preBase[chosen] : d.postBase[chosen]) + r.offset;
                 if (r.thin) {
-                    if (!list || !list->thinPreCaptured) throw std::runtime_error("Thin4 POST has no matching PRE context");
+                    if (!list->thinPreCaptured) throw std::runtime_error("Thin4 POST has no matching PRE context");
                     if (kind.pre) LevelKernelFor(s,d,target->device,0,set.post); // preflight the consuming kernel before omitting skip writes
                     unsigned char params[464]{};
                     memcpy(params,list->thinPreParams.data(),272);
@@ -830,7 +795,7 @@ NvAPI_Status __cdecl Launch(ID3D12GraphicsCommandList* commands, const NVAPI_CU_
                 UavBarrier(commands); if (status == NVAPI_OK) ++(kind.pre ? s.preReplaced : s.postReplaced);
                 return status;
             }
-            if (s.enabled && !s.paused && readable && record && ours && chosen && s.manifest.sets[chosen].records[number].present && nvfp4::RuntimeLoaded()) {
+            if (replace && s.manifest.sets[chosen].records[number].present) {
                 auto& d = s.devices[target->device];
                 LoadWeights(s, d, target->device);
                 memcpy(edited, kernels->pParams, kernels->paramSize);
@@ -885,8 +850,8 @@ NvAPI_Status __cdecl Launch(ID3D12GraphicsCommandList* commands, const NVAPI_CU_
             if (list) list->carry = {};
             return s.launch(commands, kernels, count);
         }
-        const unsigned chosen = ChosenSet(s);
-        const Manifest::Set* set = chosen && number >= 0 && list && plain && nvfp4::RuntimeLoaded() ? &s.manifest.sets[chosen] : nullptr;
+        const unsigned chosen = s.passSet;
+        const Manifest::Set* set = number >= 0 && plain && nvfp4::RuntimeLoaded() ? &s.manifest.sets[chosen] : nullptr;
         NvAPI_Status levelStatus = NVAPI_OK;
         if (LevelLaunch(s, commands, target->device, list, *kernels, kind, number, plain, set, chosen, levelStatus)) return levelStatus;
         // A block the set leaves out: nothing is launched. Only inside a level, after a launched block of the level.
@@ -954,26 +919,13 @@ NvAPI_Status __cdecl Launch(ID3D12GraphicsCommandList* commands, const NVAPI_CU_
 }
 
 NvAPI_Status __cdecl DestroyFunction(ID3D12Device* device, NVDX_ObjectHandle function) {
-    auto& s = S();
-    const auto result = s.destroyFunction(device, function);
-    if (result == NVAPI_OK) {
-        std::lock_guard guard(s.mutex);
-        const auto found = s.targets.find(function);
-        if (found != s.targets.end() && --found->second.refs == 0) s.targets.erase(found);
-    }
-    return result;
+    return nvfp4::DestroyTrackedFunction(S(), device, function);
 }
 
-NvAPI_Status __cdecl DestroyModule(ID3D12Device* device, NVDX_ObjectHandle module) {
-    return S().destroyModule(device, module);
-}
 }   // namespace
 
 void* WrapNvapi(unsigned id, void* original) {
-    if (!original) return original;
-    return nvfp4::WrapKernelNvapi(S(), id, original,
-        {static_cast<void*>(&CreateModule), static_cast<void*>(&CreateFunction), static_cast<void*>(&Launch),
-         static_cast<void*>(&DestroyModule), static_cast<void*>(&DestroyFunction)});
+    return nvfp4::WrapKernelNvapi(S(), id, original, {&CreateFunction, &Launch, &DestroyFunction});
 }
 
 void SetLog(void (*log)(const char*)) {
@@ -1000,7 +952,7 @@ void Enable(const Options& options) {
     s.options.widths &= 15;
     LoadManifest(s);                    // throws: nothing is enabled without readable assets
     // A set that leaves blocks out or brings records for the runtime's kernels is in use at any width selection.
-    // (UseSet() may choose any of them later, so one such set in the folder is enough.)
+    // (SelectSet() may choose any of them later, so one such set in the folder is enough.)
     s.enabled = s.options.widths != 0;
     for (unsigned n = 2; n < kMaxSets; ++n) s.enabled |= s.manifest.sets[n].present && s.manifest.sets[n].Reshapes();
     s.active = false;
@@ -1013,30 +965,24 @@ void Pause(bool paused) {
     s.paused = paused;
 }
 
-void UseSet(unsigned set) {
+bool SelectSet(unsigned set, std::string& missing) {
     auto& s = S();
     std::lock_guard guard(s.mutex);
-    s.passSet = set;
-}
-
-bool SetComplete(unsigned set, std::string* missing) {
-    auto& s = S();
-    std::lock_guard guard(s.mutex);
-    const unsigned n = set == kDefaultSet ? s.options.set : set;
-    bool complete = s.enabled && s.manifest.loaded && n < kMaxSets;
-    if (complete && n) {
-        const auto& chosen = s.manifest.sets[n];
-        complete = chosen.present && !chosen.fp8.empty() && (!chosen.blob.empty() || (n == 1 && s.manifest.trainedIsFirst));
+    if (s.enabled && s.manifest.loaded && set > 0 && set < kMaxSets) {
+        const auto& chosen = s.manifest.sets[set];
+        if (chosen.present && !chosen.fp8.empty() && (!chosen.blob.empty() || (set == 1 && s.manifest.trainedIsFirst))) {
+            s.passSet = set;
+            return true;
+        }
     }
-    if (!complete && missing)
-        *missing = !s.manifest.loaded ? "swin4/swin4.txt" : n == 1 ? "swin4/swin4_trained.*" : "swin4/swin4_set" + std::to_string(n) + ".*";
-    return complete;
+    missing = !s.manifest.loaded ? "swin4/swin4.txt" : set == 1 ? "swin4/swin4_trained.*" : "swin4/swin4_set" + std::to_string(set) + ".*";
+    return false;
 }
 
 Work CompletedWork() {
     auto& s = S();
     std::lock_guard guard(s.mutex);
-    Work work{s.replaced + s.rerecorded + s.smallReplaced + s.partialReplaced + s.postReplaced + s.preReplaced,
+    Work work{s.replaced + s.rerecorded + s.postReplaced + s.preReplaced,
               s.passed + s.ioPassed, s.enabled && s.active};
     for (const auto blocks : s.levelReplaced) work.blocks += blocks;
     for (const auto blocks : s.encoderReplaced) work.blocks += blocks;
@@ -1097,15 +1043,11 @@ std::string Status() {
     if (s.enabled) {
         status += ", widths";
         for (unsigned bit = 4; bit-- > 0;) if (s.options.widths & (1u << bit)) status += " " + std::to_string(32u << bit);
-        if (s.options.set || ChosenSet(s)) {
-            const unsigned chosen = ChosenSet(s);
-            const std::string name = chosen == 1 ? "trained weights" : "weight set " + std::to_string(chosen ? chosen : s.options.set);
-            status += chosen ? ", " + name : ", " + name + " not found (the first set is in use)";
-            if (chosen && s.manifest.sets[chosen].skip) {
-                unsigned count = 0;
-                for (unsigned n = 0; n < kLayers; ++n) count += unsigned((s.manifest.sets[chosen].skip >> n) & 1);
-                status += " (" + std::to_string(count) + " blocks left out)";
-            }
+        status += s.passSet == 1 ? ", trained weights" : ", weight set " + std::to_string(s.passSet);
+        if (s.manifest.sets[s.passSet].skip) {
+            unsigned count = 0;
+            for (unsigned n = 0; n < kLayers; ++n) count += unsigned((s.manifest.sets[s.passSet].skip >> n) & 1);
+            status += " (" + std::to_string(count) + " blocks left out)";
         }
     }
     return status;

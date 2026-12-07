@@ -128,14 +128,13 @@ struct Axis {
 
 inline Axis MakeAxis(uint32_t full, uint32_t center, uint32_t falloff, float edge) {
   Axis axis;
-  const uint32_t center_px = std::min(center, full);
-  if (full < 16u || center_px >= full) return axis;
+  if (full < 16u || center >= full) return axis;
   const uint32_t e_code = static_cast<uint32_t>(
       std::clamp<long>(std::lround(std::clamp(edge, kMinEdge, kMaxEdge) * kEdgeScale), static_cast<long>(kEdgeMin),
                        static_cast<long>(kEdgeMax) + 1));
   if (e_code > kEdgeMax) return axis;  // edge 1.0: no warp
   const uint32_t a_code = static_cast<uint32_t>(
-      std::clamp<long>(std::lround(static_cast<double>(center_px) / full * kCenterScale), 0, kCenterMax));
+      std::clamp<long>(std::lround(static_cast<double>(center) / full * kCenterScale), 0, kCenterMax));
   // Fall-off longer than the grid is pointless: cap at the full extent.
   const double ramp_px = std::min<double>(falloff, full);
   const uint32_t b_code = static_cast<uint32_t>(
@@ -177,10 +176,8 @@ inline Axis LimitCompression(Axis axis, uint32_t uniform, uint32_t minimum) {
   if (minimum >= uniform) return {};
   const auto with_edge = [axis](uint32_t edge) {
     if (edge > kEdgeMax) return Axis{};
-    Axis candidate = axis;
-    candidate.packed = (axis.packed & ~(0x7Fu << 24)) | (edge << 24);
-    candidate.gmax = static_cast<float>(G(1.0, Decode(candidate.packed)));
-    return candidate;
+    const uint32_t packed = (axis.packed & ~(0x7Fu << 24)) | (edge << 24);
+    return Axis{packed, static_cast<float>(G(1.0, Decode(packed)))};
   };
   uint32_t low = ((axis.packed >> 24) & 0x7Fu) + 1u;
   uint32_t high = kEdgeMax + 1u;
@@ -220,9 +217,7 @@ inline Plan MakePlan(const Params& params, uint32_t uniform_width, uint32_t unif
   const double ideal_factor = static_cast<double>(plan.grid.x.gmax) * plan.grid.y.gmax;
   if (plan.grid.active() && (ideal_factor > 1.0 - kMinSaving
       || (uniform_pixels != 0u && static_cast<double>(warped_pixels) / static_cast<double>(uniform_pixels) > 1.0 - kMinSaving))) {
-    plan.grid = Grid{};
-    plan.width = uniform_width;
-    plan.height = uniform_height;
+    return {.width = uniform_width, .height = uniform_height};
   }
   if (plan.grid.x.packed != 0u && uniform_width != 0u) {
     plan.grid.x.gmax = static_cast<float>(plan.width) / static_cast<float>(uniform_width);

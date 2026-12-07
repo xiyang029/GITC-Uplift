@@ -30,6 +30,7 @@
 #include "sources/native_color_allocation.hpp"
 #include "ui/settings_schema.hpp"
 #include "xmx/generator.hpp"
+#include "xmx/vendor/runtime_layout.h"
 // Exercise the real evaluate wrapper with a fake original, without installing process detours.
 #include "ngx_hooks/hook_installer.cpp"
 
@@ -47,31 +48,265 @@ void XmxReuse(Gpu& gpu) {
   Check(state.fg == GetModuleHandleW(nullptr) && !state.context, "XMX runtime reuse changed the context");
   state.fg = saved;
 
-  const std::array<uint32_t, 4> pixels{1, 2, 3, 4}, empty{};
+  const std::array<uint32_t, 4> pixels{1, 2, 3, 4}, other{9, 8, 7, 6}, empty{};
   auto source = gpu.Texture(2, 2, DXGI_FORMAT_R32_UINT, pixels.data(), 4);
+  auto changed = gpu.Texture(2, 2, DXGI_FORMAT_R32_UINT, other.data(), 4);
   auto first = gpu.Texture(2, 2, DXGI_FORMAT_R32_UINT, empty.data(), 4);
   auto second = gpu.Texture(2, 2, DXGI_FORMAT_R32_UINT, empty.data(), 4);
   {
     generator::CopyBatch copies(gpu.list.Get());
     copies.Add(first.Get(), READ, source.Get(), READ);
-    copies.Add(second.Get(), READ, source.Get(), READ);
-    copies.Flush();
-    // Both target/source conflicts and a repeated source with another state use the fallback.
-    generator::CopyBatch conflicts(gpu.list.Get());
-    conflicts.Add(first.Get(), READ, source.Get(), READ);
-    conflicts.Add(first.Get(), READ, second.Get(), READ);
-    conflicts.Add(source.Get(), READ, second.Get(), READ);
-    generator::Barrier(gpu.list.Get(), source.Get(), READ, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    conflicts.Add(second.Get(), READ, source.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
-    generator::Barrier(gpu.list.Get(), source.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, READ);
+    copies.Add(second.Get(), READ, first.Get(), READ); // must see the preceding write
+    copies.Add(first.Get(), READ, changed.Get(), READ); // must follow the preceding read
+    copies.Add(first.Get(), READ, first.Get(), READ); // no self-copy or barriers
   }
   const auto a = gpu.Readback(first.Get(), READ), b = gpu.Readback(second.Get(), READ);
+  {
+    generator::CopyBatch copies(gpu.list.Get());
+    copies.Add(first.Get(), READ, source.Get(), READ);
+    copies.Add(second.Get(), READ, source.Get(), READ); // one source transition
+  }
+  const auto sharedA = gpu.Readback(first.Get(), READ), sharedB = gpu.Readback(second.Get(), READ);
   gpu.Submit();
   for (unsigned y = 0; y < 2; ++y) for (unsigned x = 0; x < 2; ++x) {
-    Check(a.At<uint32_t>(x, y) == pixels[y * 2 + x] && b.At<uint32_t>(x, y) == pixels[y * 2 + x],
+    Check(a.At<uint32_t>(x, y) == other[y * 2 + x] && b.At<uint32_t>(x, y) == pixels[y * 2 + x],
+          "XMX dependent copies executed out of order");
+    Check(sharedA.At<uint32_t>(x, y) == pixels[y * 2 + x] && sharedB.At<uint32_t>(x, y) == pixels[y * 2 + x],
           "XMX shared-source copies changed pixels");
   }
-  std::cout << "PASS XMX runtime reuse and shared-source copy batches\n";
+  std::cout << "PASS XMX runtime reuse, ordered dependencies, self-copy and shared sources\n";
+}
+
+void XmxRefusedContext(Gpu& gpu) {
+  namespace generator = uplift::xmx::generator;
+  auto& state = generator::Get();
+  auto saved = std::move(state);
+  state = {};
+  // Minimal x64 factory/Init stubs exercise Prepare's real failure and reuse paths without Intel DLLs.
+  const auto bytes = generator::kInitRva + 4096;
+  auto* image = static_cast<unsigned char*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+  Check(image != nullptr, "XMX fake runtime allocation failed");
+  void* object = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(image) + generator::kContextVtableRva);
+  void* wrapper[2]{nullptr, &object};
+  const auto handle = reinterpret_cast<uintptr_t>(wrapper);
+  unsigned char factory[]{0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0x48, 0x89, 0x02, 0x31, 0xc0, 0xc3};
+  std::memcpy(factory + 2, &handle, sizeof(handle));
+  std::memcpy(image + generator::kFactoryRva, factory, sizeof(factory));
+  const unsigned char init[]{0xb8, 0xfc, 0xff, 0xff, 0xff, 0xc3}; // return -4
+  std::memcpy(image + generator::kInitRva, init, sizeof(init));
+  DWORD protection{};
+  Check(VirtualProtect(image, bytes, PAGE_EXECUTE_READ, &protection) && FlushInstructionCache(GetCurrentProcess(), image, bytes),
+        "XMX fake runtime protection failed");
+  state.fg = reinterpret_cast<HMODULE>(image); state.device = gpu.device;
+  state.context = wrapper; state.preparedList = gpu.list.Get();
+  state.width = state.height = 2; state.format = DXGI_FORMAT_R32_UINT;
+  Parameters params;
+  D3D12_RESOURCE_DESC output{}; output.Width = 3; output.Height = 2; output.Format = state.format;
+  Check(!generator::Prepare(gpu.list.Get(), &params, output, 1), "XMX accepted a refused context");
+  output.Width = 2; // the last successfully initialized shape
+  Check(!generator::Prepare(gpu.list.Get(), &params, output, 1), "XMX reused a failed context at the old shape");
+  Check(state.context == nullptr && state.contexts == 2, "XMX kept a refused context or skipped initialization");
+  Check(!generator::Prepare(gpu.list.Get(), &params, output, 1) && state.contexts == 2,
+        "XMX repeatedly initialized a cached refused shape");
+  state = std::move(saved);
+  Check(VirtualFree(image, 0, MEM_RELEASE) != 0, "XMX fake runtime cleanup failed");
+  generator::ClearFailure();
+  std::cout << "PASS XMX refused context invalidation, old-shape retry and refusal cache\n";
+}
+
+// Exercise the production Generate path without running a model: a prepared synthetic context
+// reuses already-generated outputs. This checks multi-evaluate timing and capacity fallback.
+void XmxPairCopies(Gpu& gpu) {
+  namespace generator = uplift::xmx::generator;
+  auto& state = generator::Get();
+  auto saved = std::move(state);
+  state = {};
+  const std::array<uint32_t, 4> pixels{1, 2, 3, 4}, zeros{};
+  auto color = gpu.Texture(2, 2, DXGI_FORMAT_R32_UINT, pixels.data(), 4);
+  auto depth = gpu.Texture(2, 2, DXGI_FORMAT_R32_UINT, pixels.data(), 4, generator::kInputState);
+  auto motion = gpu.Texture(2, 2, DXGI_FORMAT_R32_UINT, pixels.data(), 4, generator::kInputState);
+  auto output = gpu.Texture(2, 2, DXGI_FORMAT_R32_UINT, zeros.data(), 4, UAV);
+  auto real = gpu.Texture(2, 2, DXGI_FORMAT_R32_UINT, zeros.data(), 4, UAV);
+  state.device = gpu.device; state.context = reinterpret_cast<void*>(1); state.preparedList = gpu.list.Get();
+  state.width = state.height = 2; state.format = DXGI_FORMAT_R32_UINT; state.maxFrames = state.modelFrames = 5;
+  state.batchPair = 1; state.batchFrames = 5;
+  for (auto& image : state.outputs) image = gpu.Texture(2, 2, DXGI_FORMAT_R32_UINT, pixels.data(), 4, UAV);
+  auto& previous = state.frames[0]; previous.valid = true; previous.depth = depth; previous.motion = motion;
+  previous.data.depth = generator::Describe(depth.Get()); previous.data.motion = generator::Describe(motion.Get());
+  Parameters params; params.Set("DLSSG.Backbuffer", color.Get()); params.Set("DLSSG.Depth", depth.Get());
+  params.Set("DLSSG.MVecs", motion.Get()); params.Set("DLSSG.OutputInterpolated", output.Get());
+  params.Set("DLSSG.MultiFrameCount", 5u);
+  for (unsigned index = 1; index <= 5; ++index) {
+    params.Set("DLSSG.MultiFrameIndex", index); bool written = false;
+    Check(generator::Generate(gpu.list.Get(), &params, written), "XMX cached output copy failed");
+    Check(index == 5 ? state.stampPendingPair == 0 && state.stampPair[state.stampCurrent] == 1
+                     : state.stampPendingPair == 1 && state.stampPair[state.stampCurrent] == 0,
+          "XMX pair timing did not end on the last requested output");
+  }
+  const auto result = gpu.Readback(output.Get(), UAV);
+  // A one-output fallback at a higher multiplier maps every index to frame 1. The real
+  // output must still only be copied on requested index 1, not on each repeated frame.
+  state.maxFrames = state.modelFrames = 1; state.lastGenerated = true;
+  params.Set("DLSSG.OutputReal", real.Get()); params.Set("DLSSG.MultiFrameIndex", 2u);
+  bool written = false;
+  Check(generator::Generate(gpu.list.Get(), &params, written) && !written, "XMX repeated a real-frame output copy");
+  const auto untouched = gpu.Readback(real.Get(), UAV);
+  gpu.Submit();
+  for (unsigned y = 0; y < 2; ++y) for (unsigned x = 0; x < 2; ++x)
+    Check(result.At<uint32_t>(x, y) == pixels[y * 2 + x] && untouched.At<uint32_t>(x, y) == 0,
+          "XMX cached/repeated outputs changed pixels");
+  state = std::move(saved);
+  std::cout << "PASS XMX complete-pair timestamps and no repeated real-output copy at capacity fallback\n";
+}
+
+void XmxInputs(Gpu& gpu) {
+  namespace generator = uplift::xmx::generator;
+  namespace policy = uplift::xmx::policy;
+  Parameters params;
+  const auto setArea = [&](const char* prefix, policy::Area area) {
+    const std::string key(prefix);
+    params.Set((key + "SubrectBaseX").c_str(), area.x);
+    params.Set((key + "SubrectBaseY").c_str(), area.y);
+    params.Set((key + "SubrectWidth").c_str(), area.width);
+    params.Set((key + "SubrectHeight").c_str(), area.height);
+  };
+  setArea("DLSSG.Depth", {2, 1, 4, 2});
+  setArea("DLSSG.MVecs", {1, 0, 4, 2});
+  generator::FrameData frame{};
+  frame.depth.width = frame.motion.width = 8;
+  frame.depth.height = frame.motion.height = 4;
+  generator::MatchDepthAndMotion(&params, frame);
+  Check(frame.depth.baseX == 2 && frame.depth.baseY == 1 && frame.motion.baseX == 1 &&
+        frame.depth.width == 4 && frame.motion.height == 2, "XMX ignored declared areas on equal-sized textures");
+  setArea("DLSSG.Depth", {7, 3, 4, 2});
+  setArea("DLSSG.MVecs", {});
+  frame = {}; frame.depth.width = frame.motion.width = 8; frame.depth.height = frame.motion.height = 4;
+  generator::MatchDepthAndMotion(&params, frame);
+  Check(frame.depth.width == 8 && frame.depth.baseX == 0, "XMX invalid area did not fall back to full texture");
+  setArea("DLSSG.Depth", {});
+  frame = {}; frame.depth.width = 1368; frame.depth.height = 1024; frame.motion.width = 1367; frame.motion.height = 769;
+  generator::MatchDepthAndMotion(&params, frame);
+  Check(frame.depth.height == 1024, "XMX silently cropped unrelated inputs");
+
+  std::array<uint32_t, 32> pixels{}, zeros{};
+  for (size_t i = 0; i < pixels.size(); ++i) pixels[i] = static_cast<uint32_t>(i + 1);
+  auto source = gpu.Texture(8, 4, DXGI_FORMAT_R32_UINT, pixels.data(), 4);
+  auto target = gpu.Texture(8, 4, DXGI_FORMAT_R32_UINT, zeros.data(), 4);
+  auto full = gpu.Texture(8, 4, DXGI_FORMAT_R32_UINT, zeros.data(), 4);
+  auto mismatch = gpu.Texture(2, 2, DXGI_FORMAT_R32_UINT, zeros.data(), 4);
+  {
+    generator::CopyBatch copies(gpu.list.Get());
+    Check(copies.Add(target.Get(), READ, source.Get(), READ, {2, 1, 4, 2}), "XMX area copy refused");
+    Check(copies.Add(full.Get(), READ, source.Get(), READ, {7, 3, 4, 2}), "XMX invalid area fallback refused");
+    Check(!copies.Add(mismatch.Get(), READ, source.Get(), READ), "XMX accepted incompatible copy shapes");
+  }
+  const auto clipped = gpu.Readback(target.Get(), READ), unclipped = gpu.Readback(full.Get(), READ);
+  auto desc = source->GetDesc();
+  auto changed = desc; changed.MipLevels = 2;
+  Check(!generator::CopyCompatible(desc, changed), "XMX ignored copy mip counts");
+  changed = desc; changed.DepthOrArraySize = 2;
+  Check(!generator::CopyCompatible(desc, changed), "XMX ignored copy array counts");
+  changed = desc; changed.SampleDesc.Count = 2;
+  Check(!generator::CopyCompatible(desc, changed), "XMX ignored copy sample counts");
+  Check(generator::CopyArea(changed, {2, 1, 4, 2}) == policy::Area{}, "XMX cropped MSAA texture");
+  changed = desc; changed.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+  Check(generator::CopyArea(changed, {2, 1, 4, 2}) == policy::Area{}, "XMX cropped depth-stencil texture");
+  gpu.Submit();
+  for (unsigned y = 0; y < 4; ++y) for (unsigned x = 0; x < 8; ++x) {
+    const bool inside = x >= 2 && x < 6 && y >= 1 && y < 3;
+    Check(clipped.At<uint32_t>(x, y) == (inside ? pixels[y * 8 + x] : 0), "XMX cropped copy lost atlas coordinates");
+    Check(unclipped.At<uint32_t>(x, y) == pixels[y * 8 + x], "XMX full-copy fallback changed pixels");
+  }
+
+  const std::array<uint32_t, 4> colorPixels{1, 2, 3, 4}, hudPixels{9, 8, 7, 6};
+  auto color = gpu.Texture(2, 2, DXGI_FORMAT_R32_UINT, colorPixels.data(), 4);
+  auto hud = gpu.Texture(2, 2, DXGI_FORMAT_R32_UINT, hudPixels.data(), 4, generator::kInputState);
+  auto depth = gpu.Texture(8, 4, DXGI_FORMAT_R32_UINT, pixels.data(), 4, generator::kInputState);
+  auto motion = gpu.Texture(8, 4, DXGI_FORMAT_R32_UINT, pixels.data(), 4, generator::kInputState);
+  setArea("DLSSG.Depth", {2, 1, 4, 2}); setArea("DLSSG.MVecs", {1, 0, 4, 2});
+  generator::Copies capture;
+  {
+    generator::CopyBatch copies(gpu.list.Get());
+    Check(generator::CaptureInputs(gpu.device.Get(), copies, capture, &params, color.Get(), depth.Get(), motion.Get(), color.Get()),
+          "XMX shared HUD-less capture failed");
+  }
+  Check(capture.hudless.Get() == capture.backbuffer.Get(), "XMX failed to share identical color/HUD-less input");
+  const auto previous = capture.data;
+  {
+    generator::CopyBatch copies(gpu.list.Get());
+    Check(generator::CaptureInputs(gpu.device.Get(), copies, capture, &params, color.Get(), depth.Get(), motion.Get(), hud.Get()),
+          "XMX independent HUD-less capture failed");
+  }
+  Check(capture.hudless.Get() != capture.backbuffer.Get(), "XMX kept stale color/HUD-less alias");
+  Check(generator::SameInputLayout(previous, capture.data), "XMX reset unchanged input layout");
+  auto shifted = capture.data; shifted.motion.baseX++;
+  Check(!generator::SameInputLayout(previous, shifted), "XMX retained history after atlas movement");
+  shifted = capture.data; shifted.depth.width--;
+  Check(!generator::SameInputLayout(previous, shifted), "XMX retained history after render-size change");
+  const auto capturedColor = gpu.Readback(capture.backbuffer.Get(), READ), capturedHud = gpu.Readback(capture.hudless.Get(), READ);
+  const auto capturedDepth = gpu.Readback(capture.depth.Get(), READ), capturedMotion = gpu.Readback(capture.motion.Get(), READ);
+  gpu.Submit();
+  for (unsigned y = 0; y < 2; ++y) for (unsigned x = 0; x < 2; ++x) {
+    Check(capturedColor.At<uint32_t>(x, y) == colorPixels[y * 2 + x] && capturedHud.At<uint32_t>(x, y) == hudPixels[y * 2 + x],
+          "XMX HUD-less transition overwrote color capture");
+  }
+  for (unsigned y = 0; y < 2; ++y) for (unsigned x = 0; x < 4; ++x) {
+    Check(capturedDepth.At<uint32_t>(x + 2, y + 1) == pixels[(y + 1) * 8 + x + 2] &&
+          capturedMotion.At<uint32_t>(x + 1, y) == pixels[y * 8 + x + 1], "XMX capture copied wrong active pixels");
+  }
+  std::cout << "PASS XMX declared atlas areas, crop pixels, copy validation, history and HUD-less alias transitions\n";
+}
+
+void XmxCopyBenchmark(Gpu& gpu) {
+  namespace generator = uplift::xmx::generator;
+  constexpr UINT pairs = 7, repeats = 32, queries = pairs * 4;
+  auto source = gpu.Texture(2560, 1440, DXGI_FORMAT_R32G32_FLOAT, nullptr, 8);
+  auto target = gpu.Texture(2560, 1440, DXGI_FORMAT_R32G32_FLOAT, nullptr, 8);
+  ComPtr<ID3D12QueryHeap> heap;
+  D3D12_QUERY_HEAP_DESC desc{}; desc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; desc.Count = queries;
+  Hr(gpu.device->CreateQueryHeap(&desc, IID_PPV_ARGS(&heap)));
+  auto readback = gpu.Buffer(queries * sizeof(uint64_t), D3D12_HEAP_TYPE_READBACK);
+  uint64_t frequency{}; Hr(gpu.queue->GetTimestampFrequency(&frequency));
+  for (UINT pair = 0; pair < pairs; ++pair) for (UINT order = 0; order < 2; ++order) {
+    const UINT mode = order ^ (pair & 1u), slot = pair * 4 + mode * 2;
+    gpu.list->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot);
+    for (UINT i = 0; i < repeats; ++i) {
+      generator::CopyBatch copies(gpu.list.Get());
+      copies.Add(target.Get(), READ, source.Get(), READ, mode ? uplift::xmx::policy::Area{320, 180, 1920, 1080}
+                                                           : uplift::xmx::policy::Area{});
+    }
+    gpu.list->EndQuery(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot + 1);
+  }
+  gpu.list->ResolveQueryData(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, queries, readback.Get(), 0);
+  gpu.Submit();
+  void* mapped{}; const D3D12_RANGE range{0, queries * sizeof(uint64_t)};
+  Hr(readback->Map(0, &range, &mapped));
+  const auto* stamps = static_cast<const uint64_t*>(mapped);
+  std::array<double, pairs - 1> full{}, cropped{};
+  for (UINT pair = 1; pair < pairs; ++pair) for (UINT mode = 0; mode < 2; ++mode) {
+    const UINT slot = pair * 4 + mode * 2;
+    Check(stamps[slot + 1] > stamps[slot], "invalid XMX copy benchmark timestamps");
+    (mode ? cropped : full)[pair - 1] = double(stamps[slot + 1] - stamps[slot]) * 1e6 / frequency / repeats;
+  }
+  const D3D12_RANGE none{}; readback->Unmap(0, &none);
+  std::sort(full.begin(), full.end()); std::sort(cropped.begin(), cropped.end());
+  const double fullUs = (full[2] + full[3]) / 2, croppedUs = (cropped[2] + cropped[3]) / 2;
+  std::cout << "XMX copy benchmark: 2560x1440 RG32F full " << fullUs << " us, 1920x1080 area "
+            << croppedUs << " us (" << (1 - croppedUs / fullUs) * 100 << "% less GPU time); "
+            << repeats << " copies/sample, 6 alternating-order samples after warmup; excludes XeFG kernels\n";
+}
+
+void XmxLayout(const std::filesystem::path& fgPath, const std::filesystem::path& llPath) {
+  constexpr DWORD flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+  const HMODULE fg = LoadLibraryExW(fgPath.c_str(), nullptr, flags);
+  const HMODULE ll = LoadLibraryExW(llPath.c_str(), nullptr, flags);
+  Check(fg && ll, "XMX layout test could not load the supplied runtime pair");
+  const auto frame = xess_layout::Discover(fg, true), latency = xess_layout::Discover(ll, false);
+  Check(frame.addresses.contains(0x19fda0) &&
+        (latency.addresses.contains(0xD1B0) || latency.addresses.contains(0xD1C9)), "XMX layout bindings incomplete");
+  std::cout << "PASS read-only real XeFG/XeLL layout witnesses: " << frame.addresses.size() << "/"
+            << latency.addresses.size() << " bindings, override offset " << frame.overrideCount << '\n';
+  FreeLibrary(ll); FreeLibrary(fg);
 }
 
 void NativeModes() {
@@ -188,7 +423,7 @@ void CaptureAndPolicy(Gpu& gpu) {
   struct StrictParameters : Parameters {
     void CheckRead(const char* key) const {
       const std::string_view name(key);
-      if (name == nr::keys::ENABLED) return;
+      if (name == nr::keys::ENABLED || name == nr::keys::DEPTH_INVERTED) return;
       for (const auto& input : {nr::keys::COLOR, nr::keys::OUTPUT, nr::keys::DEPTH, nr::keys::MVEC}) {
         if (name == input.resource || name == input.subrect.base_x || name == input.subrect.base_y
             || name == input.subrect.width || name == input.subrect.height) return;
@@ -221,11 +456,30 @@ void CaptureAndPolicy(Gpu& gpu) {
       && frame.mv_scale_y == 1.f && frame.pre_exposure == 1.f && frame.exposure_scale == 1.f
       && frame.jitter_x == 0.f && frame.render == nr::Size{640u, 360u}, "native processing metadata leaked through capture");
   Check(ngx_hooks::NativeNrEnabled(frame), "absent Enabled should default on");
+  Check(!frame.native_nr->depth_inverted, "absent native DepthInverted should default off");
   for (const bool enabled : {false, true}) {
     parameters.Set(nr::keys::ENABLED, int(enabled));
     Check(ngx_hooks::NativeNrEnabled(ngx_hooks::CaptureNativeNrFrame(parameters, nullptr, {})) == enabled, "signed Enabled lost");
     parameters.Set(nr::keys::ENABLED, unsigned(enabled));
     Check(ngx_hooks::NativeNrEnabled(ngx_hooks::CaptureNativeNrFrame(parameters, nullptr, {})) == enabled, "unsigned Enabled lost");
+  }
+  for (const bool unsigned_flag : {false, true}) {
+    for (const auto inverted : std::array<std::optional<bool>, 4>{true, false, true, std::nullopt}) {
+      if (!inverted) parameters.values.erase(nr::keys::DEPTH_INVERTED);
+      else if (unsigned_flag) parameters.Set(nr::keys::DEPTH_INVERTED, unsigned(*inverted));
+      else parameters.Set(nr::keys::DEPTH_INVERTED, int(*inverted));
+      auto captured = ngx_hooks::CaptureNativeNrFrame(parameters, nullptr, record);
+      Check(captured.native_nr->depth_inverted == inverted.value_or(false), "native DepthInverted capture or missing-field fallback failed");
+      captured.snapshot = record.snapshot;  // unrelated create flags must not replace native depth metadata
+      for (const auto direction : std::array<std::optional<bool>, 3>{std::nullopt, false, true}) {
+        sources::AfterDlssConfig config;
+        config.depth_inverted = direction;
+        const auto game = sources::ReadGameFrame(captured, output.Get(), captured.output_region, false, config);
+        Check(game.inputs.depth.resource == color.Get() && game.inputs.depth.rect.x == 32u && game.inputs.depth.rect.y == 24u
+            && game.inputs.depth_inverted == int(direction.value_or(inverted.value_or(false))),
+            "native depth and direction did not stay paired or ignored the explicit override");
+      }
+    }
   }
   // Even an unsanitized caller cannot forward native controls into Uplift.
   frame.snapshot = record.snapshot; frame.reset = true;
@@ -275,7 +529,7 @@ void CaptureAndPolicy(Gpu& gpu) {
           "explicit encoding, ordinary HDR inference or missing native Color fallback changed");
   }
   gpu.Submit();
-  std::cout << "PASS strict native read allowlist, three visual inputs, geometry and Uplift-owned processing settings\n";
+  std::cout << "PASS strict native read allowlist, three visual inputs, signed/unsigned depth direction, missing-field fallback and explicit overrides\n";
   std::cout << "PASS explicit SDR/HDR encodings, native UNORM/FP16/missing-Color fallback and ordinary HDR inference\n";
 }
 void ViewportLifetime() {
@@ -563,15 +817,16 @@ void NativeRoutingAndOwnership(Gpu& gpu) {
   const std::array<std::optional<bool>, 3> depth_choices = {std::nullopt, false, true};
   for (const auto mode : {ui::NativeNrMode::AFTER, ui::NativeNrMode::REPLACE}) {
     settings.native_nr_mode = mode;
-    for (const bool create_inverted : {false, true}) for (const auto native_depth : depth_choices) {
+    for (const bool create_inverted : {false, true}) for (const bool native_depth : {false, true}) {
       depth_frame.snapshot.flags = create_inverted ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0;
-      depth_frame.reset = native_depth.value_or(false);  // native reset is deliberately ignored
+      depth_frame.native_nr->depth_inverted = native_depth;
+      depth_frame.reset = native_depth;  // native reset is deliberately ignored
       for (const auto override_depth : depth_choices) {
         settings.depth_inverted = override_depth;
         begin();
         const auto result = context->OnNativeNrEvaluate(depth_frame, host, now(), mode);
         Check(result.nr_applied && result.passes_run == 2u, "native depth-direction check did not run the chain");
-        const bool expected = override_depth.value_or(false);
+        const bool expected = override_depth.value_or(native_depth);
         Check(runtime->last.depth_inverted == int(expected) && runtime->last.depth.resource == depth.Get(),
               "native After/Replace lost depth direction or binding before runtime evaluation");
         submit();
@@ -1153,6 +1408,8 @@ void Pixels(Gpu& gpu) {
   std::cout << "PASS separate/aliased Color-Output pixels, atlas regions, UAV restoration, failed evaluate, RGBA32F and foveated auxiliary inputs\n";
 }
 }
-int main() { try {
-  NativeModes(); OrdinaryDepthDirection(); ViewportLifetime(); PresetRestoreRetry(); FrameReservation(); Gpu gpu; XmxReuse(gpu); CaptureAndPolicy(gpu); NativeRoutingAndOwnership(gpu); NativeBridgeDispatch(gpu); NativeReplacementBridgeDispatch(gpu); AllocationMetadata(gpu); DirectPixels(gpu); Pixels(gpu); std::cout << "PASS native NR strict three-input regression\n"; return 0; }
+int main(int argc, char** argv) { try {
+  if (argc == 2 && std::string_view(argv[1]) == "--xmx-copy-bench") { Gpu gpu(true); XmxCopyBenchmark(gpu); return 0; }
+  if (argc == 4 && std::string_view(argv[1]) == "--xmx-layout") { XmxLayout(argv[2], argv[3]); return 0; }
+  NativeModes(); OrdinaryDepthDirection(); ViewportLifetime(); PresetRestoreRetry(); FrameReservation(); Gpu gpu; XmxReuse(gpu); XmxRefusedContext(gpu); XmxInputs(gpu); XmxPairCopies(gpu); CaptureAndPolicy(gpu); NativeRoutingAndOwnership(gpu); NativeBridgeDispatch(gpu); NativeReplacementBridgeDispatch(gpu); AllocationMetadata(gpu); DirectPixels(gpu); Pixels(gpu); std::cout << "PASS native NR strict three-input regression\n"; return 0; }
   catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; } }

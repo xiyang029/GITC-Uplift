@@ -1,8 +1,9 @@
+// Execute-list adoption follows realdody/dlssg-to-xefg-xmx 7d9c0db (MIT-licensed CUDA port).
 #include "cuda_route.h"
 #include "cuda_layers.h"
 #include "adapter_discovery.h"
 #include "../sha256_util.h"
-#include "overlay_native.h"
+#include "native_objects.h"
 #include <dxgi1_4.h>
 #include <intrin.h>
 #include <wrl/client.h>
@@ -12,6 +13,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <span>
 #include <string_view>
@@ -50,10 +52,10 @@ struct Nvapi { NvCreate create{}; NvLaunch launch{}; NvDestroy destroy{}; NvDesc
 // do not see (SEH), so the game would exit. These calls run behind an SEH frame: a fault fails the call with kNvFault
 // and keeps its exception code, the route turns off and the DXIL port keeps the programs.
 constexpr int kNvFault = 0x7FFFFFFF;
-std::atomic<unsigned long> gFaultCode{};
+thread_local unsigned long gFaultCode{};
 int Faulted(unsigned long code) noexcept
 {
-    gFaultCode.store(code, std::memory_order_relaxed);
+    gFaultCode = code;
     return EXCEPTION_EXECUTE_HANDLER;
 }
 int GuardedCreate(NvCreate create, ID3D12Device* device, const void* data, uint32_t size, const char* name, void** handle) noexcept
@@ -171,6 +173,15 @@ UINT VendorOf(const LUID& luid)
     return description.VendorId;
 }
 
+// SASS is shipped for RTX Turing, Ampere/Ada and Blackwell. Turing GTX/MX/T-series
+// report 7.5 too, but lack Tensor Cores; the Tesla T4 is supported.
+bool SupportedArchitecture(int major, int minor, const std::string& name) noexcept
+{
+    if ((major == 8 && (minor == 6 || minor == 9)) || (major == 12 && minor == 0)) return true;
+    if (major != 7 || minor != 5) return false;
+    return name.find("RTX") != std::string::npos || std::string_view(name).ends_with(" T4");
+}
+
 // ---- state -------------------------------------------------------------------------------------------
 std::mutex gMutex;
 LogFunction gLog{};
@@ -180,6 +191,10 @@ int gMajor{}, gMinor{};
 Nvapi gNvapi{};
 std::array<void*, std::size(kKernels)> gKernels{};
 std::atomic<bool> gActive{};
+// Published without gMutex: driver calls can fault while a hook already holds it.
+enum class FaultCall : uint32_t { DescriptorObject = 1, Launch = 2 };
+// Publish the first call and exception code together; later faults cannot rewrite its diagnostic.
+std::atomic<uint64_t> gRuntimeFault{};
 IUnknown* gDeviceIdentity{};     // held reference; the route's kernels belong to this device
 ID3D12Device* gDevice{};
 uintptr_t gProviderBegin{}, gProviderEnd{};
@@ -187,6 +202,7 @@ uintptr_t gWrapperBegin{}, gWrapperEnd{};   // the image of the wrapper the prov
 uintptr_t gRuntimeBegin{}, gRuntimeEnd{};   // the image of the runtime's device table (its D3D12Core.dll)
 UINT gIncrement{};
 std::atomic<uint64_t> gLaunches{}, gFallbacks{};
+std::atomic<uint64_t> gLayerBinds{}, gDispatches{}, gExecuteLists{}, gExecuteListRefusals{};
 
 void Log(const char* stage, const std::string& fields) noexcept
 {
@@ -356,25 +372,66 @@ template <class F> F ListOriginal(void* self, int slot) noexcept
 }
 
 // ---- the recording state of the current list, per thread ---------------------------------------------
-// The replaced Dispatch needs the pipeline state, the CBV/SRV/UAV heap, root tables 0 and 1 and the
-// root constants. Kept for one list (and its table) per thread: another list on the same thread starts
-// over, and an incomplete state keeps the Dispatch.
+// Keep separate recording state for wrapper and native lists on the same thread. Forwarding a
+// compute call through another hooked list must not erase the outer list's bindings. The bounded
+// cache drops old inactive entries; an incomplete entry always keeps the original Dispatch.
+struct ListState
+{
+    uint8_t layer{};
+    ID3D12DescriptorHeap* heap{};
+    D3D12_GPU_DESCRIPTOR_HANDLE tables[2]{};
+    uint32_t tableMask{};
+    uint32_t constants[12]{};
+    uint32_t constantMask{};
+};
+
 struct Recording : ListState
 {
     void* list{};
     void** table{};
+    unsigned forwarding{};
+    bool forwarded{}, overflow{};
     Recording() = default;
     Recording(void* l, void** t) : list(l), table(t) {}
 };
-thread_local Recording tRecording;
+thread_local std::array<Recording, 8> tRecordings;
+thread_local Recording tOverflow;
+thread_local Recording* tForwarding{};
+thread_local size_t tNextRecording{};
 
 Recording& Track(void* list) noexcept
 {
-    auto& r = tRecording;
     void** table = *static_cast<void***>(list);
-    if (r.list != list || r.table != table) r = Recording{list, table};
-    return r;
+    Recording* record{};
+    for (auto& r : tRecordings)
+        if (r.list == list && r.table == table) { record = &r; break; }
+    for (size_t n = 0; !record && n < tRecordings.size(); ++n)
+    {
+        auto& r = tRecordings[tNextRecording++ % tRecordings.size()];
+        if (!r.forwarding) { r = Recording{list, table}; record = &r; }
+    }
+    if (!record)
+    {
+        tOverflow = Recording{list, table};
+        tOverflow.overflow = true; // excessive nesting: never retain a layer for Dispatch
+        record = &tOverflow;
+    }
+    if (tForwarding && tForwarding != record) tForwarding->forwarded = true;
+    return *record;
 }
+
+struct Forwarding
+{
+    Recording& record;
+    Recording* previous{tForwarding};
+    bool tracked;
+    explicit Forwarding(Recording& r) : record(r), tracked(!r.overflow) {
+        if (tracked) { ++record.forwarding; record.forwarded = false; tForwarding = &record; }
+    }
+    ~Forwarding() {
+        if (tracked) { tForwarding = previous; --record.forwarding; }
+    }
+};
 
 using ResetFn = HRESULT (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12CommandAllocator*, ID3D12PipelineState*);
 using DispatchFn = void (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, UINT);
@@ -391,15 +448,24 @@ using CreateList1Fn = HRESULT (STDMETHODCALLTYPE*)(ID3D12Device4*, UINT, D3D12_C
 
 HRESULT STDMETHODCALLTYPE HookReset(ID3D12GraphicsCommandList* self, ID3D12CommandAllocator* allocator, ID3D12PipelineState* initial)
 {
-    const HRESULT result = ListOriginal<ResetFn>(self, kReset)(self, allocator, initial);
-    auto& r = tRecording;
+    auto& r = Track(self);
+    HRESULT result{};
+    { Forwarding forwarding(r); result = ListOriginal<ResetFn>(self, kReset)(self, allocator, initial); }
+    const bool forwarded = r.forwarded;
     r = Recording{self, *reinterpret_cast<void***>(self)};
-    if (SUCCEEDED(result)) r.layer = Lookup(initial);
+    r.forwarded = forwarded;
+    if (SUCCEEDED(result)) {
+        r.layer = Lookup(initial);
+        if (r.layer) gLayerBinds.fetch_add(1, std::memory_order_relaxed);
+    }
     return result;
 }
 void STDMETHODCALLTYPE HookSetPipelineState(ID3D12GraphicsCommandList* self, ID3D12PipelineState* state)
 {
-    Track(self).layer = Lookup(state);
+    auto& r = Track(self);
+    r.layer = Lookup(state);
+    if (r.layer) gLayerBinds.fetch_add(1, std::memory_order_relaxed);
+    Forwarding forwarding(r);
     ListOriginal<SetPipelineStateFn>(self, kSetPipelineState)(self, state);
 }
 void STDMETHODCALLTYPE HookSetDescriptorHeaps(ID3D12GraphicsCommandList* self, UINT count, ID3D12DescriptorHeap* const* heaps)
@@ -409,6 +475,7 @@ void STDMETHODCALLTYPE HookSetDescriptorHeaps(ID3D12GraphicsCommandList* self, U
     if (gActive.load(std::memory_order_relaxed) && heaps)
         for (UINT i = 0; i < count && i < 2; ++i)
             if (heaps[i] && heaps[i]->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) r.heap = heaps[i];
+    Forwarding forwarding(r);
     ListOriginal<SetDescriptorHeapsFn>(self, kSetDescriptorHeaps)(self, count, heaps);
 }
 void STDMETHODCALLTYPE HookSetComputeRootSignature(ID3D12GraphicsCommandList* self, ID3D12RootSignature* signature)
@@ -416,18 +483,21 @@ void STDMETHODCALLTYPE HookSetComputeRootSignature(ID3D12GraphicsCommandList* se
     auto& r = Track(self);
     r.tableMask = 0;
     r.constantMask = 0;
+    Forwarding forwarding(r);
     ListOriginal<SetRootSignatureFn>(self, kSetComputeRootSignature)(self, signature);
 }
 void STDMETHODCALLTYPE HookSetComputeRootDescriptorTable(ID3D12GraphicsCommandList* self, UINT index, D3D12_GPU_DESCRIPTOR_HANDLE table)
 {
     auto& r = Track(self);
     if (index < 2) { r.tables[index] = table; r.tableMask |= 1u << index; }
+    Forwarding forwarding(r);
     ListOriginal<SetTableFn>(self, kSetComputeRootDescriptorTable)(self, index, table);
 }
 void STDMETHODCALLTYPE HookSetComputeRoot32BitConstant(ID3D12GraphicsCommandList* self, UINT index, UINT value, UINT offset)
 {
     auto& r = Track(self);
     if (index == 2 && offset < 12) { r.constants[offset] = value; r.constantMask |= 1u << offset; }
+    Forwarding forwarding(r);
     ListOriginal<SetConstantFn>(self, kSetComputeRoot32BitConstant)(self, index, value, offset);
 }
 void STDMETHODCALLTYPE HookSetComputeRoot32BitConstants(ID3D12GraphicsCommandList* self, UINT index, UINT count, const void* values, UINT offset)
@@ -438,11 +508,13 @@ void STDMETHODCALLTYPE HookSetComputeRoot32BitConstants(ID3D12GraphicsCommandLis
         std::memcpy(r.constants + offset, values, size_t(count)*4);
         r.constantMask |= ((1u << count) - 1u) << offset;
     }
+    Forwarding forwarding(r);
     ListOriginal<SetConstantsFn>(self, kSetComputeRoot32BitConstants)(self, index, count, values, offset);
 }
 
 // Each reason is logged once, with the layer that met it first.
-enum Reason : uint32_t { kShape = 1, kBindings = 2, kConstants = 4, kHeap = 8, kObject = 16, kLaunch = 32 };
+enum Reason : uint32_t { kShape = 1, kBindings = 2, kConstants = 4, kHeap = 8, kObject = 16, kLaunch = 32,
+    kHeapUnwrap = 64, kListUnwrap = 128 };
 std::atomic<uint32_t> gReasonsLogged{};
 void Fallback(Reason reason, const char* text, const Layer& layer) noexcept
 {
@@ -454,19 +526,34 @@ void Fallback(Reason reason, const char* text, const Layer& layer) noexcept
 
 // A fault inside the driver while recording turns the route off for the rest of the session; this
 // Dispatch and every later one run the DXIL port.
-std::atomic<bool> gFaultLogged{};
-void RuntimeFault(const char* where) noexcept
+const char* FaultCallName(uint64_t fault) noexcept
 {
+    return FaultCall(fault >> 32) == FaultCall::DescriptorObject ? "descriptor_object" : "launch";
+}
+std::string RuntimeFaultReason(uint64_t fault)
+{
+    char code[16]{};
+    snprintf(code, sizeof(code), "0x%08lX", static_cast<unsigned long>(fault));
+    return std::string(FaultCallName(fault)) + "_fault_" + code;
+}
+void RuntimeFault(FaultCall where) noexcept
+{
+    const uint64_t fault = (uint64_t(where) << 32) | gFaultCode;
+    uint64_t expected = 0;
+    const bool first = gRuntimeFault.compare_exchange_strong(expected, fault, std::memory_order_release);
     gActive.store(false, std::memory_order_release);
-    if (gFaultLogged.exchange(true)) return;
+    if (!first) return;
     try
     {
         char code[16]{};
-        snprintf(code, sizeof(code), "0x%08lX", gFaultCode.load(std::memory_order_relaxed));
-        Log("cuda_route_fault", std::string("\"call\":\"") + where + "\",\"code\":\"" + code + "\",\"route\":\"off\"");
+        snprintf(code, sizeof(code), "0x%08lX", static_cast<unsigned long>(fault));
+        Log("cuda_route_fault", std::string("\"call\":\"") + FaultCallName(fault) + "\",\"code\":\"" + code + "\",\"route\":\"off\"");
     }
     catch (...) {}
 }
+
+std::atomic<bool> gNativeObjectsLogged{};
+std::atomic<uint32_t> gObjectFailuresLogged{};
 
 // The layer's Dispatch as a CUDA launch on the same descriptors. False keeps the Dispatch.
 bool Launch(ID3D12GraphicsCommandList* list, const ListState& r, UINT x, UINT y, UINT z) noexcept
@@ -475,37 +562,56 @@ bool Launch(ID3D12GraphicsCommandList* list, const ListState& r, UINT x, UINT y,
     if (!DispatchShapeOk(layer, x, y, z)) { Fallback(kShape, "dispatch_shape", layer); return false; }
     if ((r.tableMask & 3u) != 3u || !r.heap) { Fallback(kBindings, "bindings_incomplete", layer); return false; }
     if ((r.constantMask & layer.constants) != layer.constants) { Fallback(kConstants, "constants_incomplete", layer); return false; }
-    const D3D12_DESCRIPTOR_HEAP_DESC heap = r.heap->GetDesc();
+    ComPtr<ID3D12DescriptorHeap> nativeHeap;
+    ComPtr<ID3D12GraphicsCommandList> nativeList;
+    if (!native::Unwrap(r.heap, nativeHeap, gWrapperBegin, gWrapperEnd)) { Fallback(kHeapUnwrap, "heap_unwrap", layer); return false; }
+    if (!native::Unwrap(list, nativeList, gWrapperBegin, gWrapperEnd)) { Fallback(kListUnwrap, "list_unwrap", layer); return false; }
+    const D3D12_DESCRIPTOR_HEAP_DESC heap = nativeHeap->GetDesc();
     if (heap.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || !(heap.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
     { Fallback(kHeap, "heap_type", layer); return false; }
-    const auto gpuStart = r.heap->GetGPUDescriptorHandleForHeapStart();
-    const auto cpuStart = r.heap->GetCPUDescriptorHandleForHeapStart();
-    auto object = [&](D3D12_GPU_DESCRIPTOR_HANDLE table, uint32_t offset, int type, uint64_t& handle) {
+    const auto gpuStart = nativeHeap->GetGPUDescriptorHandleForHeapStart();
+    const auto cpuStart = nativeHeap->GetCPUDescriptorHandleForHeapStart();
+    ComPtr<ID3D12Device> heapDevice;
+    if (!gIncrement || !cpuStart.ptr || !gpuStart.ptr
+        || r.heap->GetGPUDescriptorHandleForHeapStart().ptr != gpuStart.ptr
+        || FAILED(nativeHeap->GetDevice(IID_PPV_ARGS(&heapDevice))) || heapDevice.Get() != gDevice)
+    { Fallback(kHeap, "heap_layout_or_device", layer); return false; }
+    if (!gNativeObjectsLogged.exchange(true))
+        try { Log("cuda_native_objects", std::string("\"heap\":\"") + (nativeHeap.Get() != r.heap ? "unwrapped" : "native") +
+            "\",\"list\":\"" + (nativeList.Get() != list ? "unwrapped" : "native") + "\",\"cpu_descriptors\":\"native\""); } catch (...) {}
+    auto object = [&](D3D12_GPU_DESCRIPTOR_HANDLE table, uint32_t offset, int type, uint64_t& handle, unsigned binding, const char* name) {
         if (table.ptr < gpuStart.ptr || (table.ptr - gpuStart.ptr) % gIncrement) return false;
         const uint64_t index = (table.ptr - gpuStart.ptr)/gIncrement + offset;
-        if (index >= heap.NumDescriptors) return false;
+        if (index >= heap.NumDescriptors || index > (std::numeric_limits<SIZE_T>::max() - cpuStart.ptr) / gIncrement) return false;
         DescriptorObject request{sizeof(DescriptorObject), 0, gDevice, type, {SIZE_T(cpuStart.ptr + index*gIncrement)}, 0};
         const int result = GuardedObject(gNvapi.object, &request);
-        if (result == kNvFault) RuntimeFault("descriptor_object");
-        if (result != 0 || !request.handle) return false;
+        if (result == kNvFault) RuntimeFault(FaultCall::DescriptorObject);
+        if (result != 0 || !request.handle)
+        {
+            if (!(gObjectFailuresLogged.fetch_or(1u << binding) & (1u << binding)))
+                try { Log("cuda_descriptor_failed", std::string("\"binding\":\"") + name + "\",\"index\":" + std::to_string(index) +
+                    ",\"result\":" + std::to_string(result) + ",\"program\":\"" + layer.program + "\""); } catch (...) {}
+            return false;
+        }
         handle = request.handle;
         return true;
     };
     XefgCudaParams params{};
     const bool flow = layer.family == Family::Flow;
-    if (!object(r.tables[0], 0, kTextureObject, params.input)
-        || (layer.family == Family::Decoder && !object(r.tables[0], 1, kTextureObject, params.skip))
-        || !object(r.tables[0], flow ? 1 : 2, kSurfaceObject, params.output)
-        || !object(r.tables[1], 0, kTextureObject, params.weights)
-        || !object(r.tables[1], 1, kTextureObject, params.scale)
-        || !object(r.tables[1], 2, kTextureObject, params.bias))
+    if (!object(r.tables[0], 0, kTextureObject, params.input, 0, "input")
+        || (layer.family == Family::Decoder && !object(r.tables[0], 1, kTextureObject, params.skip, 1, "skip"))
+        || !object(r.tables[0], flow ? 1 : 2, kSurfaceObject, params.output, 2, "output")
+        || !object(r.tables[1], 0, kTextureObject, params.weights, 3, "weights")
+        || !object(r.tables[1], 1, kTextureObject, params.scale, 4, "scale")
+        || !object(r.tables[1], 2, kTextureObject, params.bias, 5, "bias"))
     { Fallback(kObject, "descriptor_object", layer); return false; }
     uint32_t gridX{}, gridY{};
     FillLaunch(layer, x, y, r.constants, params, gridX, gridY);
-    const int launched = GuardedLaunch(gNvapi.launch, list, gKernels[layer.kernel], gridX, gridY, layer.gridZ, &params, sizeof(params));
-    if (launched == kNvFault) RuntimeFault("launch");
+    const int launched = GuardedLaunch(gNvapi.launch, nativeList.Get(), gKernels[layer.kernel], gridX, gridY, layer.gridZ, &params, sizeof(params));
+    if (launched == kNvFault) RuntimeFault(FaultCall::Launch);
     if (launched != 0) { Fallback(kLaunch, "launch", layer); return false; }
-    gLaunches.fetch_add(1, std::memory_order_relaxed);
+    if (gLaunches.fetch_add(1, std::memory_order_relaxed) == 0)
+        try { Log("cuda_first_launch", std::string("\"program\":\"") + layer.program + "\""); } catch (...) {}
     return true;
 }
 
@@ -513,12 +619,15 @@ bool Launch(ID3D12GraphicsCommandList* list, const ListState& r, UINT x, UINT y,
 // is then the one the Dispatch runs.
 void STDMETHODCALLTYPE HookDispatch(ID3D12GraphicsCommandList* self, UINT x, UINT y, UINT z)
 {
-    const auto& r = tRecording;
-    if (r.list == self && r.layer && r.layer <= std::size(kLayers)
-        && r.table == *reinterpret_cast<void***>(self) && gActive.load(std::memory_order_acquire))
-        if (const ListTable* table = FindTable(r.table); table && table->complete.load(std::memory_order_acquire)
-            && Launch(self, r, x, y, z))
-            return;
+    auto& r = Track(self);
+    // When the latest compute binding forwarded into another hooked list, let that list handle
+    // Dispatch. This avoids submitting the same convolution twice or launching against a wrapper.
+    if (!r.forwarded && !r.overflow && r.layer && r.layer <= std::size(kLayers) && gActive.load(std::memory_order_acquire))
+        if (const ListTable* table = FindTable(r.table); table && table->complete.load(std::memory_order_acquire)) {
+            gDispatches.fetch_add(1, std::memory_order_relaxed);
+            if (Launch(self, r, x, y, z)) return;
+        }
+    Forwarding forwarding(r);
     ListOriginal<DispatchFn>(self, kDispatch)(self, x, y, z);
 }
 
@@ -589,17 +698,16 @@ bool RuntimeDevice(ID3D12Device* device, std::string& owner) noexcept
 
 // The runtime's device behind the one the provider holds. A wrapper (ReShade, Streamline, Special K) is seen through
 // with its public unwrap contract, else through a device child it does not wrap (a fence reports the device that
-// created it). The route then works on that device's own objects, under the wrapper: the wrapper's tables are never
+// created it). The route then works on that device's own objects, under the wrapper: the wrapper's device table is never
 // written and the provider's lists are not created through it. (Patching ReShade's device table and re-creating the
-// lists through it ends in a double free in ReShade's descriptor-heap bookkeeping during XeFG's initialization, and
-// every list it returns carries ReShade's table and is refused anyway.)
+// lists through it ends in a double free in ReShade's descriptor-heap bookkeeping during XeFG's initialization.)
 bool ResolveNative(ID3D12Device* device, ComPtr<ID3D12Device>& native, std::string& owner, const char*& how) noexcept
 {
     how = "runtime";
     if (RuntimeDevice(device, owner)) { native = device; return true; }
     std::string ignored;
     ComPtr<ID3D12Device> candidate;
-    if (single_overlay::native::UnwrapDevice(device, candidate) && candidate && RuntimeDevice(candidate.Get(), ignored))
+    if (native::Unwrap(device, candidate) && RuntimeDevice(candidate.Get(), ignored))
     { how = "unwrap"; native = std::move(candidate); return true; }
     ComPtr<ID3D12Fence> fence;
     candidate.Reset();
@@ -642,7 +750,7 @@ bool RuntimeClassTable(void** table) noexcept // gMutex held
     return true;
 }
 
-const char* ClassifyList(ID3D12GraphicsCommandList* list, bool& shared, bool& runtimeClass, bool& writable) noexcept
+const char* ClassifyList(ID3D12GraphicsCommandList* list, bool& shared, bool& writable) noexcept
 {
     void** table = *reinterpret_cast<void***>(list);
     constexpr size_t needed = (kSetComputeRoot32BitConstants + 1)*sizeof(void*);
@@ -659,8 +767,13 @@ const char* ClassifyList(ID3D12GraphicsCommandList* list, bool& shared, bool& ru
     // list's own table): such a list has left it by its first Reset, which happens before this call.
     const auto at = reinterpret_cast<uintptr_t>(table), object = reinterpret_cast<uintptr_t>(list);
     const bool system = memory.Type == MEM_IMAGE && SystemRuntimeImage(table);
-    runtimeClass = !system && memory.Type == MEM_IMAGE && RuntimeClassTable(table);
-    shared = system || runtimeClass;
+    const bool runtimeClass = !system && memory.Type == MEM_IMAGE && RuntimeClassTable(table);
+    // Unlike an Agility fast-path template, the known device wrapper's image table stays on
+    // its lists and forwards to the runtime. Adopt it too; HookSlot restores page protection.
+    const bool wrapperClass = !system && !runtimeClass && memory.Type == MEM_IMAGE
+        && at >= gWrapperBegin && at < gWrapperEnd
+        && needed <= gWrapperEnd - at;
+    shared = system || runtimeClass || wrapperClass;
     const bool own = memory.Type == MEM_PRIVATE && memory.Protect == PAGE_READWRITE && at > object && at - object < 0x10000;
     if (!shared && !own) return memory.Type == MEM_IMAGE ? "table_runtime_image" : "table_unknown";
     writable = memory.Protect == PAGE_READWRITE || memory.Protect == PAGE_EXECUTE_READWRITE;
@@ -670,8 +783,8 @@ const char* ClassifyList(ID3D12GraphicsCommandList* list, bool& shared, bool& ru
 // Hooks the table the list keeps (its first Reset has happened). Null on success, else the reason.
 const char* AdoptList(ID3D12GraphicsCommandList* list, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator* temporary) noexcept // gMutex held
 {
-    bool shared{}, runtimeClass{}, writable{};
-    if (const char* refusal = ClassifyList(list, shared, runtimeClass, writable)) return refusal;
+    bool shared{}, writable{};
+    if (const char* refusal = ClassifyList(list, shared, writable)) return refusal;
     void** table = *reinterpret_cast<void***>(list);
     ListTable* record = FindTable(table);
     if (record && record->complete.load(std::memory_order_acquire))
@@ -812,19 +925,18 @@ bool Routable(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type, const void* ca
 // (or the runtime) is the first frame after the wrapper's: the SCSKiller shader recorder's d3d12.dll under ReShade, or
 // a dxgi.dll setup, would keep every layer on the DXIL port that way, with the provider's lists adopted (that recorder
 // does not hook list creation). A layer pipeline is therefore also recognized when the provider's image is a frame of
-// this bounded walk above that module; lists keep ProviderCall, so a launch still needs a list the provider created
-// itself.
+// this bounded walk above that module. Provider-created lists keep ProviderCall; Execute can also
+// adopt the caller's list, and every replaced dispatch still requires an exact recognized pipeline.
 struct Origin
 {
     const void* first{};  // the first frame after the wrapper's frames (the hook's caller when that is not the wrapper's)
-    bool strict{};        // ProviderCall's rule: the caller, or after the wrapper's frames the first frame, is the provider's
     int provider{-1};     // frames from first up to the provider's first frame; -1: none within the walk
     USHORT frames{};      // frames walked
 };
 Origin OriginOf(const void* caller) noexcept
 {
     Origin origin{caller};
-    if (FromProvider(caller)) { origin.strict = true; origin.provider = 0; return origin; }
+    if (FromProvider(caller)) { origin.provider = 0; return origin; }
     std::array<void*, 32> frames{};
     origin.frames = RtlCaptureStackBackTrace(0, USHORT(frames.size()), frames.data(), nullptr);
     size_t i = 0;
@@ -832,14 +944,9 @@ Origin OriginOf(const void* caller) noexcept
     while (i < origin.frames && FromWrapper(frames[i])) ++i;  // the wrapper's frames
     if (i >= origin.frames) return origin;                    // the hook's caller not found, or nothing above the wrapper
     origin.first = frames[i];
-    origin.strict = FromWrapper(caller) && FromProvider(frames[i]);
     for (size_t j = i; j < origin.frames; ++j)
         if (FromProvider(frames[j])) { origin.provider = int(j - i); break; }
     return origin;
-}
-bool Accepted(const Origin& origin) noexcept
-{
-    return origin.strict || origin.provider >= 0;
 }
 std::string OriginFields(const void* caller, const Origin& origin)
 {
@@ -888,9 +995,9 @@ HRESULT STDMETHODCALLTYPE HookCreateCommandList(ID3D12Device* self, UINT mask, D
                 if (SUCCEEDED(list->QueryInterface(iid, &requested)))
                 {
                     AdoptCreated(list.Get(), type, nullptr, "list", caller);
-                    auto& r = tRecording;
-                    r = Recording{list.Get(), *reinterpret_cast<void***>(list.Get())};
+                    auto& r = Track(list.Get());
                     r.layer = Lookup(initial);
+                    if (r.layer) gLayerBinds.fetch_add(1, std::memory_order_relaxed);
                     *out = requested;
                     return S_OK;
                 }
@@ -928,7 +1035,7 @@ void Recognize(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& de
     try
     {
         const SIZE_T length = desc.CS.BytecodeLength;
-        if (!desc.CS.pShaderBytecode || length < 32 || length > 1000000
+        if (!desc.CS.pShaderBytecode || !length
             || std::none_of(std::begin(kLayers), std::end(kLayers), [length](const Layer& layer) { return length == layer.bytes || length == layer.ownBytes; }))
             return;
         sha256_util::Digest digest{};
@@ -942,7 +1049,7 @@ void Recognize(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& de
             if (FAILED(device->QueryInterface(IID_PPV_ARGS(&identity))) || identity.Get() != gDeviceIdentity)
             { LayerRefused(kPsoDevice, "device", kLayers[i], caller); return; }
             const Origin origin = OriginOf(caller);
-            if (!Accepted(origin)) { LayerRefused(kPsoCaller, "caller", kLayers[i], caller, &origin); return; }
+            if (origin.provider < 0) { LayerRefused(kPsoCaller, "caller", kLayers[i], caller, &origin); return; }
             ComPtr<ID3D12PipelineState> state;
             if (FAILED(static_cast<IUnknown*>(created)->QueryInterface(IID_PPV_ARGS(&state)))) return;
             if (iid != __uuidof(ID3D12PipelineState) && state.Get() != created) return; // keyed by the pointer bound later
@@ -1019,7 +1126,7 @@ void StreamRefused(const StreamStop& stop, const void* caller) noexcept
     const uint64_t kind = 1ull << (subobject ? (std::min)(stop.type, 60u) : truncated ? 61 : !strcmp(stop.reason, "stream_alignment") ? 62 : 63);
     if (gPsoStreamLines.load(std::memory_order_relaxed) >= 4 || (gPsoStreamKinds.load(std::memory_order_relaxed) & kind)) return;
     const Origin origin = OriginOf(caller);
-    if (!origin.strict && origin.provider < 0) return;
+    if (origin.provider < 0) return;
     if ((gPsoStreamKinds.fetch_or(kind) & kind) || gPsoStreamLines.fetch_add(1) >= 4) return;
     try
     {
@@ -1118,7 +1225,9 @@ void MarkUnavailable(const std::string& reason)
 
 Counters ReadCountersLocked() noexcept
 {
-    return {uint32_t(gHeld.size()), gLaunches.load(std::memory_order_relaxed), gFallbacks.load(std::memory_order_relaxed)};
+    return {uint32_t(gHeld.size()), gLaunches.load(std::memory_order_relaxed), gFallbacks.load(std::memory_order_relaxed),
+        gLayerBinds.load(std::memory_order_relaxed), gDispatches.load(std::memory_order_relaxed),
+        gExecuteLists.load(std::memory_order_relaxed), gExecuteListRefusals.load(std::memory_order_relaxed)};
 }
 }
 
@@ -1130,6 +1239,8 @@ bool Install(ID3D12Device* device, HMODULE providerModule, std::span<const unsig
     try
     {
         const auto state = gState;
+        if (const auto fault = gRuntimeFault.load(std::memory_order_acquire))
+        { reason = RuntimeFaultReason(fault); return false; }
         std::string owner;
         const char* how{};
         ComPtr<ID3D12Device> native;
@@ -1203,7 +1314,7 @@ bool Install(ID3D12Device* device, HMODULE providerModule, std::span<const unsig
                 if (created != kNvFault)
                     for (size_t j = 0; j < i; ++j) { gNvapi.destroy(device, gKernels[j]); gKernels[j] = nullptr; }
                 char code[16]{};
-                snprintf(code, sizeof(code), "0x%08lX", gFaultCode.load(std::memory_order_relaxed));
+                snprintf(code, sizeof(code), "0x%08lX", gFaultCode);
                 MarkUnavailable(created == kNvFault ? std::string("kernel_create_fault_") + code : std::string("kernel_create_") + kKernels[i]);
                 reason = gReason;
                 return false;
@@ -1235,6 +1346,39 @@ bool Install(ID3D12Device* device, HMODULE providerModule, std::span<const unsig
 }
 
 
+// The provider records Execute on the caller's list, which need not have gone through our
+// CreateCommandList hooks. Adopt its current table without closing or resetting that list.
+void Adopt(ID3D12GraphicsCommandList* list) noexcept
+{
+    if (!list || !gActive.load(std::memory_order_acquire)) return;
+    try
+    {
+        std::lock_guard lock(gMutex);
+        if (!gActive.load(std::memory_order_relaxed)) return;
+        void** table = *reinterpret_cast<void***>(list);
+        if (const ListTable* record = FindTable(table); record && record->complete.load(std::memory_order_acquire)) return;
+        const auto type = list->GetType();
+        if (type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_COMPUTE) return;
+        RetireDropped();
+        if (const char* failure = AdoptList(list, type, nullptr))
+        {
+            if (gExecuteListRefusals.fetch_add(1, std::memory_order_relaxed) < 8)
+                Log("cuda_list_refused", std::string("\"created\":\"execute\",\"reason\":\"") + failure +
+                    "\",\"table\":\"" + Where(table) + "\"");
+            return;
+        }
+        if (gExecuteLists.fetch_add(1, std::memory_order_relaxed) < 16)
+        {
+            const auto at = reinterpret_cast<uintptr_t>(table);
+            const auto* record = FindTable(table);
+            const char* kind = at >= gWrapperBegin && at < gWrapperEnd ? "wrapper" : record->shared ? "shared" : "own";
+            Log("cuda_list", std::string("\"created\":\"execute\",\"type\":\"") +
+                (type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? "compute" : "direct") + "\",\"table\":\"" + kind + "\"");
+        }
+    }
+    catch (...) {}
+}
+
 Status Snapshot() noexcept
 {
     Status status;
@@ -1243,7 +1387,12 @@ Status Snapshot() noexcept
     status.major = gMajor;
     status.minor = gMinor;
     status.counters = ReadCountersLocked();
-    try { status.reason = gReason; } catch (...) {}
+    try
+    {
+        if (const auto fault = gRuntimeFault.load(std::memory_order_acquire))
+        { status.state = State::Unavailable; status.reason = RuntimeFaultReason(fault); }
+        else status.reason = gReason;
+    } catch (...) {}
     return status;
 }
 
@@ -1252,19 +1401,6 @@ void RefreshCounters(Counters& out) noexcept
 {
     std::unique_lock guard(gMutex, std::try_to_lock);
     if (guard.owns_lock()) out = ReadCountersLocked();
-}
-
-// Architectures with SASS in the fatbin: 7.5 (RTX 20), 8.6 (RTX 30; also runs RTX 40), 8.9 (RTX 40) and 12.0
-// (RTX 50; 12.1, GB10, is not admitted).
-// Compute capability 7.5 also covers the Turing parts without tensor cores (TU116/TU117: GTX 16, MX, T-series
-// such as the T1000); they keep the DXIL port, so 7.5 needs an RTX name or the Tesla T4.
-bool SupportedArchitecture(int major, int minor, const std::string& name) noexcept
-{
-    if ((major == 8 && (minor == 6 || minor == 9)) || (major == 12 && minor == 0)) return true;
-    if (major != 7 || minor != 5) return false;
-    constexpr std::string_view t4 = " T4";
-    return name.find("RTX") != std::string::npos
-        || (name.size() >= t4.size() && name.compare(name.size() - t4.size(), t4.size(), t4) == 0);
 }
 
 }

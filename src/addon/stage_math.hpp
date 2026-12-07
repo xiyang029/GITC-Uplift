@@ -29,10 +29,6 @@ namespace uplift::addon {
 // FrameSettings' per-later-stage arrays (stage_resolution, stage_keep_faces): After DLSS's slot, and Present's.
 inline constexpr size_t LATER_AFTER_DLSS_SLOT = 0u;
 inline constexpr size_t LATER_PRESENT_SLOT = 1u;
-// Resolution = Custom's scale (FrameSettings::resolution_scale, StageResolution::scale) is a percentage of the output.
-inline constexpr double CUSTOM_SCALE_PERCENT = 100.0;
-// Resolution = Full's scale: the output itself.
-inline constexpr double FULL_SCALE = 1.0;
 // Why the DLSS stages cannot run now: no main evaluate has reached the context yet, or the game switched its DLSS off.
 inline constexpr std::string_view DLSS_NOT_RUN_CAUSE = "DLSS has not run yet";
 inline constexpr std::string_view DLSS_OFF_CAUSE = "the game's DLSS is off";
@@ -144,37 +140,28 @@ struct LayoutTarget {
     custom_scale = own.scale;
   }
   nr::Size target = output;
-  double scale = FULL_SCALE;
-  // Anamorphic (2026-10-29): the height's own Custom scale, and whether it acts on its own axis at all. One
-  // switch for the whole chain: a later group reads pass 1's, so two groups never disagree about the shape.
+  double scale = 1.0;
   switch (mode) {
     case ui::ResolutionMode::FULL:        break;
     case ui::ResolutionMode::QUALITY:     scale = sources::QUALITY_SCALE; break;
     case ui::ResolutionMode::BALANCED:    scale = sources::BALANCED_SCALE; break;
     case ui::ResolutionMode::PERFORMANCE: scale = sources::PERFORMANCE_SCALE; break;
-    case ui::ResolutionMode::CUSTOM:
-      scale = custom_scale / CUSTOM_SCALE_PERCENT;
-      break;
+    case ui::ResolutionMode::CUSTOM: {
+      const auto axes = sources::CustomWorkScale::FromPercent(custom_scale, settings.resolution_scale_y, settings.resolution_asymmetric);
+      return {.width = output.width * axes.width, .height = output.height * axes.height, .custom_scale = axes};
+    }
     case ui::ResolutionMode::MATCH_GAME:
       if (snapshot && !snapshot->render.Empty() && stage != Stage::BEFORE_UPSCALING && !dlss_off) target = snapshot->render;
       break;
   }
-  const double scale_y = (mode == ui::ResolutionMode::CUSTOM && settings.resolution_asymmetric
-                              ? settings.resolution_scale_y / CUSTOM_SCALE_PERCENT : scale);
-  return {.width = target.width * scale, .height = target.height * scale_y,
-          .custom_scale = mode == ui::ResolutionMode::CUSTOM ? std::optional(sources::CustomWorkScale{scale, scale_y}) : std::nullopt};
+  return {.width = target.width * scale, .height = target.height * scale};
 }
 
 // The time since a group's last recording (none for its first), which the stabiliser and the governor take as their frame time; `last` becomes `now`.
 [[nodiscard]] inline std::optional<float> FrameSecondsSince(std::optional<std::chrono::steady_clock::time_point>& last,
                                                             std::chrono::steady_clock::time_point now) {
-  if (!last) {
-    last = now;
-    return std::nullopt;
-  }
-  const float seconds = std::chrono::duration<float>(now - *last).count();  // the pipeline clamps it
-  last = now;
-  return seconds;
+  const auto previous = std::exchange(last, now);
+  return previous ? std::optional(std::chrono::duration<float>(now - *previous).count()) : std::nullopt;
 }
 
 // The group whose change Result shaping acts on: the last of `chain` whose slice runs (`slice_runs(group)`), down to pass 1's. Shaping twice would double

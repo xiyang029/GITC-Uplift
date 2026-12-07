@@ -590,30 +590,7 @@ bool VkColorPipeline::RecordShape(VkCommandBuffer buffer, uint32_t slot, const V
   Bindings bindings;
   bindings.sampled = {Own(pass.gauss), Own(pass.peaks), Own(pass.history), Own(pass.basis), Own(pass.detail)};
   bindings.storage[0] = pass.change;
-  const look::ShapeSettings& shape = pass.settings;
-  const uint32_t flags = (pass.sdr ? 1u : 0u) | (pass.history != VK_NULL_HANDLE ? 2u : 0u) | (pass.detail != VK_NULL_HANDLE ? 4u : 0u) | (pass.packed_history ? UPLIFT_SHAPE_FLAG_PACKED_HISTORY : 0u);
-  const std::array<uint32_t, 20> constants = {
-      pass.atlas.image.width,
-      pass.atlas.image.height,
-      pass.atlas.levels,
-      flags,
-      Bits(pass.bands.low_level),
-      pass.bands.peak_level,
-      Bits(shape.tone),
-      Bits(shape.detail),
-      Bits(shape.halo),
-      Bits(shape.brighten),
-      Bits(shape.darken),
-      Bits(shape.color),
-      Bits(shape.hue),
-      Bits(shape.shadows),
-      Bits(shape.midtones),
-      Bits(shape.highlights),
-      Bits(shape.edit_strength),
-      Bits(shape.max_brighten),
-      Bits(shape.max_darken),
-      Bits(shape.max_color),
-  };
+  const auto constants = ShapeConstants(pass, pass.history != VK_NULL_HANDLE, pass.detail != VK_NULL_HANDLE);
   Dispatch(buffer, pipeline, slot, SHAPE_PASS, constants, bindings, pass.atlas.image.width, pass.atlas.image.height);
   return true;
 }

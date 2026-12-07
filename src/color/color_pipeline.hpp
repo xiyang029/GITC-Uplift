@@ -182,7 +182,6 @@ struct StabilizePass {
   bool motion_mode = false;            // Stabilize = Motion
   bool reset = false;
   StabilizeMotion motion;
-  bool packed_history = false;
 };
 
 struct ShapePass {
@@ -196,7 +195,6 @@ struct ShapePass {
   look::Bands bands;
   look::ShapeSettings settings;
   bool sdr = false;
-  bool packed_history = false;
 };
 
 // The change field's own stabiliser (shaders/change_stabilize_cs.hlsl), after the shape: NR's output flickers where its input is still.

@@ -516,15 +516,7 @@ bool ColorPipeline::RecordShape(ID3D12GraphicsCommandList* list, uint32_t slot, 
   WriteTable(base, {{pass.gauss}, {pass.peaks, DXGI_FORMAT_R16_FLOAT}, {pass.history}, {pass.basis, DXGI_FORMAT_R16G16_FLOAT},
                     {pass.detail}},
              {{pass.change}});
-  const look::ShapeSettings& shape = pass.settings;
-  const uint32_t flags = (pass.sdr ? 1u : 0u) | (pass.history != nullptr ? 2u : 0u) | (pass.detail != nullptr ? 4u : 0u) | (pass.packed_history ? UPLIFT_SHAPE_FLAG_PACKED_HISTORY : 0u);
-  const std::array<uint32_t, 20> constants = {
-      pass.atlas.image.width, pass.atlas.image.height, pass.atlas.levels, flags,
-      Bits(pass.bands.low_level), pass.bands.peak_level, Bits(shape.tone), Bits(shape.detail),
-      Bits(shape.halo), Bits(shape.brighten), Bits(shape.darken), Bits(shape.color),
-      Bits(shape.hue), Bits(shape.shadows), Bits(shape.midtones), Bits(shape.highlights),
-      Bits(shape.edit_strength), Bits(shape.max_brighten), Bits(shape.max_darken), Bits(shape.max_color),
-  };
+  const auto constants = ShapeConstants(pass, pass.history != nullptr, pass.detail != nullptr);
   DispatchCompute(list, shape_pipeline_.Get(), constants, base, pass.atlas.image.width, pass.atlas.image.height);
   return true;
 }

@@ -1,12 +1,9 @@
 // See NrNvfp4.h. Self-contained (no precompiled header). The settings are the ones the Display Filter application
 // gives the same three layers (standalone/NrCapture/Processor.cpp: ApplyNvfp4, ApplyNvfp4Swin, ApplyNvfp4Net,
 // Processor::Evaluate).
-#include "NrNvfp4.h"
 
-#include <windows.h>
-#include <d3d12.h>
-#include <dxgi.h>
-#include <nvapi.h>
+#include "NrNvfp4.h"
+#include "Nvfp4Support.h"
 
 #include "NrEvaluation.h"
 #include "NrFfnV2.h"
@@ -104,7 +101,7 @@ void* WrapNvapi(unsigned id, void* original)
     // NrNet4 inspects the original launch sequence; NrSwin4 replaces launches one for one
     // so NrFfnV2 can still count them.
     void* wrapped = NrNet4::WrapNvapi(id, NrSwin4::WrapNvapi(id, NrFfnV2::WrapNvapi(id, original)));
-    if (id == 0x24973538u) { // LaunchCuKernelChain: latch failure across all layers until this evaluation ends.
+    if (id == nvfp4::kLaunch) { // LaunchCuKernelChain: latch failure across all layers until this evaluation ends.
         gLaunch.store(reinterpret_cast<LaunchFn>(wrapped), std::memory_order_release);
         return reinterpret_cast<void*>(&LaunchEvaluation);
     }
@@ -126,7 +123,7 @@ void ConfigureLayers(const std::filesystem::path& assets)
         gAskedDestroy = true;
         if (const HMODULE nvapi = GetModuleHandleW(L"nvapi64.dll"))
             if (const auto query = reinterpret_cast<void* (*) (unsigned)>(GetProcAddress(nvapi, "nvapi_QueryInterface")))
-                for (const unsigned id : { 0x41c65285u, 0xdf295ea6u }) // DestroyCuModule, DestroyCuFunction
+                for (const unsigned id : { nvfp4::kDestroyModule, nvfp4::kDestroyFunction })
                     query(id);
     }
     const auto failed = [](const char* what, const std::exception& e)
@@ -146,7 +143,6 @@ void ConfigureLayers(const std::filesystem::path& assets)
         NrSwin4::Options options;
         options.assets = assets / L"swin4";
         options.widths = 12; // 256 and 128: the fastest mix at 4K
-        options.set = 1;     // the trained codes; a pass-in-one model's own set is chosen per evaluation
         NrSwin4::Enable(options);
     }
     catch (const std::exception& e)
@@ -198,15 +194,10 @@ bool BeginEvaluation(unsigned requestedPreset)
     if (!IsNvfp4(requestedPreset)) return true;
     gSetMissing = ModelSetupProblem(requestedPreset);
     if (!gSetMissing.empty()) return false;
-    // A pass-in-one model is the same kernels with its own set of weights. The set must be chosen first: each
-    // family checks the files of the set it will actually use.
-    const unsigned weights = WeightSet(requestedPreset);
-    const unsigned set = weights ? weights : NrSwin4::kDefaultSet;
-    NrSwin4::UseSet(set);
-    NrNet4::UseSet(set);
-    NrFfnV2::UseSet(set);
+    // Keep all layers paused until each has accepted the requested weight set.
+    const unsigned set = WeightSet(requestedPreset);
     std::string file;
-    if (!NrSwin4::SetComplete(set, &file) || !NrNet4::SetComplete(set, &file) || !NrFfnV2::SetComplete(set, &file))
+    if (!NrSwin4::SelectSet(set, file) || !NrNet4::SelectSet(set, file) || !NrFfnV2::SelectSet(set, file))
     {
         gSetMissing = "a weight file of this model is missing or incomplete (nvfp4/" + file + ")";
         return false;
@@ -238,7 +229,7 @@ bool OursRan()
             why = "split blocks and transformer: " + NrNet4::Status();
         else if (now.ffn.pairs <= gBefore.ffn.pairs)
             why = "feed-forward: " + NrFfnV2::Status();
-        else if (NrFfnV2::Failed())
+        else if (now.ffn.failed)
             why = "a feed-forward pair failed half-way";
         else if (now.swin.faults > gBefore.swin.faults)
             why = "part of this pass ran with the runtime's own weights (fused blocks: " + NrSwin4::Status() + ")";

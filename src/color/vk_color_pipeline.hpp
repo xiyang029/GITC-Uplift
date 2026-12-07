@@ -131,7 +131,6 @@ struct VkStabilizePass {
   bool motion_mode = false;  // Stabilize = Motion
   bool reset = false;
   VkStabilizeMotion motion;
-  bool packed_history = false;
 };
 
 // C rewritten in place with the shaped change. Every image GENERAL.
@@ -146,7 +145,6 @@ struct VkShapePass {
   look::Bands bands;
   look::ShapeSettings settings;
   bool sdr = false;
-  bool packed_history = false;
 };
 
 // The change field's own stabiliser (Change stabilisation): NR's field, after the shape, averaged along the vectors so a residue the network is unsure of

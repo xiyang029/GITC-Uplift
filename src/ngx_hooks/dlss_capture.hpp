@@ -10,9 +10,10 @@
 
 namespace uplift::ngx_hooks {
 
-// Native calls supply only Color/Depth/Motion and output geometry. No native processing controls.
+// Native calls supply Color/Depth/Motion, depth direction and output geometry. No native processing controls.
 struct NativeNrInputs {
   bool enabled = true;
+  bool depth_inverted = false;
 };
 
 // One DLSS evaluate as the After-DLSS placement needs it. Resources are the game's;

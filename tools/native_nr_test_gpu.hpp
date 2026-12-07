@@ -33,8 +33,9 @@ struct Gpu {
   std::vector<ComPtr<ID3D12Resource>> uploads;
   uint64_t serial = 0u; HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   DWORD wait_ms;
-  explicit Gpu(bool require_hardware = false, DWORD timeout = 30000u) : wait_ms(timeout) {
-    ComPtr<ID3D12Debug> debug; if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
+  explicit Gpu(bool require_hardware = false, DWORD timeout = 30000u, bool enable_validation = true) : wait_ms(timeout) {
+    ComPtr<ID3D12Debug> debug;
+    if (enable_validation && SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
     ComPtr<IDXGIFactory6> factory; Hr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
     ComPtr<IDXGIAdapter1> adapter;
     for (UINT i = 0u; factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)) == S_OK; ++i) {

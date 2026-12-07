@@ -1,3 +1,6 @@
+#pragma once
+#include "xmx/host.hpp"
+#include "../runtime_layout.h"
 #include "../runtime_payload.h"
 // Exact-build, process-local shader additions. Unknown keys use the provider's
 // original decoder and retain its native failure behavior; a decoded
@@ -6,18 +9,21 @@
 // context destruction.
 #include <map>
 #include <atomic>
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
 class ShaderPort {
     using Decode = void (*)(void*,const void*,void*);
     using Resize = void (*)(void*,size_t);
     inline static ShaderPort* instance{};
-    uintptr_t base{};
     unsigned char* site{};
     void* relay{};
     LONG original{},replacement{};
     DWORD protection{};
     Decode decode{};
     Resize resize{};
-    bool active{};
     std::atomic<unsigned> callers{};
     std::map<std::string,std::vector<unsigned char>> programs;
     std::vector<xess_payload::Replacement> replacements;
@@ -34,6 +40,13 @@ class ShaderPort {
         for (auto c:out) if (c<' ' || c>'~') throw std::runtime_error("shader_port_string_ascii");
         return out;
     }
+    void replace(void* output,const std::vector<unsigned char>& bytes) {
+        resize(output,bytes.size());
+        const auto o=reinterpret_cast<uintptr_t>(output);
+        const auto start=get<uintptr_t>(o),end=get<uintptr_t>(o+8),cap=get<uintptr_t>(o+16);
+        if (!start || end-start!=bytes.size() || cap<end) throw std::runtime_error("shader_port_output_allocation");
+        memcpy(reinterpret_cast<void*>(start),bytes.data(),bytes.size());
+    }
     // A program from the provider's own decoder is replaced only when its decoded bytes are
     // exactly the Intel program the replacement was proven byte-identical against (SHA-256 and size);
     // any other provider build or program keeps Intel's bytes.
@@ -41,16 +54,14 @@ class ShaderPort {
         const auto o=reinterpret_cast<uintptr_t>(output);
         const auto start=get<uintptr_t>(o),end=get<uintptr_t>(o+8);
         if (!start || end<start || end-start>1000000) throw std::runtime_error("shader_port_decoded_shape");
+        if (std::none_of(replacements.begin(),replacements.end(),[&](const auto& r) { return r.nativeBytes==end-start; })) return;
         std::vector<unsigned char> decoded(end-start);
-        if (!decoded.empty()) read(start,decoded.data(),decoded.size());
+        read(start,decoded.data(),decoded.size());
         const auto hash=xess_payload::Hash(decoded);
         for (const auto& r:replacements) {
             if (r.nativeBytes!=decoded.size() || r.nativeHash!=hash) continue;
-            resize(output,r.bytes.size());
-            const auto at=get<uintptr_t>(o),stop=get<uintptr_t>(o+8),cap=get<uintptr_t>(o+16);
-            if (!at || stop-at!=r.bytes.size() || cap<stop) throw std::runtime_error("shader_port_output_allocation");
-            memcpy(reinterpret_cast<void*>(at),r.bytes.data(),r.bytes.size());
-            logEvent("shader_replaced","\"key\":\""+key+"\",\"native_sha256\":\""+hash+"\",\"replacement\":\""+
+            replace(output,r.bytes);
+            xess_mod::WriteLog("shader_replaced","\"key\":\""+key+"\",\"native_sha256\":\""+hash+"\",\"replacement\":\""+
                 r.name+"\",\"bytes\":"+std::to_string(r.bytes.size()));
             return;
         }
@@ -65,19 +76,13 @@ class ShaderPort {
         if (found==self->programs.end()) {
             try { self->decode(store,keyObject,output); }
             catch(...) {
-                logEvent("shader_decode_failure","\"key\":\""+key+"\"");
+                xess_mod::WriteLog("shader_decode_failure","\"key\":\""+key+"\"");
                 throw;
             }
             self->native(key,output);
             return;
         }
-        const auto& bytes=found->second;
-        self->resize(output,bytes.size());
-        auto start=get<uintptr_t>(reinterpret_cast<uintptr_t>(output));
-        auto end=get<uintptr_t>(reinterpret_cast<uintptr_t>(output)+8);
-        auto cap=get<uintptr_t>(reinterpret_cast<uintptr_t>(output)+16);
-        if (!start || end-start!=bytes.size() || cap<end) throw std::runtime_error("shader_port_output_allocation");
-        memcpy(reinterpret_cast<void*>(start),bytes.data(),bytes.size());
+        self->replace(output,found->second);
     }
     void change(LONG from,LONG to) {
         DWORD old{},unused{};
@@ -93,7 +98,7 @@ class ShaderPort {
 public:
     explicit ShaderPort(HMODULE module,HMODULE payload) {
         const auto& layout=xess_layout::Get(module);
-        base=reinterpret_cast<uintptr_t>(module); site=reinterpret_cast<unsigned char*>(base+layout.Rva(0x1ad217));
+        const auto base=reinterpret_cast<uintptr_t>(module); site=reinterpret_cast<unsigned char*>(base+layout.Rva(0x1ad217));
         MEMORY_BASIC_INFORMATION m{};
         original=get<LONG>(reinterpret_cast<uintptr_t>(site+1));
         const unsigned char decodeExpected[]{0x48,0x89,0x5c,0x24,0x20,0x55,0x56,0x57,0x48,0x81,0xec,0xb0,0,0,0};
@@ -134,16 +139,14 @@ public:
         }
         const auto distance=reinterpret_cast<intptr_t>(relay)-reinterpret_cast<intptr_t>(site+5);
         if (distance<INT32_MIN || distance>INT32_MAX) {VirtualFree(relay,0,MEM_RELEASE);relay=nullptr;throw std::runtime_error("shader_port_relay_range");}
-        replacement=LONG(distance); instance=this; change(original,replacement); active=true;
-        logEvent("shader_port_applied","\"programs\":"+std::to_string(programs.size())+",\"replacements\":"+
+        replacement=LONG(distance); instance=this; change(original,replacement);
+        xess_mod::WriteLog("shader_port_applied","\"programs\":"+std::to_string(programs.size())+",\"replacements\":"+
             std::to_string(replacements.size()));
     }
     ~ShaderPort() {
-        if (active) {
-            if(callers.load()!=0) TerminateProcess(GetCurrentProcess(),102);
-            change(replacement,original); instance=nullptr;
-            if(!VirtualFree(relay,0,MEM_RELEASE)) TerminateProcess(GetCurrentProcess(),103);
-            logEvent("shader_port_restored");
-        }
+        if(callers.load()!=0) TerminateProcess(GetCurrentProcess(),102);
+        change(replacement,original); instance=nullptr;
+        if(!VirtualFree(relay,0,MEM_RELEASE)) TerminateProcess(GetCurrentProcess(),103);
+        xess_mod::WriteLog("shader_port_restored", {});
     }
 };

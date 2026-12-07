@@ -16,10 +16,9 @@
 // state is complete on the recording thread and every handle resolves; anything else keeps the
 // Dispatch, which runs the DXIL port as before.
 //
-// Only the provider's own command lists are hooked: the lists its image creates (the device's
-// CreateCommandList/CreateCommandList1) get their first Reset there and the hooks go into the table
-// each list then keeps. Agility SDK runtimes give every list its own table on that Reset; the
-// runtime's shared tables, copied into every game list's, are not written.
+// Provider-created lists are hooked at creation. Adopt also hooks the caller's already-recording
+// list before Execute, including the known device wrapper's shared table. Agility SDK runtimes
+// give fast-path lists their own table on Reset; their unclassified image tables are not written.
 #include <Windows.h>
 #include <d3d12.h>
 #include <cstdint>
@@ -38,25 +37,22 @@ enum class State : uint32_t { NotAttempted = 0, Active = 1, Unavailable = 2 };
 // fatbin: the kernels (embedded RCDATA, verified by the caller). Idempotent on the same device;
 // a later different device is refused (its contexts keep the DXIL port). A device another module
 // wraps (ReShade, Streamline, Special K) is resolved to the runtime's device under it; the route then
-// works on that device's own lists and tables, which the wrapper forwards the provider's calls to, and
-// never writes the wrapper's. A wrapper it cannot see through is refused ("wrapped_device").
+// works on that device's own lists and device tables. Adopt can also hook the caller's known wrapper
+// list table, and unwraps its heap and list before calling NvAPI. An unresolved device wrapper is
+// refused ("wrapped_device"); unresolved heap/list wrappers retain DXIL/DP4A.
 bool Install(ID3D12Device* device, HMODULE providerModule, std::span<const unsigned char> fatbin,
     std::string& reason) noexcept;
 
-struct ListState
-{
-    uint8_t layer{};
-    ID3D12DescriptorHeap* heap{};
-    D3D12_GPU_DESCRIPTOR_HANDLE tables[2]{};
-    uint32_t tableMask{};
-    uint32_t constants[12]{};
-    uint32_t constantMask{};
-};
+// Before each XeFG Execute: its caller may supply a list created before Install. Does not Reset
+// the recording list. Refusal leaves its original Dispatch (DXIL/DP4A) available.
+void Adopt(ID3D12GraphicsCommandList* list) noexcept;
 
 struct Counters
 {
     uint32_t layers{};        // recognized pipeline states
     uint64_t launches{}, fallbacks{};
+    uint64_t binds{}, dispatches{};  // recognized convolution bindings and intercepted dispatches
+    uint64_t executeLists{}, listRefusals{}; // newly adopted Execute tables and refused attempts
 };
 
 struct Status
@@ -69,7 +65,5 @@ struct Status
 Status Snapshot() noexcept;
 // Keep the previous counters when the route lock is busy.
 void RefreshCounters(Counters& out) noexcept;
-// The architecture gate (tests): compute capability major.minor of the adapter and its CUDA device name.
-bool SupportedArchitecture(int major, int minor, const std::string& name) noexcept;
 
 }

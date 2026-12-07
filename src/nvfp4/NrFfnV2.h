@@ -49,20 +49,15 @@ void ReleaseDevice(ID3D12Device* device);
 void EndEvaluation(ID3D12GraphicsCommandList* commands) noexcept;
 std::string Status();
 void SetLog(void (*log)(const char* line));   // where status changes are reported; standard error by default
-bool Failed();                              // a pair failed half-way since the last Enable(); see above
 // For a layer above this one that leaves launches of the runtime out (the blocks a pass-in-one model does without), so
 // that this layer still knows where it is in the model. RuntimeLaunches: the number of launches the runtime has made in
 // this evaluation, the one passed down next included (the model is recognised by that number at the transformer's
 // first expand). SkipPair: the runtime's next feed-forward pair was left out; the pair after it is the next block's.
 void RuntimeLaunches(ID3D12GraphicsCommandList* commands, unsigned launches);
-// The numbered set of the evaluations recorded from now on (a pass-in-one model: 2..7): its own pairs, when the asset
-// folder has modelA/ffn_v2_set<n>.bin (the layout of ffn_v2.bin). kDefaultSet selects the trained records.
-// A missing requested set is refused before the pair's first kernel.
-constexpr unsigned kDefaultSet = ~0u;
-void UseSet(unsigned set);
-// Are this set's weight files all there? Reports the missing file relative to the asset directory.
-bool SetComplete(unsigned set, std::string* missing);
-struct Work { unsigned long long pairs, faults; };
+// Select between evaluations: 1 = trained records, 2..13 = modelA/ffn_v2_set<n>.bin.
+// Failure leaves the previous selection intact and reports the missing asset.
+bool SelectSet(unsigned set, std::string& missing);
+struct Work { unsigned long long pairs, faults; bool failed; };
 Work CompletedWork();  // pairs replaced and pairs left to the runtime or run with another set's weights
 void SkipPair(ID3D12GraphicsCommandList* commands);
 }

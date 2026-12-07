@@ -845,7 +845,7 @@ VkNrPipeline::AfterNr VkNrPipeline::RecordAfterNr(VkCommandBuffer buffer, uint32
           .rate = look::StabilizeRate(config_.frame_seconds, config_.look.stabilize_ms),
           .motion_mode = (config_.look.stabilize == look::StabilizeMode::MOTION),
           .reset = (reset || !set_->look.history_valid),
-          .motion = motion, .packed_history = true,
+          .motion = motion,
       };
       color_.RecordStabilize(buffer, slot, stabilize);
       color_.ComputeBarrier(buffer);
@@ -871,7 +871,7 @@ VkNrPipeline::AfterNr VkNrPipeline::RecordAfterNr(VkCommandBuffer buffer, uint32
                         .atlas = atlas,
                         .bands = bands,
                         .settings = config_.look.shape,
-                        .sdr = color::IsSdr(encode.encoding), .packed_history = true});
+                        .sdr = color::IsSdr(encode.encoding)});
     // C is the shape's storage output and what follows samples it: the change stabiliser, or the decode when it is off.
     color_.ComputeBarrier(buffer);
   }

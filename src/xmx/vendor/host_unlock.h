@@ -1,9 +1,6 @@
 #pragma once
 #include <Windows.h>
-#include "runtime_layout.h"
 #include <cstdint>
-#include <string>
-#include <vector>
 
 namespace xess_host_unlock
 {
@@ -24,23 +21,8 @@ namespace xess_host_unlock
 // XeLL 1.2.x (SDK 2.1.0/2.1.1, what OptiScaler master pairs its XeFG with when the game
 // ships one) has no count gate. Its layout family witnesses the whole setter and binds only its entry
 // (0xD1B0); the ll site is left out, that module is not written, and the setter must still match.
-inline constexpr uint32_t kLlGate = 0xD1C9;
-inline constexpr uint32_t kLlUngatedSetter = 0xD1B0;
-struct Site
-{
-    const char* name;
-    bool fg;
-    uint32_t rva;
-    std::vector<uint8_t> before, after;
-};
-class Unlock
-{
-public:
-    // All sites or none; throws std::runtime_error with the failing site and reason.
-    Unlock(HMODULE fg, HMODULE ll, uint8_t generated);
-    ~Unlock() = default; // production keeps it for the process lifetime (contexts may use it)
-    Unlock(const Unlock&) = delete;
-    Unlock& operator=(const Unlock&) = delete;
-};
+// All sites or none; throws std::runtime_error with the failing site and reason.
+// Successful patches last for the process lifetime; there is no owning object to retain.
+void Apply(HMODULE fg, HMODULE ll, uint8_t generated);
 
 }

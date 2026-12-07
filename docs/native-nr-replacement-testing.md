@@ -12,7 +12,8 @@ parameter mode, preserving the game's feature lifetime and handle.
 
 ## After / Replace
 
-Both modes read only Color, Depth and Motion from the native evaluate.
+Both modes read Color, Depth and Motion from the native evaluate, together with
+DepthInverted to interpret the captured depth.
 After runs on the tracked D3D12 list after a successful original call, reading
 Color rather than choosing Output as its source. Replace records before the
 original and skips it only if Uplift successfully writes Output. Failed,
@@ -46,9 +47,10 @@ return. Only mip 0 is transitioned; other mip states are preserved.
 All processing settings come from Uplift: model, controls, pass count, encoding,
 exposure policy, diffuse white, transfer, motion scale, depth direction,
 resolution, FOV and history. AUTO encoding follows Uplift's output colour-space
-policy. GAME depth direction has no native flag to follow, so defaults to
-non-inverted; select the explicit Uplift override if necessary. Native create
-flags, exposure texture/scales, jitter, reset, control mask, backbuffer, UI,
+policy. GAME depth direction follows the same native evaluate's
+`DLSSNR.DepthInverted` flag (signed or unsigned integer), defaulting to
+non-inverted when absent. An explicit Uplift depth-direction setting overrides
+that flag. Native create flags, exposure texture/scales, jitter, reset, control mask, backbuffer, UI,
 alpha and UI-correction flags are neither read nor forwarded. History resets
 are owned by Uplift (mode/feature/layout changes and skipped work).
 
@@ -77,7 +79,8 @@ parameter mode leaves the game's mask mode unchanged.
 Build and run uplift_native_nr_regression and uplift_hud_present_regression
 from build/release in a Visual Studio x64 developer shell. Native tests cover:
 mode/config round-trips, invalid-value handling and resets, a strict native
-parameter-read allowlist, Uplift-owned processing settings, real wrapper
+parameter-read allowlist, native depth-direction capture and explicit overrides
+through both After/Replace chains, Uplift-owned processing settings, real wrapper
 six-key restoration, replacement dispatch,
 fallback and duplicate prevention, history, auxiliary views, separate/aliased
 Color/Output, atlas pixels, source states, RGBA32F and a depth/motion FOV pixel

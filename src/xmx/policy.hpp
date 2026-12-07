@@ -2,7 +2,7 @@
 #pragma once
 // The XMX generator's decisions, kept free of Direct3D objects so they can be checked without a
 // game or libxess_fg.dll (src/xmx/generator.hpp needs both). Ported from MFGAdaUnlock-RenoDx
-// 1.8.1's xmx_policy.hpp; the checks live in tests/xmx_layout_test.cpp.
+// 1.8.1's xmx_policy.hpp; the checks live in tools/native_nr_regression.cpp.
 #include <dxgiformat.h>
 #include <algorithm>
 #include <cstdint>
@@ -19,7 +19,7 @@ constexpr uint32_t kMaxContexts = 16;
 // A longer gap between real frames is a pause, not a pair to interpolate.
 constexpr uint64_t kStalePairMs = 500;
 
-// Keeps resources alive until the commands that used them have finished.
+// Defer resource release by kRetireAfterPairs; completion is estimated by age, not a queue fence.
 template <class T>
 class RetireQueue {
   struct Entry { T item; uint64_t due; };
@@ -117,7 +117,7 @@ constexpr Area InputArea(uint32_t textureWidth, uint32_t textureHeight, Area dec
   return fits ? declared : Area{0, 0, textureWidth, textureHeight};
 }
 // XeFG answers -4 when depth and motion differ in size (Phantom Blade Zero: 1488x836 against 1485x836), so
-// both describe the area they share. Inputs that already agree are left alone by the caller.
+// both describe the area they share, preserving their independent atlas origins.
 constexpr std::pair<Area, Area> SharedArea(Area depth, Area motion) {
   const uint32_t width = depth.width < motion.width ? depth.width : motion.width;
   const uint32_t height = depth.height < motion.height ? depth.height : motion.height;
@@ -138,6 +138,7 @@ enum class Idle : int {
   NoPair,
   GameReset,
   HudlessChanged,
+  InputChanged,
   ExecuteError,
   NoOutput,
   CopyMismatch,
@@ -149,6 +150,7 @@ constexpr const char* IdleText(Idle idle) {
     case Idle::NoPair: return "waiting for two real frames in a row";
     case Idle::GameReset: return "the game reset its history";
     case Idle::HudlessChanged: return "the game's HUD-less input came and went";
+    case Idle::InputChanged: return "the game's depth or motion input area changed";
     case Idle::ExecuteError: return "XeFG returned an error";
     case Idle::NoOutput: return "XeFG produced no frame";
     case Idle::CopyMismatch: return "the game's textures do not match in size or format";

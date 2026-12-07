@@ -28,7 +28,6 @@
 #include "xmx/model.hpp"
 #include "xmx/policy.hpp"
 #include "xmx/vendor/cuda/cuda_route.h"
-#include "xmx/vendor/runtime_layout.h"
 #include "embedded_xefg_cuda.generated.h"
 
 namespace uplift::xmx::generator {
@@ -89,12 +88,13 @@ static_assert(offsetof(ExecuteParams, firstFrame) == 0x258 && sizeof(ExecutePara
 // One constant for the ceiling: the generator's arrays are sized by it and the model publishes it,
 // so the two can never disagree. See xmx/model.hpp.
 constexpr uint32_t kMaxFrames = model::kGeneratedFrames;
-// GPU timing of one pair: two timestamps, recorded around the pair's copies and Execute calls and read
-// back once the commands are certainly done. EvaluateFeature has no queue to wait on, so age stands in
+// GPU timing of one pair: two timestamps around the copies and Execute calls, read after several pairs.
+// EvaluateFeature has no queue to wait on, so age stands in
 // for a fence here exactly as it does for the retire queue; the margin is the difference between the
 // oldest slot read and the slot being rewritten.
 constexpr uint32_t kStampSlots = 16;
 constexpr uint64_t kStampAgePairs = 12;
+constexpr uint64_t kStampPeriodPairs = 16;  // sample diagnostics instead of resolving every pair
 constexpr uint64_t kStampMaxUs = 100000;  // longer is a pause, or a slot read while it was being written
 
 struct Copies {
@@ -151,6 +151,7 @@ struct State {
   uint64_t stampFrequency{};
   uint32_t stampSlot{};
   uint32_t stampCurrent{};  // the slot this pair writes
+  uint64_t stampPendingPair{};
   uint64_t stampPair[kStampSlots]{};
   bool stampReady{};
   bool stampFailed{};
@@ -213,6 +214,8 @@ inline uint64_t Microseconds() {
                                    .count());
 }
 inline std::atomic<uint64_t> g_rates_tick{0};
+// Session total for the CUDA diagnostic; ReportRates resets Stats::executes every interval.
+inline std::atomic<uint64_t> g_total_executes{0};
 // The multiplier the game asks for, for the rates line: it is the game's setting, and a mode that
 // serves fewer frames than it is asked for has to say so beside what it did deliver.
 inline std::atomic<uint32_t> g_requested{0};
@@ -282,7 +285,7 @@ inline void ReportRates() {
           std::to_string(static_cast<int>(state.format)) + " model frames " + std::to_string(state.maxFrames) +
           " asked for " + std::to_string(g_requested.load(std::memory_order_relaxed));
   constexpr const char* kIdleNames[] = {"", "missing-inputs", "no-pair", "reset", "hudless-changed",
-                                        "execute-error", "no-output", "copy-mismatch"};
+                                        "input-changed", "execute-error", "no-output", "copy-mismatch"};
   static_assert(sizeof(kIdleNames) / sizeof(kIdleNames[0]) == static_cast<size_t>(policy::Idle::Count),
                 "one name per idle reason");
   for (size_t i = 1; i < sizeof(kIdleNames) / sizeof(kIdleNames[0]); ++i) {
@@ -405,6 +408,8 @@ inline bool LoadRuntime(ID3D12Device* device) {
   // Its own diagnostics go through SetLog; without it every cuda_* line the route emits is lost,
   // and "active" would be the only thing this build ever says about the tensor cores.
   xefg_cuda::SetLog([](const char* stage, const std::string& fields) noexcept { xess_mod::WriteLog(stage, fields); });
+  Log(std::string("XeMFG payload ") + xefg_cuda::embedded::releaseTag + "; CUDA fatbin SHA-256 " +
+      xefg_cuda::embedded::fatbin.hash);
   if (xefg_cuda::Install(device, fg, xess_payload::Read(xess_mod::Self(), xefg_cuda::embedded::fatbin), error)) {
     const auto route = xefg_cuda::Snapshot();
     Log("tensor-core route active, compute capability " + std::to_string(route.major) + "." + std::to_string(route.minor) +
@@ -449,17 +454,6 @@ inline ComPtr<ID3D12Resource> Texture(ID3D12Device* device, D3D12_RESOURCE_DESC 
     return nullptr;
   return resource;
 }
-inline void Barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, D3D12_RESOURCE_STATES from,
-                    D3D12_RESOURCE_STATES to) {
-  if (from == to) return;
-  D3D12_RESOURCE_BARRIER barrier{};
-  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-  barrier.Transition.pResource = resource;
-  barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-  barrier.Transition.StateBefore = from;
-  barrier.Transition.StateAfter = to;
-  list->ResourceBarrier(1, &barrier);
-}
 // 1.8.3 (upstream 9f0a24e, the compute-list half): a compute list cannot name a graphics state, so a
 // source in one is copied from the non-pixel state instead. Upstream also reads the state the game
 // tagged the resource with for direct lists; Uplift does not hook slSetTag and has no such table, so
@@ -469,27 +463,33 @@ inline D3D12_RESOURCE_STATES EffectiveSourceState(ID3D12GraphicsCommandList* lis
   if ((declared & kGraphicsOnlyStates) == 0) return declared;
   return D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 }
-// Copies between resources left in their original states. A mismatch would be undefined on the GPU:
-// the target keeps what it had, and the log says why.
-inline void Copy(ID3D12GraphicsCommandList* list, ID3D12Resource* target, D3D12_RESOURCE_STATES targetState,
-                 ID3D12Resource* source, D3D12_RESOURCE_STATES sourceState) {
-  const auto to = target->GetDesc(), from = source->GetDesc();
-  if (!policy::CanCopy(to.Width, to.Height, to.Format, from.Width, from.Height, from.Format)) {
-    NoteIdle(policy::Idle::CopyMismatch);
+inline bool CopyCompatible(const D3D12_RESOURCE_DESC& to, const D3D12_RESOURCE_DESC& from) {
+  return to.Dimension == from.Dimension && to.DepthOrArraySize == from.DepthOrArraySize &&
+         to.MipLevels == from.MipLevels && to.SampleDesc.Count == from.SampleDesc.Count &&
+         to.SampleDesc.Quality == from.SampleDesc.Quality &&
+         policy::CanCopy(to.Width, to.Height, to.Format, from.Width, from.Height, from.Format);
+}
+// Preserve atlas coordinates. Depth-stencil and multisampled textures require whole-subresource copies.
+inline policy::Area CopyArea(const D3D12_RESOURCE_DESC& desc, policy::Area area) {
+  if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.MipLevels != 1 ||
+      desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1 ||
+      (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) return {};
+  const auto valid = policy::InputArea(static_cast<uint32_t>(desc.Width), desc.Height, area);
+  return valid.width == desc.Width && valid.height == desc.Height ? policy::Area{} : valid;
+}
+inline void RecordCopy(ID3D12GraphicsCommandList* list, ID3D12Resource* target, ID3D12Resource* source,
+                       policy::Area area) {
+  if (area.width == 0) {
+    list->CopyResource(target, source);
     return;
   }
-  Barrier(list, target, targetState, D3D12_RESOURCE_STATE_COPY_DEST);
-  Barrier(list, source, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-  list->CopyResource(target, source);
-  Barrier(list, source, D3D12_RESOURCE_STATE_COPY_SOURCE, sourceState);
-  Barrier(list, target, D3D12_RESOURCE_STATE_COPY_DEST, targetState);
+  const D3D12_TEXTURE_COPY_LOCATION to{target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+  const D3D12_TEXTURE_COPY_LOCATION from{source, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+  const D3D12_BOX box{area.x, area.y, 0, area.x + area.width, area.y + area.height, 1};
+  list->CopyTextureRegion(&to, area.x, area.y, 0, &from, &box);
 }
-// The frame's copies as one batch. One at a time, every copy costs four ResourceBarrier calls, each
-// with its own validation and submission overhead, and the backbuffer is both the real frame's source
-// and the HUD-less capture's, so a frame of six copies used to fall back to that path. Every transition
-// is known before the first copy is recorded, so a frame goes out as two barrier calls around the
-// copies: one per destination, one per distinct source. A shape this cannot express -- a resource
-// written twice, or a resource needed in two states -- keeps the one-at-a-time path.
+// Two barrier calls per independent batch. Dependencies flush earlier copies before recording a
+// subsequent read/write; shared sources need only one transition. No per-evaluate allocation.
 class CopyBatch {
  public:
   explicit CopyBatch(ID3D12GraphicsCommandList* list) : list_(list) {}
@@ -499,25 +499,22 @@ class CopyBatch {
 
   ID3D12GraphicsCommandList* List() const { return list_; }
 
-  void Add(ID3D12Resource* target, D3D12_RESOURCE_STATES targetState, ID3D12Resource* source,
-           D3D12_RESOURCE_STATES sourceState) {
-    if (target == nullptr || source == nullptr) return;
-    const auto* existing = FindSource(source);
-    // A resource cannot be two destinations (two writes to one texture would race), and it cannot be
-    // both a destination and a source here (one resource cannot sit in two barrier states). A source
-    // shared by two copies is fine: the real frame's copy and the HUD-less capture both read the
-    // backbuffer, which is what kept every pair on the one-at-a-time path. A pair CopyResource cannot
-    // express, one past the fixed storage, or a second copy that disagrees about the source's state
-    // falls back to that path, which is correct either way and makes the same check the batch makes.
-    if (count_ >= kMaxBatch || !SameShape(target, source) || IsTarget(target) || FindSource(target) ||
-        IsTarget(source) || (existing && existing->state != sourceState)) {
-      Copy(list_, target, targetState, source, sourceState);
-      return;
+  bool Add(ID3D12Resource* target, D3D12_RESOURCE_STATES targetState, ID3D12Resource* source,
+           D3D12_RESOURCE_STATES sourceState, policy::Area area = {}) {
+    if (target == nullptr || source == nullptr) return false;
+    if (target == source) return true;
+    const auto to = target->GetDesc(), from = source->GetDesc();
+    if (!CopyCompatible(to, from)) {
+      NoteIdle(policy::Idle::CopyMismatch);
+      return false;
     }
-    targets_[count_] = {target, targetState};
-    sources_[count_] = {source, sourceState};
-    copies_[count_] = {target, source};
-    ++count_;
+    const auto* existing = FindSource(source);
+    if (count_ >= kMaxBatch || IsTarget(target) || FindSource(target) ||
+        IsTarget(source) || (existing && existing->state != sourceState)) {
+      Flush();
+    }
+    copies_[count_++] = {{target, targetState}, {source, sourceState}, CopyArea(from, area)};
+    return true;
   }
 
   void Flush() {
@@ -533,68 +530,43 @@ class CopyBatch {
       barrier.Transition.StateBefore = from;
       barrier.Transition.StateAfter = to;
     };
-    // A source more than once in the batch is transitioned once: the second copy reads the same
-    // state, and a second transition of a resource already in it would be a barrier with equal
-    // before and after states, which the driver rejects.
-    const auto first = [this](size_t i) {
-      for (size_t j = 0; j < i; ++j)
-        if (sources_[j].resource == sources_[i].resource) return false;
-      return true;
-    };
-    for (size_t i = 0; i < count_; ++i) push(targets_[i].resource, targets_[i].state, D3D12_RESOURCE_STATE_COPY_DEST);
+    for (size_t i = 0; i < count_; ++i) {
+      const auto& copy = copies_[i];
+      push(copy.target.resource, copy.target.state, D3D12_RESOURCE_STATE_COPY_DEST);
+      // Only the first copy sharing this source transitions it.
+      if (FindSource(copy.source.resource) == &copy.source)
+        push(copy.source.resource, copy.source.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    }
+    if (count) list_->ResourceBarrier(count, barriers);
     for (size_t i = 0; i < count_; ++i)
-      if (first(i)) push(sources_[i].resource, sources_[i].state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    list_->ResourceBarrier(count, barriers);
-    for (size_t i = 0; i < count_; ++i) list_->CopyResource(copies_[i].target, copies_[i].source);
-    count = 0;
-    for (size_t i = 0; i < count_; ++i)
-      if (first(i)) push(sources_[i].resource, D3D12_RESOURCE_STATE_COPY_SOURCE, sources_[i].state);
-    for (size_t i = 0; i < count_; ++i) push(targets_[i].resource, D3D12_RESOURCE_STATE_COPY_DEST, targets_[i].state);
-    list_->ResourceBarrier(count, barriers);
+      RecordCopy(list_, copies_[i].target.resource, copies_[i].source.resource, copies_[i].area);
+    for (UINT i = 0; i < count; ++i)
+      std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
+    if (count) list_->ResourceBarrier(count, barriers);
     count_ = 0;
   }
 
  private:
   static constexpr size_t kMaxBatch = 8;
   struct Entry { ID3D12Resource* resource; D3D12_RESOURCE_STATES state; };
-  struct Pair { ID3D12Resource* target; ID3D12Resource* source; };
-  static bool SameShape(ID3D12Resource* target, ID3D12Resource* source) {
-    const auto to = target->GetDesc(), from = source->GetDesc();
-    return policy::CanCopy(to.Width, to.Height, to.Format, from.Width, from.Height, from.Format);
-  }
+  struct Job { Entry target, source; policy::Area area; };
   // True when the resource is already a destination of this batch.
   bool IsTarget(ID3D12Resource* resource) const {
     for (size_t i = 0; i < count_; ++i) {
-      if (targets_[i].resource == resource) return true;
+      if (copies_[i].target.resource == resource) return true;
     }
     return false;
   }
   const Entry* FindSource(ID3D12Resource* resource) const {
     for (size_t i = 0; i < count_; ++i) {
-      if (sources_[i].resource == resource) return &sources_[i];
+      if (copies_[i].source.resource == resource) return &copies_[i].source;
     }
     return nullptr;
   }
   ID3D12GraphicsCommandList* list_;
-  // Fixed storage, not three vectors: this object is built once per evaluate, and a heap allocation
-  // per copy costs more than the barriers it batches.
-  std::array<Entry, kMaxBatch> targets_{}, sources_{};
-  std::array<Pair, kMaxBatch> copies_{};
+  std::array<Job, kMaxBatch> copies_{};
   size_t count_{};
 };
-// The one rule an output resource must satisfy before XeFG may dispatch into it: this module created
-// it, it started life in UNORDERED_ACCESS, and it carries the UAV flag. Nothing that DLSS-G hands over
-// can qualify -- its current state is not knowable from here, and a barrier written on a guess is a
-// device removal. That is why the frames are generated into textures of ours and copied back, and why
-// writing straight into the game's buffer was removed rather than fixed.
-constexpr bool XefgOutputEligible(D3D12_RESOURCE_STATES created_state, D3D12_RESOURCE_FLAGS flags) {
-  return created_state == kOutputState && (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
-}
-// Every output texture is created exactly this way; changing either argument breaks the build rather
-// than producing frames the GPU cannot see.
-static_assert(XefgOutputEligible(kOutputState, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
-              "an output texture must start in UNORDERED_ACCESS and carry the UAV flag");
-
 inline ID3D12Resource* Resource(const NVSDK_NGX_Parameter* params, const char* name) {
   ID3D12Resource* value = nullptr;
   return params->Get(name, &value) == NVSDK_NGX_Result_Success ? value : nullptr;
@@ -608,7 +580,7 @@ inline T Value(const NVSDK_NGX_Parameter* params, const char* name, T fallback) 
 // resolution, a DLSS mode change), so it is retired, not released. The copy is recorded into
 // `batch`, which the caller flushes once for the frame.
 inline bool Capture(ID3D12Device* device, CopyBatch& batch, ComPtr<ID3D12Resource>& copy, ID3D12Resource* source,
-                    D3D12_RESOURCE_STATES sourceState) {
+                    D3D12_RESOURCE_STATES sourceState, policy::Area area = {}) {
   auto& state = Get();
   if (source == nullptr) {
     if (copy) state.retired.Push(std::move(copy), state.pairs);
@@ -625,8 +597,7 @@ inline bool Capture(ID3D12Device* device, CopyBatch& batch, ComPtr<ID3D12Resourc
   }
   if (!copy) copy = Texture(device, shape, kXefgInputState, D3D12_RESOURCE_FLAG_NONE);
   if (!copy) return false;
-  batch.Add(copy.Get(), kXefgInputState, source, EffectiveSourceState(batch.List(), sourceState));
-  return true;
+  return batch.Add(copy.Get(), kXefgInputState, source, EffectiveSourceState(batch.List(), sourceState), area);
 }
 inline Input Describe(ID3D12Resource* copy) {
   Input input{};
@@ -662,13 +633,19 @@ inline void Assign(Input& input, const policy::Area& area) {
   input.width = area.width;
   input.height = area.height;
 }
+inline bool SameInputLayout(const FrameData& previous, const FrameData& next) {
+  const auto same = [](const Input& a, const Input& b) {
+    return a.baseX == b.baseX && a.baseY == b.baseY && a.width == b.width && a.height == b.height &&
+           a.resource->GetDesc().Format == b.resource->GetDesc().Format;
+  };
+  return same(previous.depth, next.depth) && same(previous.motion, next.motion);
+}
 // XeFG takes depth only if it is the motion vectors' own size (developer guide, Inputs: "Buffer size must be the
 // same as the motion vectors buffer"), and it compares these fields rather than the textures, so both copies
 // keep the shape they were taken at and are handed the area they share. A size further than a percent from the
 // other is another picture, not a rounding -- this game's 0.67 setting hands over a 1368x1024 depth with
 // 1367x769 motion -- and is left for XeFG to refuse, unless the game declared the areas itself.
 inline void MatchDepthAndMotion(const NVSDK_NGX_Parameter* params, FrameData& data) {
-  if (data.depth.width == data.motion.width && data.depth.height == data.motion.height) return;
   const policy::Area depth = DeclaredArea(params, "DLSSG.Depth", data.depth);
   const policy::Area motion = DeclaredArea(params, "DLSSG.MVecs", data.motion);
   const bool declared = depth.width != data.depth.width || depth.height != data.depth.height ||
@@ -678,6 +655,8 @@ inline void MatchDepthAndMotion(const NVSDK_NGX_Parameter* params, FrameData& da
     return;
   }
   const auto [sharedDepth, sharedMotion] = policy::SharedArea(depth, motion);
+  if (sharedDepth == policy::Area{0, 0, data.depth.width, data.depth.height} &&
+      sharedMotion == policy::Area{0, 0, data.motion.width, data.motion.height}) return;
   static std::atomic<bool> logged{false};
   if (!logged.exchange(true)) {
     Log("depth " + std::to_string(data.depth.width) + "x" + std::to_string(data.depth.height) + " and motion " +
@@ -688,6 +667,54 @@ inline void MatchDepthAndMotion(const NVSDK_NGX_Parameter* params, FrameData& da
   }
   Assign(data.depth, sharedDepth);
   Assign(data.motion, sharedMotion);
+}
+inline bool CaptureInputs(ID3D12Device* device, CopyBatch& batch, Copies& next,
+                          const NVSDK_NGX_Parameter* params, ID3D12Resource* backbuffer,
+                          ID3D12Resource* depth, ID3D12Resource* motion, ID3D12Resource* hudless) {
+  auto& state = Get();
+  // A game that hands the same resource as both backbuffer and HUD-less input has no HUD-less input
+  // of its own: the backbuffer copy already is that input, and copying it again would be a second
+  // full-resolution copy of the same pixels. The copies alias one texture (refcounted), and the
+  // retire queue releases both references.
+  const bool sharedHudless = hudless != nullptr && hudless == backbuffer;
+  // A previously shared capture must become independent before either destination is written.
+  if (!sharedHudless && next.hudless && next.hudless.Get() == next.backbuffer.Get())
+    state.retired.Push(std::move(next.hudless), state.pairs);
+  auto& data = next.data;
+  data = {};
+  data.depth = Describe(depth);
+  data.motion = Describe(motion);
+  MatchDepthAndMotion(params, data);
+  const policy::Area depthArea{data.depth.baseX, data.depth.baseY, data.depth.width, data.depth.height};
+  const policy::Area motionArea{data.motion.baseX, data.motion.baseY, data.motion.width, data.motion.height};
+  if (!Capture(device, batch, next.backbuffer, backbuffer, kBackbufferState) ||
+      !Capture(device, batch, next.depth, depth, kInputState, depthArea) ||
+      !Capture(device, batch, next.motion, motion, kInputState, motionArea) ||
+      (!sharedHudless && !Capture(device, batch, next.hudless, hudless, kInputState))) {
+    return false;
+  }
+  if (sharedHudless) {
+    if (next.hudless && next.hudless.Get() != next.backbuffer.Get())
+      state.retired.Push(std::move(next.hudless), state.pairs);
+    next.hudless = next.backbuffer;
+  }
+  data.backbuffer = Describe(next.backbuffer.Get());
+  data.depth.resource = next.depth.Get();
+  data.motion.resource = next.motion.Get();
+  data.hudless = Describe(next.hudless.Get());
+  void* projection = nullptr;
+  if (params->Get("DLSSG.CameraViewToClip", &projection) == NVSDK_NGX_Result_Success && projection != nullptr)
+    std::memcpy(data.projection, projection, sizeof(data.projection));
+  data.resolution[0] = static_cast<float>(state.width);
+  data.resolution[1] = static_cast<float>(state.height);
+  data.jitter[0] = Value<float>(params, "DLSSG.JitterOffsetX", 0.f);
+  data.jitter[1] = Value<float>(params, "DLSSG.JitterOffsetY", 0.f);
+  data.motionScale[0] = Value<float>(params, "DLSSG.MvecScaleX", 1.f);
+  data.motionScale[1] = Value<float>(params, "DLSSG.MvecScaleY", 1.f);
+  const bool reset = Value<unsigned int>(params, "DLSSG.Reset", 0) != 0;
+  data.reset = reset ? 1 : 0;
+  next.valid = true;
+  return true;
 }
 inline std::string Shape(ID3D12Resource* resource) {
   if (resource == nullptr) return "none";
@@ -714,28 +741,12 @@ inline std::string Layout(const FrameData& data) {
          " backbuffer " + Shape(data.backbuffer.resource) + " depth " + InputShape(data.depth) + " motion " +
          InputShape(data.motion) + " hudless " + Shape(data.hudless.resource);
 }
-// A resource's shape as numbers: what changes when the game switches inputs, and what a rotation
-// among its own buffers does not. One GetDesc fills an entry, and the last eight are remembered by
-// pointer, so the per-evaluate check below compares numbers and a rotating swapchain costs no driver
-// call after the first frames.
-struct ShapeNumbers {
-  uint32_t width{};
-  uint32_t height{};
-  uint32_t format{};
-};
+// Compare shapes, not resource addresses: a driver can reuse a destroyed resource's address.
+using ShapeNumbers = std::array<uint32_t, 3>;
 inline ShapeNumbers ShapeOf(ID3D12Resource* resource) {
-  struct Entry {
-    const void* resource{};
-    ShapeNumbers shape{};
-  };
-  static Entry cache[8];
   if (resource == nullptr) return {};
-  Entry& entry = cache[(reinterpret_cast<uintptr_t>(resource) >> 4) & 7];
-  if (entry.resource == resource) return entry.shape;
   const auto desc = resource->GetDesc();
-  entry.resource = resource;
-  entry.shape = {static_cast<uint32_t>(desc.Width), desc.Height, static_cast<uint32_t>(desc.Format)};
-  return entry.shape;
+  return {static_cast<uint32_t>(desc.Width), desc.Height, static_cast<uint32_t>(desc.Format)};
 }
 // Every argument the mode hands XeFG, once per distinct combination. A refused mode has to say what it
 // was refused for, and the game's own input sizes are the only arguments that move with an upscaler
@@ -747,33 +758,22 @@ inline void NoteArguments(const NVSDK_NGX_Parameter* params, ID3D12Resource* bac
                           ID3D12Resource* motion, ID3D12Resource* hudless, ID3D12Resource* interpolated,
                           uint32_t requested, uint32_t frames) {
   auto& state = Get();
-  // Only a change in what the mode is handed is worth a line, and the check comes first as plain
-  // numbers: this runs once per evaluate -- six times per pair at 6x -- and building the line to
-  // compare it against the last one spent nine GetDesc calls and thirty string allocations on the
-  // render thread for every one of them, to be thrown away.
+  // Once per real-frame pair, compare numeric shapes and areas before formatting a diagnostic.
   struct Key {
     ShapeNumbers shapes[4];  // backbuffer, depth, motion, hudless
-    uint32_t areas[8];
+    policy::Area areas[2];
     uint32_t requested, frames, width, height, format, flags;
+    bool operator==(const Key&) const = default;
   };
-  Key key{};
-  const ShapeNumbers inputs[4] = {ShapeOf(backbuffer), ShapeOf(depth), ShapeOf(motion), ShapeOf(hudless)};
-  std::memcpy(key.shapes, inputs, sizeof(inputs));
   const policy::Area depthArea = RawArea(params, "DLSSG.Depth");
   const policy::Area motionArea = RawArea(params, "DLSSG.MVecs");
-  const uint32_t declared[8] = {depthArea.x, depthArea.y, depthArea.width, depthArea.height,
-                                motionArea.x, motionArea.y, motionArea.width, motionArea.height};
-  std::memcpy(key.areas, declared, sizeof(declared));
-  key.requested = requested;
-  key.frames = frames;
-  key.width = state.width;
-  key.height = state.height;
-  key.format = static_cast<uint32_t>(state.format);
-  key.flags = state.flags;
+  const Key key{{ShapeOf(backbuffer), ShapeOf(depth), ShapeOf(motion), ShapeOf(hudless)},
+                {depthArea, motionArea}, requested, frames, state.width, state.height,
+                static_cast<uint32_t>(state.format), state.flags};
   static Key lastKey{};
   static bool seen = false;
   static uint32_t emitted = 0, changed = 0;
-  if (seen && std::memcmp(&key, &lastKey, sizeof(Key)) == 0) return;
+  if (seen && key == lastKey) return;
   lastKey = key;
   seen = true;
   // A change on every evaluate is a rotation the shapes did not filter, not a diagnosis: the first
@@ -844,9 +844,8 @@ inline bool StampsReady(ID3D12Device* device) {
   state.stampReady = true;
   return true;
 }
-// Reads the slots whose commands are certainly done. A slot is written once per pair and there are
-// kStampSlots of them, so a slot older than kStampAgePairs cannot be in flight; a torn or nonsensical
-// pair (a pause, a debugging stop) is dropped rather than folded in.
+// Read aged slots without waiting. Age is a heuristic, not fence-verified completion; reject torn or
+// nonsensical pairs (a pause or debugging stop) rather than folding them into the rates.
 inline void ReadStamps() {
   auto& state = Get();
   if (!state.stampReady) return;
@@ -899,8 +898,10 @@ inline bool Prepare(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* 
   if (state.context != nullptr &&
       policy::Serves({state.device.Get(), state.width, state.height, static_cast<uint32_t>(state.format), state.flags,
                       state.maxFrames},
-                     wanted))
+                     wanted)) {
+    state.preparedList = list;
     return true;
+  }
   // A shape XeFG already refused is not retried every frame; one whose shape changed is.
   if (state.refused && wanted == state.refusedShape) return false;
   // XeFG's contexts are not destroyed (the function's contract is unverified), so a game that keeps
@@ -991,16 +992,18 @@ inline bool Prepare(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* 
     }
   }
   if (result != 0) {
+    // Init failed on this handle. The old shape still describes the previous context, so keeping
+    // a non-null handle would let the same-list fast path reuse this failed one after a resize back.
+    state.context = nullptr;
+    state.preparedList = nullptr;
     // Found out only here: the hook into NVIDIA's generation is gone long before this, so a game
     // whose output format XeFG cannot take has to be told what to change.
     Fail(output.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
              ? "XMX cannot use this game's scRGB HDR output (result " + std::to_string(result) + "); turn HDR off or use XeMFG"
              : "XeFG initialization returned " + std::to_string(result));
     state.maxFrames = 1;
-    if (!state.refused || !(wanted == state.refusedShape)) {
-      state.refusedShape = wanted;
-      state.refused = true;
-    }
+    state.refusedShape = wanted;
+    state.refused = true;
     return false;
   }
   if (state.refused) {
@@ -1039,7 +1042,8 @@ inline bool Generate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter*
   g_requested.store(requested, std::memory_order_relaxed);
   const auto frameCount = plan.count;
   const auto frameIndex = plan.index;
-  NoteArguments(params, backbuffer, depth, motion, hudless, interpolated, requested, frameCount);
+  if (requestedIndex == 1)
+    NoteArguments(params, backbuffer, depth, motion, hudless, interpolated, requested, frameCount);
   if (plan.limited && g_frames_limit.exchange(state.maxFrames) == 0)
     Log(std::to_string(requested) + " generated frames asked for, this model produces " + std::to_string(state.maxFrames));
   // One batch for every copy this evaluate makes. It is flushed before Execute, which reads these
@@ -1049,85 +1053,63 @@ inline bool Generate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter*
   // the four that follow (5x/6x) would copy the same backbuffer into it four more times. Copying it
   // on the pair's first evaluate only is what "the real frame is captured once per pair" already
   // means for the inputs below.
-  if (real != nullptr && frameIndex == 1) {
-    realWritten = true;
-    batch.Add(real, kOutputState, backbuffer, kBackbufferState);
+  if (real != nullptr && requestedIndex == 1) {
+    realWritten = batch.Add(real, kOutputState, backbuffer, kBackbufferState);
+    if (!realWritten) return false;
   }
   // Past the model's limit: the last generated frame again, no new work.
+  const auto finishStamps = [&] {
+    if (state.stampPendingPair != state.pairs || state.stampPendingPair == 0 || requestedIndex != requested) return;
+    batch.Flush();
+    list->EndQuery(state.stamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, state.stampCurrent * 2 + 1);
+    list->ResolveQueryData(state.stamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, state.stampCurrent * 2, 2,
+                           state.stampsReadback.Get(), state.stampCurrent * 2 * sizeof(uint64_t));
+    state.stampPair[state.stampCurrent] = state.pairs;
+    state.stampPendingPair = 0;
+  };
   if (plan.repeat) {
     Counters().repeated.fetch_add(1, std::memory_order_relaxed);
     ID3D12Resource* source =
         (state.lastGenerated && state.outputs[frameIndex - 1]) ? state.outputs[frameIndex - 1].Get() : backbuffer;
-    batch.Add(interpolated, kOutputState, source, source == backbuffer ? kBackbufferState : kOutputState);
-    return true;
+    const bool copied = batch.Add(interpolated, kOutputState, source, source == backbuffer ? kBackbufferState : kOutputState);
+    finishStamps();
+    return copied;
   }
   auto* device = state.device.Get();
-  // Set when this evaluate opened a timestamp slot for a pair; the stop is recorded at the end.
-  bool stamping = false;
   // The real frame is captured once per pair; each generated frame only reads it.
   if (requestedIndex == 1) {
-  state.retired.Collect(++state.pairs);
-  ReadStamps();
-  const auto now = GetTickCount64();
-  // How far apart the real frames are: this is the budget every generated frame of the pair has to fit
-  // in, and the one number that separates the settings that work from the ones that stutter.
-  if (state.lastCaptureMs != 0) {
-    auto& counters = Counters();
-    const auto gap = static_cast<uint32_t>(now - state.lastCaptureMs);
-    counters.pairs.fetch_add(1, std::memory_order_relaxed);
-    counters.gapTotalMs.fetch_add(gap, std::memory_order_relaxed);
-    RaisePeak(counters.gapMaxMs, gap);
-  }
-  // After a pause the two real frames show unrelated moments.
-  if (policy::PairIsStale(state.lastCaptureMs, now)) state.frames[state.current].valid = false;
-  state.lastCaptureMs = now;
-  state.current ^= 1;
-  auto& next = state.frames[state.current];
-  // The GPU half of the pair's cost starts here: this is the first thing the pair records, and the
-  // four input copies land in the list before Execute reads them.
-  stamping = StampsReady(device);
-  if (stamping) {
-    state.stampCurrent = state.stampSlot;
-    state.stampSlot = (state.stampSlot + 1) % kStampSlots;
-    list->EndQuery(state.stamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, state.stampCurrent * 2);
-  }
-  // A game that hands the same resource as both backbuffer and HUD-less input has no HUD-less input
-  // of its own: the backbuffer copy already is that input, and copying it again would be a second
-  // full-resolution copy of the same pixels. The copies alias one texture (refcounted), and the
-  // retire queue releases both references.
-  const bool sharedHudless = hudless != nullptr && hudless == backbuffer;
-  if (!Capture(device, batch, next.backbuffer, backbuffer, kBackbufferState) ||
-      !Capture(device, batch, next.depth, depth, kInputState) ||
-      !Capture(device, batch, next.motion, motion, kInputState) ||
-      (!sharedHudless && !Capture(device, batch, next.hudless, hudless, kInputState))) {
-    Fail("input copies");
-    state.failed = true;
-    return false;
-  }
-  if (sharedHudless) {
-    if (next.hudless && next.hudless.Get() != next.backbuffer.Get())
-      state.retired.Push(std::move(next.hudless), state.pairs);
-    next.hudless = next.backbuffer;
-  }
-  auto& data = next.data;
-  data = {};
-  data.backbuffer = Describe(next.backbuffer.Get());
-  data.depth = Describe(next.depth.Get());
-  data.motion = Describe(next.motion.Get());
-  MatchDepthAndMotion(params, data);
-  data.hudless = Describe(next.hudless.Get());
-  void* projection = nullptr;
-  if (params->Get("DLSSG.CameraViewToClip", &projection) == NVSDK_NGX_Result_Success && projection != nullptr)
-    std::memcpy(data.projection, projection, sizeof(data.projection));
-  data.resolution[0] = static_cast<float>(state.width);
-  data.resolution[1] = static_cast<float>(state.height);
-  data.jitter[0] = Value<float>(params, "DLSSG.JitterOffsetX", 0.f);
-  data.jitter[1] = Value<float>(params, "DLSSG.JitterOffsetY", 0.f);
-  data.motionScale[0] = Value<float>(params, "DLSSG.MvecScaleX", 1.f);
-  data.motionScale[1] = Value<float>(params, "DLSSG.MvecScaleY", 1.f);
-  const bool reset = Value<unsigned int>(params, "DLSSG.Reset", 0) != 0;
-  data.reset = reset ? 1 : 0;
-  next.valid = true;
+    state.retired.Collect(++state.pairs);
+    const bool sample = (state.pairs - 1) % kStampPeriodPairs == 0;
+    if (sample) ReadStamps();
+    const auto now = GetTickCount64();
+    // How far apart the real frames are: this is the budget every generated frame of the pair has to fit
+    // in, and the one number that separates the settings that work from the ones that stutter.
+    if (state.lastCaptureMs != 0) {
+      auto& counters = Counters();
+      const auto gap = static_cast<uint32_t>(now - state.lastCaptureMs);
+      counters.pairs.fetch_add(1, std::memory_order_relaxed);
+      counters.gapTotalMs.fetch_add(gap, std::memory_order_relaxed);
+      RaisePeak(counters.gapMaxMs, gap);
+    }
+    // After a pause the two real frames show unrelated moments.
+    if (policy::PairIsStale(state.lastCaptureMs, now)) state.frames[state.current].valid = false;
+    state.lastCaptureMs = now;
+    state.current ^= 1;
+    auto& next = state.frames[state.current];
+    // The GPU half of the pair's cost starts here: this is the first thing the pair records, and the
+    // four input copies land in the list before Execute reads them.
+    state.stampPendingPair = 0;
+    if (sample && StampsReady(device)) {
+      state.stampCurrent = state.stampSlot;
+      state.stampSlot = (state.stampSlot + 1) % kStampSlots;
+      list->EndQuery(state.stamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, state.stampCurrent * 2);
+      state.stampPendingPair = state.pairs;
+    }
+    if (!CaptureInputs(device, batch, next, params, backbuffer, depth, motion, hudless)) {
+      Fail("input copies");
+      state.failed = true;
+      return false;
+    }
   }
   auto& next = state.frames[state.current];
   auto& previous = state.frames[state.current ^ 1];
@@ -1142,6 +1124,7 @@ inline bool Generate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter*
   auto idle = policy::Idle::None;
   if (!previous.valid) idle = policy::Idle::NoPair;
   else if (next.data.reset != 0) idle = policy::Idle::GameReset;
+  else if (!SameInputLayout(previous.data, next.data)) idle = policy::Idle::InputChanged;
   else if ((next.hudless != nullptr) != (previous.hudless != nullptr)) idle = policy::Idle::HudlessChanged;
   else if (reuse) {
     // Already in outputs[frameIndex - 1]; counted like any other generated frame so that the rates
@@ -1154,15 +1137,8 @@ inline bool Generate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter*
     execute.previous = previous.data;
     execute.next = next.data;
     ID3D12Resource* outputs[kMaxFrames]{};
-    // Every slot is a texture of ours, created in UNORDERED_ACCESS: XeFG dispatches into it by UAV,
-    // and a buffer NGX owns cannot be given that state from here (its current state is not knowable,
-    // and a wrong barrier is a device removal). Writing straight into DLSS-G's own buffer was tried
-    // three times and reverted three times: once the frames arrived with the buffer in the wrong
-    // state; once, with the flag checked and no barrier at all, every frame generated while the
-    // picture still stuttered; and once with a UAV barrier behind the write, which read fine in one
-    // game and was not smooth in another. Handing XeFG that buffer is not where the smoothness is,
-    // whatever the panel and the counters say. The copy back below is the price of frames the GPU can
-    // actually see.
+    // Generate into owned UAV textures, then copy into the NGX outputs. Their state during XeFG
+    // Execute is not part of the caller contract, so directly substituting them is unsafe.
     for (uint32_t i = 0; i < frameCount; ++i) {
       if (!state.outputs[i])
         state.outputs[i] = Texture(device, state.outputDesc, kOutputState, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -1189,7 +1165,9 @@ inline bool Generate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter*
     batch.Flush();
 
     const auto executeStarted = Microseconds();
+    xefg_cuda::Adopt(list);
     const auto result = Guarded(reinterpret_cast<unsigned char*>(state.fg) + kExecuteRva, state.context, list, &execute);
+    g_total_executes.fetch_add(1, std::memory_order_relaxed);
     {
       auto& counters = Counters();
       counters.executes.fetch_add(1, std::memory_order_relaxed);
@@ -1236,17 +1214,9 @@ inline bool Generate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter*
   // batch's destructor flush them together as one barrier pair.
   const D3D12_RESOURCE_STATES sourceState = generated ? kOutputState : kBackbufferState;
   ID3D12Resource* const source = generated ? state.outputs[frameIndex - 1].Get() : backbuffer;
-  batch.Add(interpolated, kOutputState, source, sourceState);
-  if (stamping) {
-    // The stop is recorded after the last copy of the pair, so the sample is the pair's whole GPU
-    // work: the four input copies, Execute, and the copies back. It is read a dozen pairs later,
-    // when the frame that recorded it is long finished; the readback never waits on this frame.
-    batch.Flush();
-    list->EndQuery(state.stamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, state.stampCurrent * 2 + 1);
-    list->ResolveQueryData(state.stamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, state.stampCurrent * 2, 2,
-                           state.stampsReadback.Get(), state.stampCurrent * 2 * sizeof(uint64_t));
-    state.stampPair[state.stampCurrent] = state.pairs;
-  }
+  if (!batch.Add(interpolated, kOutputState, source, sourceState)) return false;
+  // Close on the last requested evaluate, including copies of every batched/repeated output.
+  finishStamps();
   return true;
 }
 // Repeats the real frame into every output NGX asked for: what a disabled mode and a failed
@@ -1255,13 +1225,14 @@ inline bool RepeatRealFrame(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Par
   auto* backbuffer = Resource(params, "DLSSG.Backbuffer");
   auto* interpolated = Resource(params, "DLSSG.OutputInterpolated");
   if (backbuffer == nullptr || interpolated == nullptr) return false;
+  CopyBatch batch(list);
   // A generation that failed after recording its real-frame copy already had that copy flushed by the
   // batch, so the same backbuffer is there: copying it again would write the same pixels twice.
   if (!realWritten) {
-    if (auto* real = Resource(params, "DLSSG.OutputReal")) Copy(list, real, kOutputState, backbuffer, kBackbufferState);
+    if (auto* real = Resource(params, "DLSSG.OutputReal"))
+      if (!batch.Add(real, kOutputState, backbuffer, kBackbufferState)) return false;
   }
-  Copy(list, interpolated, kOutputState, backbuffer, kBackbufferState);
-  return true;
+  return batch.Add(interpolated, kOutputState, backbuffer, kBackbufferState);
 }
 // A generation that fails repeats the real frame rather than handing the evaluate back: the frame
 // is already half-copied by then, so the core must not also write these buffers (hook.cpp's caller

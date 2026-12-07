@@ -40,7 +40,7 @@ GameFrame ReadGameFrame(const ngx_hooks::DlssFrame& frame, ID3D12Resource* resou
           .motion_scale_x = (native ? 1.f : frame.mv_scale_x) * config.motion_scale_x,
           .motion_scale_y = (native ? 1.f : frame.mv_scale_y) * config.motion_scale_y,
           .reset_hint = reset_hint,
-          .depth_inverted = (config.depth_inverted.value_or(!native && frame.snapshot.DepthInverted()) ? 1 : 0),
+          .depth_inverted = (config.depth_inverted.value_or(native ? frame.native_nr->depth_inverted : frame.snapshot.DepthInverted()) ? 1 : 0),
           .chained_history = config.chained_history,
       },
   };
