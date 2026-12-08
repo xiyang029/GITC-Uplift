@@ -127,6 +127,7 @@ Not taken from the v0.10.0 sweep: INT8 presets 25-28 (no weights shipped), the i
 The local build has since removed both custom FP8 models and their runtime layer. The three
 custom choices are NVFP4 Original (4), 2x (16), and 3x (15). The runtime's built-in Legacy (1)
 and Small FP8 (2) choices, and FP8 weight records used by NVFP4 sets, remain supported.
+(The custom FP8 models were restored on 2026-12-08; see the last section.)
 
 ## Sweep 2026-12-03: `cb6b6077` FP8 preparation and local validation simplification
 
@@ -154,3 +155,19 @@ counts), with byte-identical outputs, complete producer flags and intact guards.
 - FFN, Swin, Net and FP8 share upload allocation, mapping, submission and fence waiting. All six upload objects are retained before submission, without allocating during failure cleanup; successful completion releases them, and a submitted upload failure keeps them with the device. FP8 retains its COPY queue and COMMON state.
 - Removed unused runtime path/hash state and manifest hash-length checks. Legacy runtime annotations remain accepted; actual weight bounds, parameter layouts, launch sequences, model completeness and mixed-weight rejection remain checked.
 - Extended `uplift_nvfp4_failure_regression` with WARP uploads for the three NVFP4 loaders, trained-only and numbered weights, legacy metadata, corrupt offsets, missing blocks and mismatched set sizes. Existing FP8 preparation, retry and command-list failure checks remain. NVIDIA NR evaluation in a game still requires separate validation.
+
+## Model numbering, weight-set checks and FP8 restored, 2026-12-08
+
+Source: `wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass` at `v0.10.3.2` (`standalone/NrCapture/nvfp4`, `OptiScaler/dlssnr/NrNvfp4.*`).
+
+- Preset numbers follow upstream: 21/22 are the NVFP4 2x/3x models with their 4K weight sets (10/11, the only two `ffn_v2_set<n>.bin` the package ships). The legacy 15/16 numbers are gone: `Current()` no longer maps them, the UI sends 21/22, and a saved 15/16 is refused like 5..14 instead of being migrated. 17..20 still mean the two FP8 models with their v2 weights, as upstream keeps them. `WeightSet()`/`Fp8Set()`/`ModelName()`/`kModels` were taken from upstream; the UI network list gained `FP8: 2x in one` and `FP8: 3x in one`.
+- `NrNvfp4::BeginEvaluation` uses `SetComplete(set, missing)` on all three layers before calling `UseSet(set)`. A missing weight file leaves all layers paused.
+- `OursRan()` checks Swin, Net and FFN work after every NVFP4 evaluation and reports failures immediately.
+- Presets 17-20 and 23-24 use NVIDIA's FP8 kernels with custom records from `nvfp4/fp8`. `Feature::Create` rejects missing FP8 sets and names the files.
+- `uplift_nvfp4_failure_regression` covers model selection, missing weights, incomplete evaluations and FP8 manifest validation.
+
+## Feed-forward replacement at all supported resolutions, 2026-12-08
+
+The local host requires the complete selected NVFP4 model, including its feed-forward weights. Upstream's performance threshold (`minTokens = 1600`, width * height / 3840) cannot be used here: it leaves only FFN on the runtime's weights while the other layers use the selected model. The complete-model check then rejects Original (4), 2x (21) and 3x (22) with `0xbad00002`, as seen at 192 tokens in ReShade.log.
+
+Original, 2x and 3x use `ffn_v2_trained.bin`, `ffn_v2_set10.bin` and `ffn_v2_set11.bin`, respectively. FFN has no fixed token threshold. It validates the runtime's dimensions and launch layout against the kernel interface. A supported `small_contract` manifest entry can select a different NVFP4 kernel for the same weights.

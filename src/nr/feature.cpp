@@ -31,6 +31,10 @@ Feature::~Feature() {
 
 NVSDK_NGX_Result Feature::Create(ID3D12GraphicsCommandList* list, const CreateInfo& info) {
   if (handle_ != nullptr || list == nullptr || info.capacity.Empty()) return NVSDK_NGX_Result_FAIL_InvalidParameter;
+  if (const std::string fp8 = DlssNr::Nvfp4::Fp8SetupProblem(info.preset); !fp8.empty()) {
+    Logf(LogLevel::ERR, "NR model {} cannot run ({}); the pass is not created", info.preset, fp8);
+    return NVSDK_NGX_Result_FAIL_PlatformError;
+  }
   if (parameters_ == nullptr) {
     parameters_ = snippet_.AllocateParameters();
   }
@@ -75,7 +79,7 @@ NVSDK_NGX_Result Feature::Evaluate(ID3D12GraphicsCommandList* list, const Evalua
   BindEvaluateParameters(parameters_, inputs, controls, SetResource);
   // Bracket each evaluation so the NvAPI layers can verify the requested model ran.
   nvfp4::EvaluationScope evaluation(list, DlssNr::Nvfp4::IsNvfp4(requested_preset_));
-  const bool ready = DlssNr::Nvfp4::BeginEvaluation(requested_preset_);
+  const bool ready = DlssNr::Nvfp4::BeginEvaluation(requested_preset_, list);
   if (!ready) evaluation.Reject("the selected NR model is unavailable");
   const NVSDK_NGX_Result result = ready ? snippet_.EvaluateFeature(list, handle_, parameters_)
                                        : NVSDK_NGX_Result_FAIL_PlatformError;

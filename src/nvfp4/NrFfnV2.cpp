@@ -46,8 +46,6 @@ constexpr unsigned kMaxShared = 101376;     // the driver drops the device on a 
 constexpr unsigned kGroups = 8, kHalves = 2, kStages = 2, kStepsPerStage = 2;
 constexpr unsigned kSharedBytes = 64 + kStages * kStepsPerStage * (kGroups * kAqUnit + kHalves * kWqHalf);
 static_assert(kSharedBytes <= kMaxShared);
-constexpr uint64_t kMaxTokens = 1u << 15;   // four times an 8K frame's; our buffers grow with the token count
-constexpr size_t kMaxSessions = 6;          // frame sizes per device whose buffers are held (about 50 MB each at 4K)
 constexpr size_t kWarmSessions = 2;         // with host recording leases: current and most recently used alternate size
 thread_local RecordingScope* recordingScope = nullptr;
 // Kernels of the runtime we recognise by name.
@@ -76,9 +74,8 @@ struct ModelWeights {
     std::vector<ComPtr<IUnknown>> parked;       // what an upload that did not finish may still be using; freed with the device
     std::array<BlockWeights, 8> blocks{};
     unsigned smallSplit = 0, smallMaxTokens = 0, smallMinSet = 0;
-    bool smallDirect = false;
     std::string smallFile;
-    NVDX_ObjectHandle smallModule = nullptr, partial = nullptr, reduce = nullptr, direct = nullptr;
+    NVDX_ObjectHandle smallModule = nullptr, partial = nullptr, reduce = nullptr;
 };
 // Kernels and weights of one device. They stay until ReleaseDevice(), because recorded command lists refer to them.
 struct Device {
@@ -132,7 +129,7 @@ struct State : nvfp4::KernelApi {
     uint64_t faults = 0;                        // failed pairs and set-selection faults since the last Enable()
     std::array<bool, 14> setFile{};              // 1: trained records; 2..13: numbered records
     int generation = 0;                         // stamps our flags; a new value for every feed-forward pair
-    unsigned passSet = 1;                       // SelectSet()
+    unsigned passSet = 1;                       // UseSet(), validated before the evaluation
     void (*log)(const char*) = nullptr;
     std::map<NVDX_ObjectHandle, Target> targets;
     std::map<ID3D12Device*, Device> devices;
@@ -220,19 +217,11 @@ void LoadWeights(ModelWeights& m, ID3D12Device* device, const fs::path& root) {
                     throw std::runtime_error("the NVFP4 kernels were built with another pipeline shape than this program expects");
                 continue;
             }
-            if (key == "small_direct") {
-                std::string a, b;
-                in >> a >> m.smallMaxTokens >> b >> m.smallFile;
-                if (!in || a != "max_tokens" || b != "file" || !m.smallMaxTokens || m.smallMaxTokens > 4096 || m.smallSplit)
-                    throw std::runtime_error("invalid small_direct manifest line: " + line);
-                m.smallDirect = true;
-                continue;
-            }
             if (key == "small_contract") {
                 std::string a, b, c;
                 in >> a >> m.smallSplit >> b >> m.smallMaxTokens >> c >> m.smallFile;
                 if (!in || a != "split" || b != "max_tokens" || c != "file" ||
-                    (m.smallSplit != 2 && m.smallSplit != 4) || m.smallDirect || !m.smallMaxTokens || m.smallMaxTokens > 4096)
+                    (m.smallSplit != 2 && m.smallSplit != 4) || !m.smallMaxTokens || m.smallMaxTokens > 4096)
                     throw std::runtime_error("invalid small_contract manifest line: " + line);
                 std::string tail;
                 if (in >> tail) {
@@ -281,22 +270,18 @@ void LoadWeights(ModelWeights& m, ID3D12Device* device, const fs::path& root) {
         });
         m.trained = second;
         m.setAt = setAt;
-        if (m.smallSplit || m.smallDirect) {
+        if (m.smallSplit) {
             auto& state = S();
             const auto code = ReadAsset(root / m.smallFile);
             NvCheck(state.createModule(device, code.data(), unsigned(code.size()), &m.smallModule), "small FFN module");
-            if (m.smallDirect) {
-                NvCheck(state.createFunction(device, m.smallModule, "nr_ffn_contract", &m.direct), "small FFN serial contract");
-            } else {
-                NvCheck(state.createFunction(device, m.smallModule, "nr_ffn_partial", &m.partial), "small FFN partial");
-                NvCheck(state.createFunction(device, m.smallModule, "nr_ffn_reduce", &m.reduce), "small FFN reduce");
-            }
+            NvCheck(state.createFunction(device, m.smallModule, "nr_ffn_partial", &m.partial), "small FFN partial");
+            NvCheck(state.createFunction(device, m.smallModule, "nr_ffn_reduce", &m.reduce), "small FFN reduce");
         }
         m.ready = true;
     } catch (const std::exception& error) {
         m.weights = {};
         auto& state = S();
-        if (state.destroyFunction) for (auto* f : {&m.partial, &m.reduce, &m.direct}) if (*f) { state.destroyFunction(device, *f); *f = nullptr; }
+        if (state.destroyFunction) for (auto* f : {&m.partial, &m.reduce}) if (*f) { state.destroyFunction(device, *f); *f = nullptr; }
         if (state.destroyModule && m.smallModule) { state.destroyModule(device, m.smallModule); m.smallModule = nullptr; }
         m.failure = error.what();
         throw;
@@ -366,8 +351,8 @@ static_assert(sizeof(ContractParams) == 88 && sizeof(PartialParams) == 96);
 #pragma pack(pop)
 
 bool SmallContract(const ModelWeights& weights, unsigned tokens, unsigned passSet) {
-    return (weights.smallSplit || weights.smallDirect) && tokens <= weights.smallMaxTokens &&
-        (!weights.smallSplit || !weights.smallMinSet ||
+    return weights.smallSplit && tokens <= weights.smallMaxTokens &&
+        (!weights.smallMinSet ||
          (passSet >= 2 && passSet >= weights.smallMinSet && passSet < weights.setAt.size()));
 }
 
@@ -387,19 +372,19 @@ uint64_t SetAt(const State& s, const ModelWeights& weights) {
 
 // chainedInput: x comes with the runtime's producer flags (o.p[6]); otherwise x is complete once the work recorded
 // before us has run, which a barrier ensures. Everything that can fail here fails before the first launch of ours.
-int RecordExpand(ID3D12GraphicsCommandList* commands, ID3D12Device* device, const Original& o, unsigned block, bool chainedInput) {
+int RecordExpand(ID3D12GraphicsCommandList* commands, ID3D12Device* device, const Original& o,
+                 unsigned tokens, unsigned tiles, unsigned block, bool chainedInput) {
     auto& s = S();
     auto& d = s.devices[device];
     LoadKernels(d, device);
     auto& weights = d.weights;
     if (!weights.ready) LoadWeights(weights, device, s.assets / kModelFolder);
-    const uint32_t tokens = o.dims[0] * o.dims[1], tiles = (tokens + 127) / 128;
     auto& session = SessionFor(device, tokens);
     auto& buffers = session.blocks[block];
     const auto& w = weights.blocks[block];
     const uint64_t set = SetAt(s, weights);
     // Validate the records and reserve scratch before submitting the pair's first kernel.
-    if (weights.smallSplit && SmallContract(weights, tokens, s.passSet)) {
+    if (SmallContract(weights, tokens, s.passSet)) {
         const uint64_t bytes = uint64_t(weights.smallSplit) * (8 * tiles) * 256 * 64 * sizeof(float);
         if (!buffers.partial.resource) buffers.partial = Allocate(device, bytes);
         else if (buffers.partial.bytes < bytes) throw std::runtime_error("small FFN scratch shape changed in a live session");
@@ -418,10 +403,10 @@ int RecordExpand(ID3D12GraphicsCommandList* commands, ID3D12Device* device, cons
     return generation;
 }
 
-void RecordContract(ID3D12GraphicsCommandList* commands, ID3D12Device* device, const Original& o, unsigned block, int generation) {
+void RecordContract(ID3D12GraphicsCommandList* commands, ID3D12Device* device, const Original& o,
+                    unsigned tokens, unsigned tiles, unsigned block, int generation) {
     auto& s = S();
     auto& d = s.devices.at(device);
-    const uint32_t tokens = o.dims[0] * o.dims[1], tiles = (tokens + 127) / 128;
     auto& session = SessionFor(device, tokens);
     const auto& weights = d.weights;
     const auto& w = weights.blocks[block];
@@ -430,13 +415,7 @@ void RecordContract(ID3D12GraphicsCommandList* commands, ID3D12Device* device, c
                                   o.p[7], o.p[4], session.FlagAddress(block, tiles, true), tokens, w.out2,
                                   kGroups, kHalves, generation};
     const bool useSmallContract = SmallContract(weights, tokens, s.passSet);
-    if (useSmallContract && weights.smallDirect) {
-        // Two pipeline stages, four k64 steps per stage. K accumulation order is unchanged.
-        constexpr unsigned serialShared = 64 + 2 * 4 * (8 * kAqUnit + 2 * kWqHalf);
-        static_assert(serialShared <= kMaxShared);
-        LaunchKernel(commands, weights.direct, &contract, sizeof contract, 8 * tiles, 8, serialShared);
-        ++s.smallContracts;
-    } else if (useSmallContract) {
+    if (useSmallContract) {
         // Split-K adds consumer CTAs; finish expand first so they cannot occupy
         // the remaining SMs while waiting for its producer under contention.
         UavBarrier(commands);
@@ -473,7 +452,7 @@ NvAPI_Status __cdecl CreateFunction(ID3D12Device* device, NVDX_ObjectHandle modu
     return result;
 }
 
-// SelectSet checks asset availability; the runtime must still match Model A's launch sequence.
+// The runtime must match Model A's launch sequence before its FFN can be replaced.
 bool CanReplace(State& s, const ListState& list) {
     if (!s.enabled || s.paused) return false;
     const unsigned launches = list.told ? list.told : list.launches;
@@ -552,22 +531,6 @@ NvAPI_Status __cdecl Launch(ID3D12GraphicsCommandList* commands, const NVAPI_CU_
             if (kind == ExpandPublish) {
                 list.nextBlock = 0;
                 list.replace = CanReplace(s, list);
-                if (list.replace && kernels->paramSize == 72 && kernels->pParams) {
-                    uint32_t dims[2];
-                    memcpy(dims, static_cast<const char*>(kernels->pParams) + 64, 8);
-                    const uint64_t size = uint64_t(dims[0]) * dims[1];
-                    if (!s.sessions.count({target->device, size})) {
-                        TrimSessions(target->device, size);
-                        // Untracked callers keep the historical cap. Scoped callers can evict cache ownership;
-                        // the host's recording and execution leases retain buffers for as long as they are needed.
-                        size_t held = 0;
-                        for (const auto& entry : s.sessions) held += entry.first.first == target->device;
-                        if (held >= kMaxSessions) {
-                            list.replace = false;
-                            Notice(s, "off at this resolution: too many frame sizes since the session started");
-                        }
-                    }
-                }
             }
             if (!list.replace) return s.launch(commands, kernels, count);
         }
@@ -575,15 +538,17 @@ NvAPI_Status __cdecl Launch(ID3D12GraphicsCommandList* commands, const NVAPI_CU_
         Original o;
         memcpy(o.p, kernels->pParams, 64);
         memcpy(o.dims, static_cast<const char*>(kernels->pParams) + 64, 8);
-        const uint64_t tokens = uint64_t(o.dims[0]) * o.dims[1];
-        if (!tokens || tokens > kMaxTokens) throw std::runtime_error("unsupported token count " + std::to_string(tokens));
-        const unsigned tiles = unsigned((tokens + 127) / 128);
+        // The kernels take a 32-bit token count. Compute the product and round-up before narrowing.
+        const uint64_t size = uint64_t(o.dims[0]) * o.dims[1];
+        if (!size || size > UINT32_MAX) throw std::runtime_error("invalid FFN token dimensions");
+        const auto tokens = uint32_t(size);
+        const auto tiles = unsigned((size + 127) / 128);
         if (kind != Contract) {
             if (list.nextBlock > 7) throw std::runtime_error("more than eight feed-forward pairs in one transformer");
             if (kernels->gridDim.x != 32 * tiles || kernels->gridDim.y != 1 || kernels->gridDim.z != 1 || kernels->blockDim.x != 32 ||
                 kernels->blockDim.y != 4 || kernels->blockDim.z != 1 || kernels->dynSharedMemBytes)
                 throw std::runtime_error("the runtime's expand launch has an unexpected shape");
-            const int generation = RecordExpand(commands, target->device, o, list.nextBlock, kind == ExpandChained);
+            const int generation = RecordExpand(commands, target->device, o, tokens, tiles, list.nextBlock, kind == ExpandChained);
             pending = {true, target->device, o.p[0], o.p[2], o.p[7], {o.dims[0], o.dims[1]}, list.nextBlock, generation};
             return NVAPI_OK;
         }
@@ -592,7 +557,7 @@ NvAPI_Status __cdecl Launch(ID3D12GraphicsCommandList* commands, const NVAPI_CU_
             kernels->gridDim.x != 8 * tiles || kernels->gridDim.y != 1 || kernels->gridDim.z != 4 || kernels->blockDim.x != 32 ||
             kernels->blockDim.y != 4 || kernels->blockDim.z != 1)
             throw std::runtime_error("the contract launch does not match the expand we replaced");
-        RecordContract(commands, target->device, o, pending.block, pending.generation);
+        RecordContract(commands, target->device, o, tokens, tiles, pending.block, pending.generation);
         // The pair is complete: nothing from here on may throw, or the handler below would take it for unreplaced.
         pending.active = false;
         ++s.pairs;
@@ -689,23 +654,28 @@ void RuntimeLaunches(ID3D12GraphicsCommandList* commands, unsigned launches) {
     if (found != s.lists.end() && found->second.counting) found->second.told = launches;
 }
 
-bool SelectSet(unsigned set, std::string& missing) {
+bool SetComplete(unsigned set, std::string& missing) {
     auto& s = S();
     std::lock_guard guard(s.mutex);
     if (!s.enabled || s.broken || s.failed) {
-        missing = s.broken || s.failed ? "feed-forward failed; reload NR before retrying" : "feed-forward kernels are off";
+        missing = s.failed || s.broken ? "feed-forward failed; reload NR before retrying" : "feed-forward kernels are off";
         return false;
     }
     if (!s.modelFiles) {
         missing = "modelA/ffn_v2.txt";
         return false;
     }
-    if (set >= s.setFile.size() || !s.setFile[set]) {
+    if (set == 0 || set >= s.setFile.size() || !s.setFile[set]) {
         missing = "modelA/" + (set == 1 ? std::string("ffn_v2_trained.bin") : "ffn_v2_set" + std::to_string(set) + ".bin");
         return false;
     }
-    s.passSet = set;
     return true;
+}
+
+void UseSet(unsigned set) {
+    auto& s = S();
+    std::lock_guard guard(s.mutex);
+    s.passSet = set;
 }
 
 Work CompletedWork() {
@@ -734,7 +704,7 @@ void ReleaseDevice(ID3D12Device* device) {
             for (auto function : {d.pack, d.expand, d.contract}) if (function) s.destroyFunction(device, function);
         if (s.destroyModule && d.module) s.destroyModule(device, d.module);
         const auto& m = d.weights;
-        if (s.destroyFunction) for (auto f : {m.partial, m.reduce, m.direct}) if (f) s.destroyFunction(device, f);
+        if (s.destroyFunction) for (auto f : {m.partial, m.reduce}) if (f) s.destroyFunction(device, f);
         if (s.destroyModule && m.smallModule) s.destroyModule(device, m.smallModule);
         s.devices.erase(found);
     }

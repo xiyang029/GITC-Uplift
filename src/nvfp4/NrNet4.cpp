@@ -161,7 +161,7 @@ struct State : nvfp4::KernelApi {
     unsigned generation = 1;                    // changes when a manifest is loaded or dropped
     std::string notice;                         // why launches were last left alone
     std::array<SetInfo, kMaxSets> sets;
-    unsigned passSet = 1;                       // SelectSet()
+    unsigned passSet = 1;                       // UseSet()
     std::array<bool, kFamilies> active{};       // a launch of the family was replaced since the last Enable()
     std::array<uint64_t, kFamilies> replaced{}, passed{};
     void (*log)(const char*) = nullptr;
@@ -954,7 +954,7 @@ void Pause(bool paused) {
     s.paused = paused;
 }
 
-bool SelectSet(unsigned set, std::string& missing) {
+bool SetComplete(unsigned set, std::string& missing) {
     auto& s = S();
     std::lock_guard guard(s.mutex);
     for (unsigned f = 0; f < kFamilies; ++f) {
@@ -973,8 +973,13 @@ bool SelectSet(unsigned set, std::string& missing) {
         missing = stem + "/" + file;
         return false;
     }
-    s.passSet = set;
     return true;
+}
+
+void UseSet(unsigned set) {
+    auto& s = S();
+    std::lock_guard guard(s.mutex);
+    s.passSet = set;
 }
 
 Work CompletedWork() {

@@ -152,7 +152,7 @@ struct State : nvfp4::KernelApi {
     std::recursive_mutex mutex;
     bool enabled = false;
     bool paused = false;                        // Pause(): this evaluation is the runtime's
-    unsigned passSet = 1;                       // SelectSet(): validated before the evaluation
+    unsigned passSet = 1;                       // UseSet(): validated before the evaluation
     Options options;
     Manifest manifest;
     std::string notice;                         // why launches were last left alone
@@ -952,7 +952,7 @@ void Enable(const Options& options) {
     s.options.widths &= 15;
     LoadManifest(s);                    // throws: nothing is enabled without readable assets
     // A set that leaves blocks out or brings records for the runtime's kernels is in use at any width selection.
-    // (SelectSet() may choose any of them later, so one such set in the folder is enough.)
+    // (UseSet() may choose any of them later, so one such set in the folder is enough.)
     s.enabled = s.options.widths != 0;
     for (unsigned n = 2; n < kMaxSets; ++n) s.enabled |= s.manifest.sets[n].present && s.manifest.sets[n].Reshapes();
     s.active = false;
@@ -965,18 +965,23 @@ void Pause(bool paused) {
     s.paused = paused;
 }
 
-bool SelectSet(unsigned set, std::string& missing) {
+bool SetComplete(unsigned set, std::string& missing) {
     auto& s = S();
     std::lock_guard guard(s.mutex);
-    if (s.enabled && s.manifest.loaded && set > 0 && set < kMaxSets) {
+    bool complete = s.enabled && s.manifest.loaded && set > 0 && set < kMaxSets;
+    if (complete) {
         const auto& chosen = s.manifest.sets[set];
-        if (chosen.present && !chosen.fp8.empty() && (!chosen.blob.empty() || (set == 1 && s.manifest.trainedIsFirst))) {
-            s.passSet = set;
-            return true;
-        }
+        complete = chosen.present && !chosen.fp8.empty() && (!chosen.blob.empty() || (set == 1 && s.manifest.trainedIsFirst));
     }
-    missing = !s.manifest.loaded ? "swin4/swin4.txt" : set == 1 ? "swin4/swin4_trained.*" : "swin4/swin4_set" + std::to_string(set) + ".*";
-    return false;
+    if (!complete)
+        missing = !s.manifest.loaded ? "swin4/swin4.txt" : set == 1 ? "swin4/swin4_trained.*" : "swin4/swin4_set" + std::to_string(set) + ".*";
+    return complete;
+}
+
+void UseSet(unsigned set) {
+    auto& s = S();
+    std::lock_guard guard(s.mutex);
+    s.passSet = set;
 }
 
 Work CompletedWork() {

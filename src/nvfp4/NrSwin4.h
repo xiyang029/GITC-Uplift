@@ -46,9 +46,11 @@ void Pause(bool paused);
 //   thin pre|post offset <o> bytes <b>         Thin4 v3 records in the same sidecars, thin4_pre/post.cubin.
 //                                            PRE omits the full skip, so requires Thin POST. Common 184-byte POST only;
 //                                            an extended POST after Thin PRE fails closed. Missing lines change nothing.
-// Select a complete weight set between evaluations; missing sets never fall back.
-// Failure leaves the previous selection intact and reports the missing asset.
-bool SelectSet(unsigned set, std::string& missing);
+// Whether every weight file of `set` is loaded, so that an evaluation with that set runs no other weights in its
+// place. On false, missing names the file. Check every layer before calling UseSet.
+bool SetComplete(unsigned set, std::string& missing);
+// The weight set of the evaluations that follow. Call it between evaluations only.
+void UseSet(unsigned set);
 struct Work { unsigned long long blocks, faults; bool active; };
 Work CompletedWork();  // replacement work and blocks left to / run with other weights than ours
 // Destroy our kernels and weights on `device`. Call only when the GPU can no longer be running command lists recorded

@@ -15,16 +15,18 @@ namespace uplift::ui {
 namespace {
 
 constexpr std::array<std::string_view, 3> MODELS = {"Style A", "Style B", "Style C"};
-constexpr std::array<std::string_view, 6> NR_NETWORKS = {
-    "Default", "A: Legacy", "B: Small FP8", "NVFP4: Original", "NVFP4: 2x in one", "NVFP4: 3x in one"};
+constexpr std::array<std::string_view, 8> NR_NETWORKS = {
+    "Default", "A: Legacy", "B: Small FP8", "NVFP4: Original", "NVFP4: 2x in one", "NVFP4: 3x in one",
+    "FP8: 2x in one", "FP8: 3x in one"};
 constexpr auto PASS_NETWORKS = [] {
   auto choices = NR_NETWORKS;
   choices[0] = "Same as pass 1";
   return choices;
 }();
 namespace nvfp4 = DlssNr::Nvfp4;
-constexpr std::array<uint32_t, 6> NETWORK_PRESET_VALUES = {
-    0u, 1u, 2u, nvfp4::ModelANvfp4, nvfp4::ModelTwoDouble, nvfp4::ModelTwoTriple};
+constexpr std::array<uint32_t, 8> NETWORK_PRESET_VALUES = {
+    0u, 1u, 2u, nvfp4::ModelANvfp4, nvfp4::ModelTwoDouble4k, nvfp4::ModelTwoTriple4k,
+    nvfp4::ModelFp8Double4k, nvfp4::ModelFp8Triple4k};
 static_assert(NR_NETWORKS.size() == NETWORK_PRESET_VALUES.size());
 
 double NetworkPresetIndex(uint32_t preset) {
@@ -1311,7 +1313,7 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .kind = SettingKind::CHOICE,
         .section = SettingSection::PLACEMENT,
         .label = "Network preset",
-        .tooltip = "Which NR network runs. NVFP4 models use Uplift's 4-bit kernels.",
+        .tooltip = "Which NR network runs. NVFP4 models use Uplift's 4-bit kernels; FP8 models use NVIDIA's FP8 kernels with Uplift's weights.",
         .choices = NR_NETWORKS,
         .flags = NETWORK_PRESET,
         .get = [](const Settings& s) { return NetworkPresetIndex(s.preset); },

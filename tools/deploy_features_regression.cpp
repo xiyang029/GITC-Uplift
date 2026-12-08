@@ -94,7 +94,7 @@ void PreSrCanvas() {
 void ExternalModelChoices() {
   const auto* preset = ui::FindSetting("Preset");
   Check(preset != nullptr, "model setting is missing");
-  constexpr std::array models{4u, 16u, 15u};
+  constexpr std::array models{4u, 21u, 22u, 23u, 24u};
   for (size_t index = 0u; index < models.size(); ++index) {
     ui::Settings settings;
     Check(ui::ApplySettingText(settings, *preset, std::to_string(index + 3u)) == std::errc{}, "model selection rejected");
@@ -108,23 +108,20 @@ void ExternalModelChoices() {
     if (!(choice.flags & ui::setting_flags::NETWORK_PRESET)) continue;
     ui::Settings settings;
     Check(ui::ApplySettingText(settings, choice, "2") == std::errc{}, "built-in small model was refused");
-    for (const auto* removed : {"6", "7", "8"})
-      Check(ui::ApplySettingText(settings, choice, removed) == std::errc::result_out_of_range && choice.get(settings) == 2.,
-            "removed menu choice was accepted or changed a valid selection");
+    Check(ui::ApplySettingText(settings, choice, "8") == std::errc::result_out_of_range && choice.get(settings) == 2.,
+          "an invalid menu choice was accepted or changed a valid selection");
   }
   Store builtIn;
   builtIn.Set("Preset", "2");
   const auto smallSettings = ui::LoadSettings(builtIn, nullptr);
   Check(addon::BuildFrameSettings({.settings = &smallSettings}).session.presets[0] == 2u && DlssNr::Nvfp4::RuntimePreset(2u) == 2u,
         "built-in small model was redirected to a custom model");
-  for (const auto* removed : {"6", "7", "8"}) {
-    Store retired;
-    retired.Set("Preset", removed);
-    std::vector<std::string> warnings;
-    const auto restored = ui::LoadSettings(retired, &warnings);
-    Check(restored.preset == ui::Settings{}.preset && warnings.size() == 1u, "removed saved choice was silently reused");
-  }
-  Check(DlssNr::Nvfp4::IsNvfp4(22u) && !DlssNr::Nvfp4::IsKnown(22u), "retired ID 22 was reused");
+  Store retired;
+  retired.Set("Preset", "8");
+  std::vector<std::string> warnings;
+  const auto restored = ui::LoadSettings(retired, &warnings);
+  Check(restored.preset == ui::Settings{}.preset && warnings.size() == 1u, "invalid saved choice was silently reused");
+  Check(DlssNr::Nvfp4::IsNvfp4(15u) && !DlssNr::Nvfp4::IsKnown(15u), "retired ID 15 was reused");
   std::cout << "PASS external and built-in model mapping, persistence and retired choice rejection\n";
 }
 

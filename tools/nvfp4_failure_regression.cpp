@@ -1,4 +1,5 @@
 #include <iostream>
+#include <fstream>
 #include <stdexcept>
 #include <d3d12sdklayers.h>
 #include <dxgi1_4.h>
@@ -7,6 +8,7 @@
 #include "nvfp4/NrFfnV2.cpp"
 #include "nvfp4/NrNet4.cpp"
 #include "nvfp4/NrSwin4.cpp"
+#include "nvfp4/NrFp8.cpp"
 #include "nvfp4/NrNvfp4.cpp"
 
 namespace {
@@ -168,22 +170,28 @@ void ModelAdmission(const std::filesystem::path& root, ID3D12GraphicsCommandList
     const auto before_refused = launches;
     {
         nvfp4::EvaluationScope evaluation(commands, true);
-        Check(!DlssNr::Nvfp4::BeginEvaluation(4), "unavailable NVFP4 layers reached Evaluate");
+        Check(!DlssNr::Nvfp4::BeginEvaluation(4, commands), "unavailable NVFP4 layers reached Evaluate");
         evaluation.Reject("selected custom model is unavailable");
         DlssNr::Nvfp4::EndEvaluation(commands);
         Check(evaluation.failed && launches == before_refused, "pre-Evaluate refusal replayed a deferred kernel prefix");
     }
     Check(NrSwin4::S().lists.empty(), "pre-Evaluate refusal retained command-list state");
-    for (unsigned preset : {17u, 18u, 19u, 22u}) {
-        Check(!DlssNr::Nvfp4::BeginEvaluation(preset), "retired model reached Evaluate");
+    for (unsigned preset : {5u, 15u, 16u}) {
+        Check(!DlssNr::Nvfp4::BeginEvaluation(preset, commands), "retired model reached Evaluate");
         DlssNr::Nvfp4::EndEvaluation(commands);
         Check(!DlssNr::Nvfp4::OursRan() && DlssNr::Nvfp4::gWhy.find("was removed") != std::string::npos,
               "retired model was treated as a missing asset");
         Check(NrFfnV2::S().paused && NrSwin4::S().paused && NrNet4::S().paused, "retired model enabled a replacement layer");
     }
-    Check(DlssNr::Nvfp4::BeginEvaluation(1), "built-in NR was refused by custom model checks");
+    for (unsigned preset : {17u, 18u, 23u, 24u}) {
+        Check(!DlssNr::Nvfp4::BeginEvaluation(preset, commands), "FP8 model without records reached Evaluate");
+        DlssNr::Nvfp4::EndEvaluation(commands);
+        Check(!DlssNr::Nvfp4::OursRan() && DlssNr::Nvfp4::gWhy.find("was removed") == std::string::npos,
+              "an FP8 model was reported as a removed preset");
+    }
+    Check(DlssNr::Nvfp4::BeginEvaluation(1, commands), "built-in NR was refused by custom model checks");
     DlssNr::Nvfp4::EndEvaluation(commands);
-    Check(DlssNr::Nvfp4::BeginEvaluation(2), "built-in small FP8 was removed with the retired custom models");
+    Check(DlssNr::Nvfp4::BeginEvaluation(2, commands), "built-in small FP8 was removed with the retired custom models");
     Check(NrFfnV2::S().paused && NrSwin4::S().paused && NrNet4::S().paused, "built-in small FP8 enabled a replacement layer");
     DlssNr::Nvfp4::EndEvaluation(commands);
     std::cout << "PASS unavailable and retired models refused; built-in models preserved\n";
@@ -234,14 +242,21 @@ void ModelSelection(ID3D12GraphicsCommandList* commands) {
         for (auto& blob : net.sets[set].blob) blob.resize(256);
         ffn.setFile[set] = true;
     }
-    for (unsigned preset : {ModelANvfp4, ModelTwoDouble, ModelTwoTriple, ModelANvfp4}) {
-        Check(BeginEvaluation(preset), "complete model was refused during selection");
-        Check(swin.passSet == WeightSet(preset) && net.passSet == swin.passSet && ffn.passSet == swin.passSet &&
+    for (const auto [preset, set] : {std::pair{ModelTwoDouble4k, 10u}, std::pair{ModelTwoTriple4k, 11u}, std::pair{ModelANvfp4, 1u}}) {
+        Check(BeginEvaluation(preset, commands), "complete model was refused during selection");
+        Check(swin.passSet == set && net.passSet == set && ffn.passSet == set &&
               !swin.paused && !net.paused && !ffn.paused, "layers selected different weight sets");
+        swin.active = true;
+        ++swin.replaced;
+        ++net.replaced[NrNet4::Split];
+        Check(!OursRan() && Problem().find("feed-forward:") != std::string::npos,
+              "a selected NVFP4 model was accepted without its FFN work");
+        ++ffn.pairs;
         EndEvaluation(commands);
+        Check(OursRan(), "complete NVFP4 model was rejected");
     }
     const auto refused = [&](const char* asset) {
-        Check(!BeginEvaluation(ModelTwoDouble) && swin.paused && net.paused && ffn.paused,
+        Check(!BeginEvaluation(ModelTwoDouble4k, commands) && swin.paused && net.paused && ffn.paused,
               "incomplete model enabled a layer");
         Check(!OursRan() && gSetMissing.find(asset) != std::string::npos, "missing asset diagnostic was lost");
         EndEvaluation(commands);
@@ -257,10 +272,10 @@ void ModelSelection(ID3D12GraphicsCommandList* commands) {
     ffn.setFile[10] = true;
     std::string missing;
     for (unsigned invalid : {0u, 14u, ~0u})
-        Check(!NrSwin4::SelectSet(invalid, missing) && !NrNet4::SelectSet(invalid, missing) &&
-              !NrFfnV2::SelectSet(invalid, missing), "invalid weight set was accepted");
+        Check(!NrSwin4::SetComplete(invalid, missing) && !NrNet4::SetComplete(invalid, missing) &&
+              !NrFfnV2::SetComplete(invalid, missing), "invalid weight set was accepted");
     ffn.failed = true;
-    Check(!NrFfnV2::SelectSet(1, missing), "failed FFN layer accepted another evaluation");
+    Check(!NrFfnV2::SetComplete(1, missing), "failed FFN layer accepted another evaluation");
     ffn.failed = false;
     std::cout << "PASS trained/2x/3x selection, incomplete models stay paused and invalid sets never fall back\n";
 }
@@ -390,6 +405,31 @@ void RemovedAllocator() {
     Check(!side->SlotFree() && !side->BeginList(), "removed device allocator was reused");
     std::cout << "PASS removed WARP device refuses allocator/list reuse\n";
 }
+void Fp8Assets(const std::filesystem::path& folder) {
+    // A minimal valid manifest: one launch that reads a 512-aligned record.
+    std::filesystem::create_directories(folder);
+    const auto write = [](const std::filesystem::path& path, const std::string& text) {
+        std::ofstream file(path, std::ios::binary);
+        file.write(text.data(), std::streamsize(text.size()));
+    };
+    write(folder / "fp8_set1.bin", std::string(1024, '\0'));
+    write(folder / "fp8_set1.txt",
+          "evaluation 2\n"
+          "launch 1 name cc_tinlayout_fused_swin_1h_32_1_fp8 params 88 record 16 offset 0 bytes 512\n");
+    // A record that is not 512-aligned is refused when the set is read, and says so by name.
+    write(folder / "fp8_set2.bin", std::string(1024, '\0'));
+    write(folder / "fp8_set2.txt",
+          "evaluation 2\n"
+          "launch 1 name cc_tinlayout_fused_swin_1h_32_1_fp8 params 88 record 16 offset 100 bytes 512\n");
+    NrFp8::Enable({folder});
+    std::string missing;
+    Check(NrFp8::SetComplete(1, missing), "a complete FP8 set was refused");
+    Check(!NrFp8::SetComplete(2, missing) && missing.find("512-aligned") != std::string::npos,
+          "a misaligned FP8 record was accepted");
+    Check(!NrFp8::SetComplete(3, missing) && missing.find("fp8_set3") != std::string::npos,
+          "an absent FP8 set was accepted or left unnamed");
+    std::cout << "PASS FP8 manifest validation and missing asset diagnostics\n";
+}
 } // namespace
 
 int main() {
@@ -413,6 +453,7 @@ int main() {
         Hr(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)));
         auto* commands = list.Get();
         ModelAssets(fixtures / "models", device.Get());
+        Fp8Assets(fixtures / "fp8");
         ModelAdmission(fixtures, commands);
         LaunchBoundary(commands);
         ModelSelection(commands);

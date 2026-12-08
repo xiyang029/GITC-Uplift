@@ -326,6 +326,8 @@ constexpr auto CHINESE = std::to_array<Translation>({
     {"FG activity over", "帧生成统计"},
     {"FG multiplier", "FG 倍率"},
     {"FG preset", "FG 预设"},
+    {"FP8: 2x in one", "FP8：二合一"},
+    {"FP8: 3x in one", "FP8：三合一"},
     {"FPS cap", "帧率上限"},
     {"Face mask tuning", "面部遮罩调节"},
     {"Face protection", "面部保护"},
@@ -1209,7 +1211,7 @@ constexpr auto CHINESE = std::to_array<Translation>({
     {"Where NR's input brightness comes from on scene-linear images.", "选择场景线性图像输入 NR 时所用的曝光来源。"},
     {"Where broad change ends and fine detail begins, as a share of the image height; also how far halo suppression reaches. A change restarts the stabiliser.", "控制大范围变化与精细细节的分界（相对于画面高度的比例），同时决定光晕抑制的作用范围。更改后会重置时序稳定的历史记录。"},
     {"Where the passes run, the size they work at, and the look of pass 1 and of every additional pass.", "各层在哪里运行、按什么尺寸处理，以及第 1 层和后加各层的外观。"},
-    {"Which NR network runs. NVFP4 models use Uplift's 4-bit kernels.", "选择运行的 NR 网络模型。NVFP4 模型使用 Uplift 的 4 位内核。"},
+    {"Which NR network runs. NVFP4 models use Uplift's 4-bit kernels; FP8 models use NVIDIA's FP8 kernels with Uplift's weights.", "选择运行的 NR 网络模型。NVFP4 模型使用 Uplift 的 4 位内核；FP8 模型使用 NVIDIA 的 FP8 内核搭配 Uplift 的权重。"},
     {"Which NR network this pass runs. \"Same as pass 1\" uses pass 1's network.", "选择此层运行的 NR 网络。“与第 1 层相同”使用第 1 层的模型。"},
     {"Why: ", "当前原因："},
     {"With FG on - Before Framegen processes each real frame before frames are generated. On Present also processes "

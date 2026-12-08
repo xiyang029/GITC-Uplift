@@ -44,9 +44,11 @@ void ReleaseDevice(ID3D12Device* device);
 //                                             block reads the last launched block's result and waits for its flags.
 //   <assets>/<family>4/<family>4_set<n>.bin   the family's records for the set (the layout of <family>4.bin)
 // Select between evaluations: 1 = trained records, 2..13 = numbered records.
-// Failure leaves the previous selection intact and reports the missing asset.
+// SetComplete() checks every family's file of a set without changing the selection: check all layers first, then
+// UseSet() them, so that no evaluation sees two models half switched. A set that is not complete never falls back.
+bool SetComplete(unsigned set, std::string& missing);
 // Blocks are only left out of an evaluation whose launches were recognised.
-bool SelectSet(unsigned set, std::string& missing);
+void UseSet(unsigned set);
 struct Work { unsigned long long blocks, faults; };
 Work CompletedWork();  // replacement work and blocks left to / run with other weights than ours
 // For hosts that know where an evaluation of the model ends.
