@@ -135,6 +135,10 @@ struct SetupFacts {
   std::string_view api;
   uint32_t passes_run = 0u;
   uint32_t passes_requested = 1u;
+  bool gpu_timing_valid = false;
+  double gpu_nr_ms = 0.0;
+  double gpu_total_ms = 0.0;
+  uint32_t gpu_timing_stage = 2u;
   uint64_t vram_bytes = 0u;      // NR's runtime plus Uplift's intermediates
   std::string_view latch_note;  // the note line when there is no Why: the first non-empty, in this order
   std::string_view passes_note;

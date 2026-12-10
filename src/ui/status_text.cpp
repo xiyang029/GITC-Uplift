@@ -11,6 +11,8 @@
 namespace uplift::ui {
 namespace {
 constexpr char WORKING_TITLE[] = "NR is working";
+constexpr std::string_view GPU_STAGE_NAMES[] = {"Pre-DLSS", "After DLSS", "On Present"};
+std::string_view GpuStageName(uint32_t stage) { return GPU_STAGE_NAMES[std::min(stage, 2u)]; }
 }  // namespace
 
 SetupView ResolveSetup(const SetupFacts& facts) {
@@ -329,6 +331,9 @@ LiveCard BuildLiveCard(const SetupFacts& facts, const SetupView& shown) {
   card.footer = std::format("{} · {}/{} {}", facts.api, facts.passes_run, facts.passes_requested, (facts.passes_requested == 1u ? "pass" : "passes"));
   if (facts.vram_bytes > 0u) {
     card.footer += std::format(" · VRAM {:.0f} MiB", static_cast<double>(facts.vram_bytes) / BYTES_PER_MIB);
+  }
+  if (facts.gpu_timing_valid) {
+    card.footer += std::format(" · {}: NR {:.2f} ms / stage {:.2f} ms", GpuStageName(facts.gpu_timing_stage), facts.gpu_nr_ms, facts.gpu_total_ms);
   }
   return card;
 }

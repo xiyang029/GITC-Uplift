@@ -344,6 +344,7 @@ void DirectHudSnapshot(DXGI_FORMAT source_format, bool reduced) {
         static_cast<uint8_t*>(mapped) + size_t(y) * result.pitch, size_t(width) * pixel_bytes);
     result.buffer->Unmap(0u, nullptr); return data;
   };
+  testing::HudGpuTimingProbe::EveryRecording(composer);
   // Current route: success, evaluate failure, invalid geometry, zero intensity, then recovery.
   for (unsigned frame = 0u; frame < 5u; ++frame) {
     copy_mip(source.Get(), read, original.Get(), read);
@@ -440,10 +441,44 @@ void DirectHudSnapshot(DXGI_FORMAT source_format, bool reduced) {
       << ": raw pixels, formula, multi-mip states, failure/skip recovery, FG ownership\n";
 }
 
+void TimingReadout() {
+  color::HudGpuTimingD3D12 timer;
+  double nr_ms = 0., total_ms = 0.;
+  Check(!timer.Latest(nr_ms, total_ms), "GPU timing appeared before a completed sample");
+  color::HudGpuSample sample;
+  const auto nr = static_cast<uint32_t>(color::HudGpuStage::NR);
+  const auto total = static_cast<uint32_t>(color::HudGpuStage::TOTAL);
+  sample.stages = (1u << nr) | (1u << total);
+  const auto publish = [&](uint64_t sequence, double inference, double chain) {
+    sample.ms[nr] = inference;
+    sample.ms[total] = chain;
+    testing::HudGpuTimingProbe::Report(timer, sample, sequence);
+  };
+  publish(1u, 12., 15.);
+  Check(timer.Latest(nr_ms, total_ms) && nr_ms == 12. && total_ms == 15., "GPU timing lost the first measurement");
+  publish(2u, 2., 3.);
+  Check(timer.Latest(nr_ms, total_ms) && nr_ms == 2. && total_ms == 3., "startup GPU spike lingered in the panel readout");
+  publish(4u, 9., 11.);
+  Check(timer.Latest(nr_ms, total_ms) && nr_ms == 9. && total_ms == 11., "GPU timing smoothed a real workload increase");
+  publish(3u, 1., 2.);  // a lower ring slot or another submission can finish out of recording order
+  Check(timer.Latest(nr_ms, total_ms) && nr_ms == 9. && total_ms == 11., "older GPU sample replaced the latest recording");
+  sample.stages = 1u << total;
+  publish(5u, 0., 8.);
+  Check(timer.Latest(nr_ms, total_ms) && nr_ms == 9. && total_ms == 11., "incomplete GPU sample replaced a measured NR stage");
+  testing::HudGpuTimingProbe::Expire(timer);
+  sample.stages |= 1u << nr;
+  publish(3u, 1., 2.);
+  Check(!timer.Latest(nr_ms, total_ms), "old GPU sample refreshed an expired readout");
+  publish(6u, 2., 4.);
+  Check(timer.Latest(nr_ms, total_ms) && nr_ms == 2. && total_ms == 4., "GPU readout did not recover after expiry");
+  std::cout << "PASS GPU panel readout uses the newest complete measurement without smoothing or stale rollback\n";
+}
+
 void TimingIncompletePairs() {
   native_nr_test::Gpu gpu;
   color::HudGpuTimingD3D12 timer;
   Check(timer.Initialize(gpu.device.Get(), gpu.fence.Get()), "GPU timestamp resources unavailable");
+  testing::HudGpuTimingProbe::EveryRecording(timer);
   timer.Begin(gpu.list.Get(), false, 640u, 360u, DXGI_FORMAT_R8G8B8A8_UNORM);
   timer.Begin(gpu.list.Get(), false, 640u, 360u, DXGI_FORMAT_R8G8B8A8_UNORM);
   Check(timer.Dropped() == 1u, "GPU timer overwrote an unsubmitted recording");
@@ -462,6 +497,7 @@ void TimingIncompletePairs() {
   Check(testing::HudGpuTimingProbe::Samples(timer).size() == 1u, "GPU timer published a failed frame");
   color::HudGpuTimingD3D12 present;
   Check(present.Initialize(gpu.device.Get()), "Present timestamp resources unavailable");
+  testing::HudGpuTimingProbe::EveryRecording(present);
   uint64_t completed = 0u;
   nr::Timeline timeline([&] { return completed; }, [](auto*, auto) {}, [](auto, auto) { return true; });
   timeline.BeginFrame(gpu.queue.Get());
@@ -494,6 +530,7 @@ void TimingIncompletePairs() {
   Hr(gpu.device->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&completion)));
   color::HudGpuTimingD3D12 shared;
   Check(shared.Initialize(gpu.device.Get(), completion.Get()), "shared GPU timer resources unavailable");
+  testing::HudGpuTimingProbe::EveryRecording(shared);
   for (unsigned i = 0u; i < 16u; ++i) {
     Check(shared.Begin(gpu.list.Get(), false, 640u, 360u, DXGI_FORMAT_R8G8B8A8_UNORM), "shared timer lost a free slot");
     shared.Finish(gpu.list.Get(), true);
@@ -506,6 +543,28 @@ void TimingIncompletePairs() {
   gpu.Submit();
   Check(testing::HudGpuTimingProbe::Samples(shared).size() == 15u, "shared timer lost completed samples or released its quarantined slot");
   std::cout << "PASS HUD timing shares owner completion without another signal, waits for proof and quarantines failed submissions\n";
+
+  color::HudGpuTimingD3D12 recorded;
+  Check(recorded.Initialize(gpu.device.Get()), "recorded GPU timer resources unavailable");
+  auto real_timeline = nr::Timeline::CreateD3D12(gpu.device.Get());
+  Check(real_timeline != nullptr, "recorded timing timeline unavailable");
+  real_timeline->BeginFrame(gpu.queue.Get());
+  const auto token = real_timeline->IssueToken();
+  const auto mark = real_timeline->MarkNow(true);
+  Check(recorded.Begin(gpu.list.Get(), false, 640u, 360u, DXGI_FORMAT_R8G8B8A8_UNORM, false), "recorded timing did not begin");
+  recorded.Finish(gpu.list.Get(), true);
+  recorded.TrackPresent(*real_timeline, mark, nullptr);
+  const std::array tokens{token};
+  real_timeline->Submit(tokens, gpu.queue.Get(), GetCurrentThreadId(), std::chrono::steady_clock::now());
+  gpu.Submit();
+  real_timeline->StampThread(GetCurrentThreadId());
+  gpu.Submit();
+  real_timeline->ReleaseRecordings(tokens);
+  real_timeline->BeginFrame(gpu.queue.Get()); gpu.Submit();
+  real_timeline->Poll();  // prune the token before the timer consumes its captured frequency
+  Check(testing::HudGpuTimingProbe::Samples(recorded).size() == 1u, "recorded timing lost its real queue frequency after token pruning");
+  std::cout << "PASS recorded GPU timing retains the submission queue frequency after token pruning\n";
+
 }
 
 void Composer(bool inputs_only, bool deferred = false) {
@@ -873,7 +932,7 @@ int main() {
   ComPtr<ID3D12Debug> debug;
   if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
   try {
-    HudSettling(); Policy(); ForcedOffBeforeFgRouting(); TargetHistory(); TimingIncompletePairs(); Composer(false); Composer(true); Composer(true, true);
+    HudSettling(); Policy(); ForcedOffBeforeFgRouting(); TargetHistory(); TimingReadout(); TimingIncompletePairs(); Composer(false); Composer(true); Composer(true, true);
     for (auto format : {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_R16G16B16A16_FLOAT})
       for (bool reduced : {false, true}) DirectHudSnapshot(format, reduced);
     return 0;

@@ -358,15 +358,24 @@ void Timeline::Flush(std::chrono::milliseconds timeout) {
   }
 }
 
-std::shared_ptr<Timeline::SubmissionProof> Timeline::TrackSubmission(uint64_t token) {
+std::shared_ptr<Timeline::SubmissionProof> Timeline::TrackSubmission(uint64_t token, bool timestamp_frequency) {
   const std::unique_lock lock(tokens_mutex_);
   const auto found = tokens_.find(token);
   if (found == tokens_.end() || found->second.state != Token::State::RECORDED) return {};
-  if (auto proof = found->second.proof.lock()) return proof;
+  if (auto proof = found->second.proof.lock()) {
+    proof->wants_timestamp_frequency_ |= timestamp_frequency;
+    return proof;
+  }
   auto proof = std::make_shared<SubmissionProof>();
+  proof->wants_timestamp_frequency_ = timestamp_frequency;
   found->second.proof = proof;
   recording_proofs_[token] = proof;
   return proof;
+}
+
+uint64_t Timeline::TimestampFrequency(const SubmissionProof* proof) const {
+  const std::shared_lock lock(tokens_mutex_);
+  return proof ? proof->timestamp_frequency_ : 0u;
 }
 
 bool Timeline::OrderedBefore(const SubmissionProof* proof, ID3D12CommandQueue* consumer) const {
@@ -453,6 +462,10 @@ void Timeline::Submit(std::span<const uint64_t> tokens, ID3D12CommandQueue* queu
     if (const auto proof = found->second.proof.lock()) {
       proof->queue_ = queue;
       proof->submitted_frame_ = found->second.submit_frame;
+      if (proof->wants_timestamp_frequency_ && queue) {
+        uint64_t frequency = 0u;
+        if (SUCCEEDED(queue->GetTimestampFrequency(&frequency))) proof->timestamp_frequency_ = frequency;
+      }
     }
     unstamped_.fetch_add(1u);
     if (stage && std::ranges::find(stage_queues_, queue) == stage_queues_.end()) {

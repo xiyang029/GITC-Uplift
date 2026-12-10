@@ -1355,11 +1355,13 @@ void Adopt(ID3D12GraphicsCommandList* list) noexcept
     {
         std::lock_guard lock(gMutex);
         if (!gActive.load(std::memory_order_relaxed)) return;
+        // The common path reuses an already hooked list. It must still reclaim private lists
+        // released by the provider, including their temporary initialization allocators.
+        RetireDropped();
         void** table = *reinterpret_cast<void***>(list);
         if (const ListTable* record = FindTable(table); record && record->complete.load(std::memory_order_acquire)) return;
         const auto type = list->GetType();
         if (type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_COMPUTE) return;
-        RetireDropped();
         if (const char* failure = AdoptList(list, type, nullptr))
         {
             if (gExecuteListRefusals.fetch_add(1, std::memory_order_relaxed) < 8)

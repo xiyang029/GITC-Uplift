@@ -121,7 +121,7 @@ bool HudComposerD3D12::Initialize(ID3D12Device* native_device, std::string* erro
   }
   srv_size_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
   rtv_size_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-  auto timer = std::make_unique<HudGpuTimingD3D12>();
+  auto timer = std::make_shared<HudGpuTimingD3D12>();
   if (timer->Initialize(device_.Get(), fence_.Get())) timing_ = std::move(timer);
   else nr::Log(nr::LogLevel::WARN, "HUD GPU timing unavailable; correction continues without timestamps");
   return true;

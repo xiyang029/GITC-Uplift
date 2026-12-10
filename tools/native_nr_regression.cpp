@@ -104,14 +104,44 @@ void XmxRefusedContext(Gpu& gpu) {
   D3D12_RESOURCE_DESC output{}; output.Width = 3; output.Height = 2; output.Format = state.format;
   Check(!generator::Prepare(gpu.list.Get(), &params, output, 1), "XMX accepted a refused context");
   output.Width = 2; // the last successfully initialized shape
-  Check(!generator::Prepare(gpu.list.Get(), &params, output, 1), "XMX reused a failed context at the old shape");
-  Check(state.context == nullptr && state.contexts == 2, "XMX kept a refused context or skipped initialization");
+  Check(generator::Prepare(gpu.list.Get(), &params, output, 1), "XMX lost the previously successful context after a refused resize");
+  Check(state.context == wrapper && state.contexts == 1 && !state.refused, "XMX did not restore the cached successful context");
+  output.Width = 3;
+  Check(!generator::Prepare(gpu.list.Get(), &params, output, 1) && state.contexts == 2,
+        "XMX failed to retry after recovering the previous size");
   Check(!generator::Prepare(gpu.list.Get(), &params, output, 1) && state.contexts == 2,
         "XMX repeatedly initialized a cached refused shape");
   state = std::move(saved);
   Check(VirtualFree(image, 0, MEM_RELEASE) != 0, "XMX fake runtime cleanup failed");
   generator::ClearFailure();
-  std::cout << "PASS XMX refused context invalidation, old-shape retry and refusal cache\n";
+  std::cout << "PASS XMX refused context invalidation, successful context recovery and refusal cache\n";
+}
+
+void XmxCachedShapes(Gpu& gpu) {
+  namespace generator = uplift::xmx::generator;
+  auto& state = generator::Get();
+  auto saved = std::move(state); state = {};
+  state.device = gpu.device; state.context = reinterpret_cast<void*>(1);
+  state.width = state.height = 2; state.format = DXGI_FORMAT_R32_UINT;
+  state.preparedList = gpu.list.Get(); state.contexts = xmx::policy::kMaxContexts;
+  state.cachedContexts.push_back({reinterpret_cast<void*>(2), gpu.device, {gpu.device.Get(), 3, 2, DXGI_FORMAT_R32_UINT, 0, 1}});
+  Parameters params; D3D12_RESOURCE_DESC output{}; output.Height = 2; output.Format = state.format;
+  for (unsigned i = 0; i < 64; ++i) {
+    output.Width = i % 2u ? 2u : 3u;
+    Check(generator::Prepare(gpu.list.Get(), &params, output, 1), "XMX cached shape refused at retention limit");
+    Check(state.contexts == xmx::policy::kMaxContexts && state.cachedContexts.size() == 1u && state.contextResetOwed
+          && state.batchFrames == 0 && !state.frames[0].valid && !state.frames[1].valid, "XMX reuse allocated a context or retained stale pair history");
+  }
+  output.Width = 4;
+  Check(!generator::Prepare(gpu.list.Get(), &params, output, 1) && !state.failed, "unseen size permanently disabled XMX at retention limit");
+  output.Width = 2;
+  Check(generator::Prepare(gpu.list.Get(), &params, output, 1) && !state.refused, "return to active shape did not clear retention refusal");
+  output.Width = 4;
+  Check(!generator::Prepare(gpu.list.Get(), &params, output, 1), "unseen shape bypassed retention bound");
+  output.Width = 3;
+  Check(generator::Prepare(gpu.list.Get(), &params, output, 1) && !state.refused, "return to cached shape did not recover after retention refusal");
+  state = std::move(saved); generator::ClearFailure();
+  std::cout << "PASS XMX 64 size switches without allocation, history reset and recovery at retention limit\n";
 }
 
 // Exercise the production Generate path without running a model: a prepared synthetic context
@@ -1411,5 +1441,5 @@ void Pixels(Gpu& gpu) {
 int main(int argc, char** argv) { try {
   if (argc == 2 && std::string_view(argv[1]) == "--xmx-copy-bench") { Gpu gpu(true); XmxCopyBenchmark(gpu); return 0; }
   if (argc == 4 && std::string_view(argv[1]) == "--xmx-layout") { XmxLayout(argv[2], argv[3]); return 0; }
-  NativeModes(); OrdinaryDepthDirection(); ViewportLifetime(); PresetRestoreRetry(); FrameReservation(); Gpu gpu; XmxReuse(gpu); XmxRefusedContext(gpu); XmxInputs(gpu); XmxPairCopies(gpu); CaptureAndPolicy(gpu); NativeRoutingAndOwnership(gpu); NativeBridgeDispatch(gpu); NativeReplacementBridgeDispatch(gpu); AllocationMetadata(gpu); DirectPixels(gpu); Pixels(gpu); std::cout << "PASS native NR strict three-input regression\n"; return 0; }
+  NativeModes(); OrdinaryDepthDirection(); ViewportLifetime(); PresetRestoreRetry(); FrameReservation(); Gpu gpu; XmxReuse(gpu); XmxRefusedContext(gpu); XmxCachedShapes(gpu); XmxInputs(gpu); XmxPairCopies(gpu); CaptureAndPolicy(gpu); NativeRoutingAndOwnership(gpu); NativeBridgeDispatch(gpu); NativeReplacementBridgeDispatch(gpu); AllocationMetadata(gpu); DirectPixels(gpu); Pixels(gpu); std::cout << "PASS native NR strict three-input regression\n"; return 0; }
   catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; } }

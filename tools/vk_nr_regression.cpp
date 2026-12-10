@@ -488,7 +488,7 @@ void Present(Gpu& gpu) {
       }
       gpu.Submit();
     }
-    std::cout << "PASS Vulkan exposure endpoints, readback and probe retirement/recreation\n";
+    std::cout << "PASS Vulkan exposure endpoints, readback and interrupted probe reset\n";
     pipeline.ReleaseNrSurfaces();timeline.Flush(std::chrono::milliseconds(0));gpu.idle(gpu.device);
   }
   session.OnDeviceDestroyed();

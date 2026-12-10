@@ -363,6 +363,23 @@ void ConfigPersistence() {
   std::cout << "PASS UI correction 0/1 choices, retired keys ignored and exposure save/reload without migration\n";
 }
 
+void SkinAvailability() {
+  ui::Settings settings;
+  for (uint32_t pass = 1u; pass <= 10u; ++pass) {
+    const auto key = pass == 1u ? std::string("SkinStructure") : std::format("Pass{}SkinStructure", pass);
+    const auto* row = ui::FindSetting(key);
+    Check(row != nullptr, "skin availability descriptor missing");
+    bool& mask = pass == 1u ? settings.auto_mask : settings.passes[pass - 2u].auto_mask;
+    mask = false;
+    Check(ui::SkinStructureUnavailable(*row, settings), "skin row stayed available with its pass mask off");
+    mask = true;
+    Check(!ui::SkinStructureUnavailable(*row, settings), "skin row ignored its own pass mask");
+  }
+  settings.auto_mask = false;
+  Check(!ui::SkinStructureUnavailable(*ui::FindSetting("LocalStructure"), settings), "mask disabled a non-skin row");
+  std::cout << "PASS SkinStructure availability for all ten independent pass masks\n";
+}
+
 void MaskAndPassStrengths() {
   Store store;
   auto settings = ui::LoadSettings(store, nullptr);
@@ -526,6 +543,7 @@ int main() try {
   ExternalModelChoices();
   StabilitySettings();
   ConfigPersistence();
+  SkinAvailability();
   MaskAndPassStrengths();
   ResetMerging();
   ExposureValidity();

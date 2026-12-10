@@ -21,19 +21,11 @@ namespace uplift::ui::widgets {
 
 using namespace style;
 
-// One line of text in a colour that lasts exactly as long as the call: the panel's secondary text is drawn
-// in a dozen places, and each used to push and pop the same colour itself.
-inline void SecondaryText(const char* text) {
-  StyleScope scope;
-  scope.Color(ImGuiCol_Text, tokens::kTextSecondary);
-  gui::TextUnformatted(text);
-}
-
 // Keep the panel's font face; headings only change size and color.
-inline void Heading(const char* text, const ImVec4& color = tokens::kTextPrimary) {
+inline void Heading(const char* text, const ImVec4& color = tokens::kTextPrimary, float scale = tokens::kHeadingScale) {
   StyleScope scope;
   scope.Color(ImGuiCol_Text, color);
-  ImGui::PushFont(PanelBoldFont(), ImGui::GetStyle().FontSizeBase * tokens::kHeadingScale);
+  ImGui::PushFont(PanelBoldFont(), ImGui::GetStyle().FontSizeBase * scale);
   gui::TextWrapped("%s", text);
   ImGui::PopFont();
 }
@@ -47,8 +39,13 @@ inline void SecondaryWrapped(const char* text) {
 
 inline void HoverFill(ImDrawList* draw, ImVec2 lo, ImVec2 hi, float opacity) {
   if (opacity > 0.f) {
-    draw->AddRectFilled(lo, hi, ToU32(tokens::Fade(tokens::kTextPrimary, opacity)), ControlRadius());
+    draw->AddRectFilled(lo, hi, ToU32(tokens::Fade(tokens::kTextPrimary, opacity)), SurfaceRadius());
   }
+}
+
+inline void SelectionFill(ImDrawList* draw, const ImVec2& lo, const ImVec2& hi, float progress) {
+  if (progress <= 0.f) return;
+  draw->AddRectFilled(lo, hi, ToU32(tokens::Fade(tokens::kSelected, tokens::kSelected.w * progress)), SurfaceRadius());
 }
 
 // Let ImGui keep hover timing with the item and its context, including disabled items.
@@ -200,8 +197,8 @@ inline bool QuietButton(const char* label, const ImVec2& size = {}) {
 inline bool ActionButton(icons::Action icon, const char* id, const ImVec2& size,
                          const ImVec4& ink = tokens::kTextSecondary) {
   StyleScope quiet;
-  quiet.Var(ImGuiStyleVar_FramePadding, ImVec2(0.f, 0.f));
-  const bool clicked = QuietButton(id, size);
+  quiet.FlatButton().Var(ImGuiStyleVar_FramePadding, ImVec2(0.f, 0.f));
+  const bool clicked = gui::Button(id, size);
   if (ImGui::IsItemVisible()) {
     const ImVec2 lo = ImGui::GetItemRectMin(), hi = ImGui::GetItemRectMax();
     DrawActionIcon(ImGui::GetWindowDrawList(), icon, {(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f}, ToU32(ink));
@@ -362,8 +359,7 @@ inline bool NumberField(const char* id, int* value, int step = 1, int fast = 100
 // back only when it changed; `capacity` is the number of characters the field accepts. Returns true on the frame
 // the text changed.
 inline bool TextField(const char* id, std::string* text, size_t capacity = 1024) {
-  // One buffer for the frame's edit, not one per call: a text row redraws every frame, and this is its only use
-  // of <vector>. Grown once, then reused; the copy below always writes the bytes ImGui reads.
+  // Reuse the edit buffer across frames.
   static std::vector<char> buffer;
   if (buffer.size() < capacity) buffer.resize(capacity);
   buffer[text->copy(buffer.data(), capacity - 1u)] = '\0';
@@ -388,10 +384,8 @@ inline void ReadoutValue(const char* value, float right) {
   if (gui::GetItemRectMax().x + gui::GetStyle().ItemSpacing.x <= x) {
     gui::SameLine();
     gui::SetCursorScreenPos({x, gui::GetCursorScreenPos().y});
-    SecondaryText(value);
-  } else {
-    SecondaryWrapped(value);
   }
+  SecondaryWrapped(value);
 }
 
 inline void Readout(const char* title, const char* value, float right) {
@@ -399,17 +393,14 @@ inline void Readout(const char* title, const char* value, float right) {
   ReadoutValue(value, right);
 }
 
-// A note never changes the typography of its group title.
-inline void GroupHeading(const char* title, const char* note = nullptr) {
+// A note never changes the typography of its group title. `lead` gives a group that follows other rows the
+// air above it, so groups read as groups instead of as one more row.
+inline void GroupHeading(const char* title, const char* note = nullptr, bool lead = false) {
+  if (lead) NextGap(BlockGap());
   const float right = MeasureRow().control_right;
-  {
-    StyleScope heading;
-    heading.Color(ImGuiCol_Text, tokens::kTextPrimary);
-    ImGui::PushFont(PanelBoldFont(), ImGui::GetStyle().FontSizeBase * tokens::kGroupHeadingScale);
-    gui::TextWrapped("%s", title);
-    ImGui::PopFont();
-  }
+  Heading(title, tokens::kTextPrimary, tokens::kGroupHeadingScale);
   if (note) ReadoutValue(note, right);
+  NextGap(BlockGap());
 }
 
 // Keep the switch flush with the control edge and give its label the rest of the row.
@@ -434,11 +425,10 @@ inline bool SwitchRow(const char* label, const char* id, bool* value) {
   ImDrawList* draw = ImGui::GetWindowDrawList();
   const float y = at.y + height * 0.5f;
   const float right = at.x + track_width;
-  const float left = right - track_width;
   const float radius = track_height * 0.5f;
-  draw->AddRectFilled({left, y - radius}, {right, y + radius},
+  draw->AddRectFilled({at.x, y - radius}, {right, y + radius},
                       ToU32(tokens::Mix(off, on, progress)), radius);
-  const float thumb_x = left + radius + progress * (track_width - track_height);
+  const float thumb_x = at.x + radius + progress * (track_width - track_height);
   draw->AddCircleFilled({thumb_x, y}, track_height * tokens::kSwitchThumb,
                         ToU32(tokens::Mix(tokens::kTextSecondary, tokens::kOnPrimary, progress)));
   return pressed;
@@ -720,7 +710,7 @@ inline bool ConfirmDialog(const char* id, std::string_view body, const char* can
   gui::SetNextWindowPos({display.x * 0.5f, display.y * 0.5f}, ImGuiCond_Always, {0.5f, 0.5f});
   const float inset = CardInset();
   StyleScope popup;
-  popup.Var(ImGuiStyleVar_WindowBorderSize, Hairline()).Var(ImGuiStyleVar_WindowPadding, {inset, inset});
+  popup.Var(ImGuiStyleVar_WindowRounding, SurfaceRadius()).Var(ImGuiStyleVar_WindowPadding, {inset, inset});
   constexpr auto flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize
                        | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings;
   if (!ImGui::BeginPopupModal(name.c_str(), nullptr, flags)) {
@@ -806,7 +796,7 @@ inline bool DetailOption(const char* label, std::string_view why, int index, boo
   const float selection = Animate(ImGui::GetID("##radio_selection"), selected ? 1.f : 0.f, tokens::motion::kChoiceFeedback);
   const ImVec2 lo = gui::GetItemRectMin(), hi = gui::GetItemRectMax();
   ImDrawList* draw = gui::GetWindowDrawList();
-  if (selected) draw->AddRectFilled(lo, hi, ToU32(tokens::kSelected), ControlRadius());
+  SelectionFill(draw, lo, hi, selection);
   HoverFill(draw, lo, hi, hover * tokens::kSurfaceHover.w);
 
   const float label_y = lo.y + (label_band - label_height) * 0.5f;
@@ -833,7 +823,7 @@ bool TabBar(const char* id, const std::array<const char*, Count>& english, int* 
                    const char* action, bool action_enabled, bool* action_pressed) {
   static_assert(Count > 0);
   constexpr int count = static_cast<int>(Count);
-  const float height = ImGui::GetFrameHeight();
+  const float height = SnapUp(ImGui::GetFrameHeight() + RowGap());
   const float right_edge = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
   const float pad = BlockGap();
   const float gap = RowGap();
@@ -843,22 +833,18 @@ bool TabBar(const char* id, const std::array<const char*, Count>& english, int* 
   ImVec2 hi[Count] = {};
   bool hot[Count] = {};
   bool held[Count] = {};
-  float widths[Count] = {};
-  for (int i = 0; i < count; ++i) {
-    shown[i] = gui::Display(english[i]);
-    const float regular = ImGui::CalcTextSize(shown[i].c_str()).x;
-    ImGui::PushFont(PanelBoldFont(), ImGui::GetStyle().FontSizeBase);
-    const float bold = ImGui::CalcTextSize(shown[i].c_str()).x;
-    ImGui::PopFont();
-    widths[i] = SnapUp((std::max)(regular, bold) + 2.f * pad);
-  }
   const float left_edge = ImGui::GetCursorScreenPos().x;
   const std::string action_text = gui::Display(action);
   const float action_width = SnapUp(ImGui::CalcTextSize(action_text.c_str()).x + 2.f * pad);
   const float available = (std::max)(1.f, right_edge - left_edge);
   int clicked = -1;
   for (int i = 0; i < count; ++i) {
-    const float width = (std::min)(widths[i], available);
+    shown[i] = gui::Display(english[i]);
+    const float regular = ImGui::CalcTextSize(shown[i].c_str()).x;
+    ImGui::PushFont(PanelBoldFont(), ImGui::GetStyle().FontSizeBase);
+    const float bold = ImGui::CalcTextSize(shown[i].c_str()).x;
+    ImGui::PopFont();
+    const float width = (std::min)(SnapUp((std::max)(regular, bold) + 2.f * pad), available);
     if (i != 0 && hi[i - 1].x + gap + width <= right_edge) gui::SameLine(0.f, gap);
     gui::PushID(i);
     if (ImGui::InvisibleButton("##tab", ImVec2(width, height), ImGuiButtonFlags_EnableNav)) clicked = i;
@@ -883,8 +869,9 @@ bool TabBar(const char* id, const std::array<const char*, Count>& english, int* 
     const bool selected = i == (clicked >= 0 ? clicked : *current);
     gui::PushID(i);
     const float hover = Animate(ImGui::GetID("##tab_hover"), hot[i] || held[i] ? 1.f : 0.f, tokens::motion::kHover);
+    const float selection = Animate(ImGui::GetID("##tab_selection"), selected ? 1.f : 0.f, tokens::motion::kHover);
     gui::PopID();
-    if (selected) draw->AddRectFilled(lo[i], hi[i], ToU32(tokens::kBgControl), ControlRadius());
+    SelectionFill(draw, lo[i], hi[i], selection);
     HoverFill(draw, lo[i], hi[i], hover * (held[i] ? tokens::kSurfaceActive.w : tokens::kSurfaceHover.w));
     if (selected) ImGui::PushFont(PanelBoldFont(), ImGui::GetStyle().FontSizeBase);
     const std::string label = Ellipsize(shown[i].c_str(), hi[i].x - lo[i].x - 2.f * pad);

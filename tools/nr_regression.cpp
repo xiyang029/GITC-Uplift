@@ -20,6 +20,7 @@
 #include "sources/present_motion_ring.hpp"
 #include "testing/identity_host.hpp"
 #include "testing/hud_gpu_timing.hpp"
+#include "testing/nr_pipeline.hpp"
 #include "testing/upstream_edge_aware.hpp"
 #include "testing/compact_upsampling.hpp"
 #include "testing/encode_footprint.hpp"
@@ -502,7 +503,7 @@ void PresentGpuTiming() {
     auto target = gpu.Texture(640u, 360u, DXGI_FORMAT_R8G8B8A8_UNORM, pixels.data(), 4u,
         D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
     gpu.Submit();
-    unsigned successful = 0u, sampled = 0u;
+    unsigned recordings = 0u, expected_samples = 0u, sampled = 0u;
     size_t window_samples = 0u;
     const auto consume = [&] {
       const auto samples = testing::HudGpuTimingProbe::Samples(pipeline);
@@ -516,25 +517,78 @@ void PresentGpuTiming() {
         Check(!sample.hud && !sample.fused && sample.stages == expected, "ordinary NR timing included HUD stages or lost a stage");
         Check(sample.width == 640u && sample.height == 360u && sample.TailMs() <= sample.ms[0], "ordinary NR timing has invalid extent/total");
       }
+      if (!samples.empty()) {
+        double nr_ms = 0., total_ms = 0.;
+        uint32_t stage = 0u;
+        Check(pipeline.GpuTiming(nr_ms, total_ms, stage) && stage == 2u
+            && nr_ms == samples.back().ms[static_cast<uint32_t>(color::HudGpuStage::NR)]
+            && total_ms == samples.back().ms[static_cast<uint32_t>(color::HudGpuStage::TOTAL)],
+            "panel readout differs from the latest GPU timestamp measurement");
+      }
       window_samples = samples.size();
     };
     for (unsigned i = 0u; i < 126u; ++i) {
       timeline->BeginFrame(gpu.queue.Get());
-      host.fail_next_evaluate = i == 1u;
+      host.fail_next_evaluate = i == 1u || i == 17u;
       nr::Controls controls;
       if (i == 2u) controls.intensity = 0.f;
       const auto result = pipeline.RecordPresent(gpu.list.Get(), {.resource = target.Get(), .encoding = color::Encoding::SRGB},
           controls, false, {}, {}, gpu.queue.Get());
-      Check(result.nr_applied == (i != 1u && i != 2u), "ordinary timed NR did not preserve failure/skip behaviour");
-      if (result.nr_applied) ++successful;
+      Check(result.nr_applied == (i != 1u && i != 2u && i != 17u), "ordinary timed NR did not preserve failure/skip behaviour");
+      if (i != 2u && recordings++ % 16u == 0u && result.nr_applied) ++expected_samples;
       consume();
       gpu.Submit();
     }
     timeline->BeginFrame(gpu.queue.Get()); gpu.Submit(); consume();
-    Check(sampled == successful, "ordinary NR timing included failed/skipped frames or lost successful frames");
+    Check(sampled == expected_samples && sampled == 7u, "ordinary NR timing lost its one-in-sixteen cadence or counted skipped frames");
   }
   session.OnDeviceDestroyed();
-  std::cout << "PASS default ordinary Present GPU stage timings, failure/skip filtering and report-window/ring reuse\n";
+  std::cout << "PASS ordinary Present GPU stage timings, one-in-sixteen sampling and failure/skip filtering\n";
+}
+
+void SplitGpuTiming() {
+  native_nr_test::Gpu gpu;
+  auto timeline = nr::Timeline::CreateD3D12(gpu.device.Get());
+  Check(timeline != nullptr, "split timing timeline unavailable");
+  testing::IdentityHost host;
+  nr::Session session(host, *timeline);
+  session.SetPassCount(2u);
+  session.SetEnabled(true); session.NoteFrameSize({640u, 360u});
+  for (unsigned i = 0u; i < 1000u && session.State() != nr::SessionState::ACTIVE; ++i) { session.Tick(); Sleep(1u); }
+  Check(session.State() == nr::SessionState::ACTIVE, "split timing identity session unavailable");
+  {
+    sources::NrPipeline pipeline(gpu.device.Get(), session, *timeline);
+    std::string error; Check(pipeline.Initialize(&error), error.c_str());
+    std::vector<uint8_t> pixels(size_t(640u) * 360u * 4u, 96u);
+    auto uav = gpu.Texture(640u, 360u, DXGI_FORMAT_R8G8B8A8_UNORM, pixels.data(), 4u,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    auto target = gpu.Texture(640u, 360u, DXGI_FORMAT_R8G8B8A8_UNORM, pixels.data(), 4u,
+        D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    gpu.Submit();
+    for (unsigned i = 0u; i < 33u; ++i) {
+      timeline->BeginFrame(gpu.queue.Get());
+      const std::array tokens{timeline->IssueToken()};
+      Check(pipeline.RecordUav(gpu.list.Get(), {.resource = uav.Get(), .encoding = color::Encoding::SRGB}, {}, {}, {},
+          {.slice = {.stage = 1u, .first = 0u, .count = 1u}, .set = 0u}).nr_applied, "split timed After DLSS failed");
+      double nr_ms = 0., total_ms = 0.; uint32_t stage = 99u;
+      (void)pipeline.GpuTiming(nr_ms, total_ms, stage);
+      Check(stage == 1u, "After DLSS timing was labelled as another stage");
+      Check(pipeline.RecordPresent(gpu.list.Get(), {.resource = target.Get(), .encoding = color::Encoding::SRGB}, {}, false, {},
+          {.slice = {.stage = 2u, .first = 1u, .count = 1u}, .set = 1u}, gpu.queue.Get()).nr_applied, "split timed Present failed");
+      timeline->Submit(tokens, gpu.queue.Get(), GetCurrentThreadId(), std::chrono::steady_clock::now());
+      gpu.Submit();
+      timeline->StampThread(GetCurrentThreadId());
+      timeline->ReleaseRecordings(tokens);
+    }
+    timeline->BeginFrame(gpu.queue.Get()); gpu.Submit();
+    Check(testing::HudGpuTimingProbe::Samples(pipeline, 1u).size() == 3u, "split After DLSS lost its independent sampling cadence");
+    Check(testing::HudGpuTimingProbe::Samples(pipeline, 2u).size() == 3u, "split Present was starved by the earlier stage");
+    double nr_ms = 0., total_ms = 0.; uint32_t stage = 99u;
+    Check(pipeline.GpuTiming(nr_ms, total_ms, stage) && stage == 2u && total_ms >= nr_ms,
+          "split timing did not report the named Present stage");
+  }
+  session.OnDeviceDestroyed();
+  std::cout << "PASS split After DLSS/Present independent one-in-sixteen GPU samples and stage labels\n";
 }
 
 void ColorHistory() {
@@ -831,6 +885,57 @@ void ExposureBlendRateLimitGpu() {
   std::cout << "PASS D3D12 exposure: final blend rate limit, independent meter, direct-game endpoint, drift, cuts and adaptation Off\n";
 }
 
+void DepthRingLifetime() {
+  native_nr_test::Gpu gpu;
+  uint64_t completed = 100u;
+  nr::Timeline timeline([&] { return completed; }, [](auto*, auto) {}, [](auto, auto) { return true; });
+  timeline.SetTokenProbe([](uint64_t) { return true; });
+  testing::IdentityHost host; nr::Session session(host, timeline);
+  session.SetEnabled(true); session.NoteFrameSize({640u, 360u}); session.Tick();
+  Check(session.State() == nr::SessionState::ACTIVE, "depth ring session unavailable");
+  {
+    sources::NrPipeline pipeline(gpu.device.Get(), session, timeline);
+    std::string error; Check(pipeline.Initialize(&error), error.c_str());
+    std::vector<float> values(32u * 32u, .625f);
+    auto depth = gpu.Texture(32u, 32u, DXGI_FORMAT_R32_TYPELESS, values.data(), 4u, native_nr_test::READ, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    gpu.Submit();
+    const auto unrelated = timeline.IssueToken(); timeline.Poll();  // completed, but still executable
+    std::array<uint64_t, 4> pinned{};
+    for (size_t i = 0u; i < pinned.size(); ++i) {
+      timeline.BeginFrame(gpu.queue.Get());
+      pinned[i] = timeline.IssueToken();
+      Check(pipeline.RecordDepthCopy(gpu.list.Get(), {.resource = depth.Get()}, false, {}), "depth ring initial capture failed");
+      gpu.Submit(); timeline.Poll();
+    }
+    Check(!pipeline.RecordDepthCopy(gpu.list.Get(), {.resource = depth.Get()}, false, {}), "depth ring overwrote an executable writer");
+    timeline.ReleaseRecordings(std::span<const uint64_t>{pinned}.subspan(1u));
+    const auto frames = testing::NrPipelineProbe::DepthFrames(pipeline);
+    size_t held = 0u;
+    while (held < 4u && testing::NrPipelineProbe::DepthWriter(pipeline, held).recording_token != pinned[0]) ++held;
+    Check(held < 4u, "depth ring lost writer ownership");
+    for (unsigned i = 0u; i < 16u; ++i) {
+      timeline.BeginFrame(gpu.queue.Get());
+      const auto token = timeline.IssueToken();
+      Check(pipeline.RecordDepthCopy(gpu.list.Get(), {.resource = depth.Get()}, true, {}), "unrelated executable list starved depth ring");
+      gpu.Submit(); timeline.ReleaseRecordings({&token, 1u}); timeline.Poll();
+      Check(testing::NrPipelineProbe::DepthFrames(pipeline)[held] == frames[held], "redirect overwrote the pinned writer");
+    }
+    timeline.ReleaseRecordings(pinned);
+    for (size_t i = 0u; i < 4u; ++i) testing::NrPipelineProbe::DepthRead(pipeline, i, {.frame = 101u});
+    Check(!pipeline.RecordDepthCopy(gpu.list.Get(), {.resource = depth.Get()}, false, {}), "depth ring overwrote outstanding Present reads");
+    completed = 101u; timeline.Poll();
+    const auto token = timeline.IssueToken();
+    Check(pipeline.RecordDepthCopy(gpu.list.Get(), {.resource = depth.Get()}, false, {}), "completed readers did not unblock depth ring");
+    const auto read = gpu.Readback(testing::NrPipelineProbe::DepthTexture(pipeline, 0u), native_nr_test::READ);
+    gpu.Submit();
+    Check(read.At<float>(0u, 0u) == .625f, "depth ring changed sampled depth");
+    timeline.ReleaseRecordings({&token, 1u});
+    timeline.ReleaseRecordings({&unrelated, 1u}); timeline.Poll();
+  }
+  session.OnDeviceDestroyed();
+  std::cout << "PASS production depth ring: unrelated recordings, replayable writers, slot redirection and outstanding Present readers\n";
+}
+
 void DepthCopies() {
   Gpu gpu;
   constexpr UINT width = 31u, height = 29u;
@@ -937,6 +1042,7 @@ void Pixels() {
 
 int main() {
   try {
-    GpuReportThrottle(); EncodeFootprints(); EdgeAwarePixels(); CompactFootprints(); FoveationPercentOverflowRegression(); PresentMotionWriteSlots(); PresentDlssProducer(); PresentMotionReadFallback(); Lifetime(); ProducerProofs(); RecordingBatches(); PresentGpuTiming(); ColorHistory(); Pixels(); LookHistory(); LookSceneCutGpu(); ChangeStabilizeGpu(); PerPassStrengthsGpu(); ExposureBlendRateLimitGpu(); DepthCopies(); return 0; }
+    DepthRingLifetime();
+    GpuReportThrottle(); EncodeFootprints(); EdgeAwarePixels(); CompactFootprints(); FoveationPercentOverflowRegression(); PresentMotionWriteSlots(); PresentDlssProducer(); PresentMotionReadFallback(); Lifetime(); ProducerProofs(); RecordingBatches(); PresentGpuTiming(); SplitGpuTiming(); ColorHistory(); Pixels(); LookHistory(); LookSceneCutGpu(); ChangeStabilizeGpu(); PerPassStrengthsGpu(); ExposureBlendRateLimitGpu(); DepthCopies(); return 0; }
   catch (const std::exception& e) { std::cerr << "FAIL " << e.what() << '\n'; return 1; }
 }

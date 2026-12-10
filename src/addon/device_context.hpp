@@ -78,6 +78,10 @@ struct ContextStatus {
   std::optional<color::Encoding> encoding;  // the Present path's, resolved; nullopt when unsupported
   float diffuse_white_nits = 0.f;           // effective value
   uint64_t intermediate_bytes = 0u;         // the live set; excludes sets awaiting the GPU
+  bool gpu_timing_valid = false;            // the panel's GPU readout has a sample (Direct3D 12)
+  double gpu_nr_ms = 0.0;                   // the NR stage (the model evaluates), latest sample
+  double gpu_total_ms = 0.0;                // the measured stage's recording, latest sample
+  uint32_t gpu_timing_stage = 2u;           // Before upscaling, After DLSS, Present
   bool device_lost = false;
   Placement placement = Placement::NONE;
   std::string placement_line;  // FormatPlacementLine

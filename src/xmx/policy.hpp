@@ -13,8 +13,7 @@ namespace uplift::xmx::policy {
 // EvaluateFeature has no queue to wait on, so age stands in for a fence: far more real frames than
 // any game keeps in flight.
 constexpr uint64_t kRetireAfterPairs = 16;
-// XeFG's contexts are not destroyed (the function's contract is unverified), so a game that keeps
-// resizing stops generating instead of filling the VRAM.
+// Bound retained native contexts; cached shapes remain usable at the limit.
 constexpr uint32_t kMaxContexts = 16;
 // A longer gap between real frames is a pause, not a pair to interpolate.
 constexpr uint64_t kStalePairMs = 500;

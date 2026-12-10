@@ -102,6 +102,11 @@ struct Copies {
   FrameData data{};
   bool valid{};
 };
+struct CachedContext {
+  void* context{};
+  ComPtr<ID3D12Device> device;
+  policy::ContextShape shape{};
+};
 struct State {
   ComPtr<ID3D12Device> device;
   void* context{};  // the C functions' handle: { 'DX12', XefgContext* }
@@ -124,6 +129,10 @@ struct State {
   uint64_t batchPair{};
   uint32_t batchFrames{};
   uint32_t contexts{};
+  // Keep verified handles reachable and reuse compatible shapes. Destruction of this private
+  // context ABI is not verified; never guess a destructor or free work still on the GPU.
+  std::vector<CachedContext> cachedContexts;
+  bool contextResetOwed{};
   // What the ported model can produce at all (model::kGeneratedFrames once Publish succeeded, 1 until
   // then): the ceiling Prepare chooses a context's frames from, not the context's own count.
   uint32_t modelFrames{1};
@@ -873,6 +882,10 @@ inline void ReadStamps() {
 inline bool Prepare(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* params, const D3D12_RESOURCE_DESC& output,
                     uint32_t requested) {
   auto& state = Get();
+  const auto ready = [&] {
+    if (state.refused) { state.refused = false; ClearFailure(); }
+    return true;
+  };
   uint32_t flags = 0;
   if (Value<int>(params, "DLSSG.DepthInverted", 0) != 0) flags |= kFlagDepthInverted;
   if (Value<int>(params, "DLSSG.MvecJittered", 0) != 0) flags |= kFlagMotionJittered;
@@ -888,8 +901,9 @@ inline bool Prepare(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* 
   // and that is what notices a device replaced with one of the same shape.
   if (state.context != nullptr && list == state.preparedList && width == state.width &&
       output.Height == state.height && output.Format == state.format && flags == state.flags &&
-      frames <= state.maxFrames)
-    return true;
+      frames <= state.maxFrames) {
+    return ready();
+  }
   ComPtr<ID3D12Device> device;
   if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return false;
   // A new device needs a new context even with the same shape, and so does a capacity that cannot serve
@@ -900,21 +914,31 @@ inline bool Prepare(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* 
                       state.maxFrames},
                      wanted)) {
     state.preparedList = list;
-    return true;
+    return ready();
   }
   // A shape XeFG already refused is not retried every frame; one whose shape changed is.
   if (state.refused && wanted == state.refusedShape) return false;
-  // XeFG's contexts are not destroyed (the function's contract is unverified), so a game that keeps
-  // resizing stops generating instead of filling the VRAM.
-  if (state.contexts >= policy::kMaxContexts) {
-    Fail("the game changed its output size too many times; restart the game");
-    state.failed = true;
+  const auto cached = std::find_if(state.cachedContexts.begin(), state.cachedContexts.end(),
+      [&](const CachedContext& context) { return policy::Serves(context.shape, wanted); });
+  const bool reuse = cached != state.cachedContexts.end();
+  // An unseen shape at the retention limit is refused without poisoning existing contexts.
+  // Returning to a cached size must still work, even after many resolution switches.
+  if (!reuse && state.contexts >= policy::kMaxContexts) {
+    Fail("XMX context retention limit reached for this output shape; return to a previously used size or restart the game");
+    state.refusedShape = wanted;
+    state.refused = true;
     return false;
   }
+  CachedContext restored;
+  if (reuse) {
+    restored = std::move(*cached);
+    state.cachedContexts.erase(cached);
+  }
   if (state.context != nullptr) {
+    state.cachedContexts.push_back({state.context, state.device,
+        {state.device.Get(), state.width, state.height, static_cast<uint32_t>(state.format), state.flags, state.maxFrames}});
     const auto retire = [&](ComPtr<ID3D12Resource>& resource) {
       if (resource) state.retired.Push(std::move(resource), state.pairs);
-      resource.Reset();
     };
     for (auto& frame : state.frames) {
       retire(frame.backbuffer);
@@ -926,11 +950,30 @@ inline bool Prepare(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* 
     for (auto& texture : state.outputs) retire(texture);
     // The pair's generated frames went with the old context: no evaluate of it may reuse them.
     state.batchFrames = 0;
-    state.context = nullptr;  // its commands may be in flight, so it stays alive
+    state.batchPair = 0;
+    state.lastCaptureMs = 0;
+    state.stampPendingPair = 0;
+    state.context = nullptr;
     state.lastGenerated = false;
   }
   state.device = device;
   state.preparedList = list;
+  state.contextResetOwed = true;
+  const auto use_shape = [&](uint32_t capacity) {
+    state.width = width;
+    state.height = output.Height;
+    state.format = output.Format;
+    state.flags = flags;
+    state.maxFrames = capacity;
+    state.outputDesc = output;
+    return ready();
+  };
+  if (reuse) {
+    state.context = restored.context;
+    Log("reused context " + std::to_string(width) + "x" + std::to_string(output.Height) +
+        "; retained contexts " + std::to_string(state.contexts));
+    return use_shape(restored.shape.frames);
+  }
   ++state.contexts;
   if (!LoadContext(state.device.Get())) {
     state.failed = true;
@@ -987,7 +1030,6 @@ inline bool Prepare(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* 
           Log("Intel's 2x model refused these inputs; the multi-frame model's t=1/2 frame runs instead");
         }
         frames = fallbackFrames;
-        wanted.frames = fallbackFrames;
       }
     }
   }
@@ -1006,17 +1048,7 @@ inline bool Prepare(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* 
     state.refused = true;
     return false;
   }
-  if (state.refused) {
-    state.refused = false;
-    ClearFailure();
-  }
-  state.outputDesc = output;
-  state.width = width;
-  state.height = output.Height;
-  state.format = output.Format;
-  state.flags = flags;
-  state.maxFrames = frames;
-  return true;
+  return use_shape(frames);
 }
 // True when this call produced what NGX expects.
 inline bool Generate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* params, bool& realWritten) {
@@ -1136,6 +1168,7 @@ inline bool Generate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter*
     ExecuteParams execute{};
     execute.previous = previous.data;
     execute.next = next.data;
+    if (state.contextResetOwed) execute.previous.reset = execute.next.reset = 1;
     ID3D12Resource* outputs[kMaxFrames]{};
     // Generate into owned UAV textures, then copy into the NGX outputs. Their state during XeFG
     // Execute is not part of the caller contract, so directly substituting them is unsafe.
@@ -1197,6 +1230,7 @@ inline bool Generate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter*
       if (!generated) {
         idle = policy::Idle::NoOutput;
       } else {
+        state.contextResetOwed = false;
         Counters().generated.fetch_add(1, std::memory_order_relaxed);
         g_last_generated_tick.store(GetTickCount64(), std::memory_order_relaxed);
         if (makeBatch) {

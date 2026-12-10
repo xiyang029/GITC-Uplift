@@ -119,6 +119,8 @@ class Timeline {
     uint64_t fence_ = 0u;
     bool complete_ = false;
     bool replayed_ = false;
+    bool wants_timestamp_frequency_ = false;
+    uint64_t timestamp_frequency_ = 0u;
   };
   struct SubmissionStatus {
     bool has_proof = false;
@@ -132,7 +134,9 @@ class Timeline {
     uint64_t submitted_frame = 0u;
     uint64_t fence = 0u;
   };
-  [[nodiscard]] std::shared_ptr<SubmissionProof> TrackSubmission(uint64_t token);
+  [[nodiscard]] std::shared_ptr<SubmissionProof> TrackSubmission(uint64_t token, bool timestamp_frequency = false);
+  // Captured while the native queue is alive at Submit, retained after tokens are pruned.
+  [[nodiscard]] uint64_t TimestampFrequency(const SubmissionProof* proof) const;
   [[nodiscard]] bool OrderedBefore(const SubmissionProof* proof, ID3D12CommandQueue* consumer) const;
   [[nodiscard]] SubmissionStatus InspectSubmission(const SubmissionProof* proof, ID3D12CommandQueue* consumer) const;
   // For a current-frame read, turn a signalled producer fence into queue-to-queue GPU ordering without a CPU stall.

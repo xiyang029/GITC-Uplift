@@ -4181,6 +4181,10 @@ void OnReshadeOverlay(api::effect_runtime* runtime) {
         }
         facts.frame_generation_blocks_present = (status.frame_generation.active && state.settings.fg_present == ui::Settings::FgPresent::OFF);
         facts.vram_bytes = view.runtime_bytes.value_or(0u) + view.intermediate_bytes;
+        facts.gpu_timing_valid = status.gpu_timing_valid;
+        facts.gpu_nr_ms = status.gpu_nr_ms;
+        facts.gpu_total_ms = status.gpu_total_ms;
+        facts.gpu_timing_stage = status.gpu_timing_stage;
         facts.latch_note = (state.settings.dlss_placement_blocked ? addon::LATCH_UNAVAILABLE_REASON : std::string_view());
         facts.passes_note = view.card.WorkingNote();
         facts.frame_generation_line = view.frame_generation_active ? std::string_view(view.frame_generation_line) : std::string_view();

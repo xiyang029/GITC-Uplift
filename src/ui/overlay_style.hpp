@@ -1,12 +1,6 @@
 #pragma once
 
-// The panel's style: the design tokens every control draws with (ui/overlay_widgets.hpp), and the scope that
-// lends them to ImGui's global style for exactly one panel frame.
-//
-//   - `tokens` and `icons` are the shared vocabulary for built-in and hand-drawn controls.
-//   - PanelStyle scopes those tokens to the draw in the panel's own context.
-//
-// The panel uses its own typeface and scopes its font size and spacing to its draw.
+// Shared palette, geometry and scoped ImGui styling for the panel.
 
 #include <algorithm>
 #include <array>
@@ -26,8 +20,7 @@ constexpr ImVec4 Hex(std::uint32_t rgb, float alpha = 1.f) {
                 static_cast<float>(rgb & 0xff) / 255.f, alpha);
 }
 
-// Two colours blended, `t` weighting `to`: the pressed and active surfaces are the accent showing through
-// a control, so there is one accent and no hand-picked second colour to drift away from it.
+// Blend toward `to` by `t`, including alpha.
 constexpr ImVec4 Mix(const ImVec4& from, const ImVec4& to, float t) {
   return ImVec4(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t, from.z + (to.z - from.z) * t,
                 from.w + (to.w - from.w) * t);
@@ -40,31 +33,33 @@ constexpr ImVec4 Fade(const ImVec4& color, float alpha) {
 constexpr ImVec4 kTransparent = ImVec4(0.f, 0.f, 0.f, 0.f);
 
 // Low-contrast neutral surfaces; colour is reserved for active controls and status.
-constexpr ImVec4 kBgWindow = Hex(0x0D0F13);
-constexpr ImVec4 kBgPanel = Hex(0x15171C);
-constexpr ImVec4 kBgControl = Hex(0x222429);
-constexpr ImVec4 kBgPopup = Hex(0x1C1E24);
-constexpr ImVec4 kBgControlHover = Hex(0x2B2E35);
-constexpr ImVec4 kBgControlActive = Hex(0x33363E);
-constexpr ImVec4 kBorder = Hex(0x2D3038);
+// The draw list cannot blur the game frame, so this veil gives the panel its muted glass surface.
+constexpr ImVec4 kFrostVeilTop = Hex(0x272C34, 0.82f);
+constexpr ImVec4 kFrostVeil = Hex(0x1E2228, 0.78f);
+constexpr ImVec4 kGlassCard = Hex(0xFFFFFF, 0.07f);
+constexpr ImVec4 kBgControl = Hex(0x2A2E35);
+constexpr ImVec4 kBgPopup = Hex(0x24282E);
+constexpr ImVec4 kBgControlHover = Hex(0x353A42);
+constexpr ImVec4 kBgControlActive = Hex(0x3C424C);
+constexpr ImVec4 kBorder = Hex(0xFFFFFF, 0.09f);
 constexpr ImVec4 kTextPrimary = Hex(0xF4F5F7);
 constexpr ImVec4 kTextSecondary = Hex(0xC2C5CE);
 constexpr ImVec4 kTextTertiary = Hex(0x9DA2AF);
 constexpr ImVec4 kTextFaint = Hex(0x848997);
-constexpr ImVec4 kBad = Hex(0xF18B89);
-constexpr ImVec4 kAccent = Hex(0xA1ADFF);
-constexpr ImVec4 kPrimary = Hex(0x4D5CB7);
-constexpr ImVec4 kPrimaryHover = Hex(0x5765BF);
-constexpr ImVec4 kPrimaryActive = Hex(0x424E9D);
+constexpr ImVec4 kBad = Hex(0xD99691);
+constexpr ImVec4 kAccent = Hex(0xA8B8D0);
+constexpr ImVec4 kPrimary = Hex(0x53677F);
+constexpr ImVec4 kPrimaryHover = Mix(kPrimary, kTextPrimary, 0.12f);
+constexpr ImVec4 kPrimaryActive = Mix(kPrimary, Hex(0x000000), 0.14f);
 constexpr ImVec4 kOnPrimary = Hex(0xFFFFFF);
 constexpr ImVec4 kAccentHalo = Fade(kAccent, 0.22f);
 constexpr ImVec4 kAccentStrong = Fade(kAccent, 0.70f);
-constexpr ImVec4 kSelected = Mix(kBgPanel, kAccent, 0.09f);
+constexpr ImVec4 kSelected = Fade(kAccent, 0.16f);
 constexpr ImVec4 kSurfaceHover = Fade(kTextPrimary, 0.065f);
 constexpr ImVec4 kSurfaceActive = Fade(kTextPrimary, 0.12f);
-constexpr ImVec4 kScrollbar = Fade(kTextPrimary, 0.16f);
-constexpr ImVec4 kScrollbarHover = Fade(kTextPrimary, 0.26f);
-constexpr ImVec4 kScrollbarActive = Fade(kTextPrimary, 0.36f);
+constexpr ImVec4 kScrollbar = Fade(kTextPrimary, 0.07f);
+constexpr ImVec4 kScrollbarHover = Fade(kTextPrimary, 0.13f);
+constexpr ImVec4 kScrollbarActive = Fade(kTextPrimary, 0.20f);
 constexpr ImVec4 kNavHighlight = Fade(kTextPrimary, 0.70f);
 constexpr ImVec4 kNavDim = Hex(0x000000, 0.35f);
 constexpr ImVec4 kModalDim = Hex(0x000000, 0.55f);
@@ -74,23 +69,21 @@ constexpr float kBaseFont = 13.f;      // unit reference for the existing panel 
 constexpr float kBodyFont = 19.f;      // body size in pixels at 96 DPI
 constexpr float kTitleScale = 1.22f;
 constexpr float kHeadingScale = 1.15f;
-constexpr float kGroupHeadingScale = 1.08f;
+constexpr float kGroupHeadingScale = 1.12f;
 constexpr float kDefaultDpi = 96.f;
-constexpr float kReferenceHeight = 640.f;
-constexpr float kMinFont = 14.f;
-constexpr float kMaxFont = 38.f;
+constexpr float kMaxFont = 32.f;       // ceiling for 175% desktop scaling and above
 
-// Spacing is measured in whole grid steps; all controls share the same corner radius.
+// Spacing follows a four-pixel grid. Panel, card and control radii step down with their size.
 constexpr float kGrid = 4.f;
 constexpr float kRowGap = 1.f;
 constexpr float kBlockGap = 2.f;
 constexpr float kCardInset = 3.f;
 constexpr float kCardGap = 4.f;
-constexpr float kRadius = 2.f;
-constexpr float kStroke = 0.8f;
+constexpr float kPanelRadius = 3.f;
+constexpr float kSurfaceRadius = 2.f;
+constexpr float kControlRadius = 1.f;
 constexpr float kHeaderHeightEm = 1.95f;
 constexpr float kCloseSizeEm = 1.75f;
-constexpr float kWindowMinSize = 32.f;
 constexpr float kDisabledAlpha = 0.62f;
 constexpr float kHoverFeedback = 0.70f;
 constexpr float kTooltipDelay = 0.4f;
@@ -121,11 +114,11 @@ constexpr float kSwitchHeight = 0.87f;
 constexpr float kSwitchAspect = 1.82f;
 constexpr float kSwitchThumb = 0.39f;
 
+// The panel's designed size, and the inset it keeps from the edge of the swapchain.
 constexpr float kPanelWidth = 200.f;
 constexpr float kPanelHeight = 120.f;
 constexpr float kPanelMargin = 4.f;
-constexpr float kPanelOffsetX = 6.f;
-constexpr float kPanelOffsetY = 10.f;
+constexpr float kPanelMaxScale = 2.f;  // the box stops scaling here, at twice the 96 DPI geometry
 constexpr float kTitleGrab = 40.f;
 constexpr float kColumnStackEm = 42.f;
 constexpr float kSettingsHeightShare = 0.57f;
@@ -166,33 +159,75 @@ namespace icons {
 enum class Action { Reset, Previous, Next, Close };
 }  // namespace icons
 
-// Resolution only caps the effective DPI scale; multiplying both would enlarge the panel twice on HiDPI displays.
-inline float PanelFontSize(float display_height, unsigned dpi) {
-  const float requested = tokens::kBodyFont * (dpi ? static_cast<float>(dpi) / tokens::kDefaultDpi : 1.f);
-  const float limit = std::clamp(tokens::kBodyFont * display_height / tokens::kReferenceHeight, tokens::kMinFont, tokens::kMaxFont);
-  return std::round(std::clamp(requested, tokens::kMinFont, limit));
-}
-
 // Round the scaled 4 px step once so repeated gaps stay integral at fractional font scales.
 inline float Scale() { return gui::GetFontSize() / tokens::kBaseFont; }
 inline float Px(float value) { return value * Scale(); }
-inline float GridStep(float scale) { return (std::max)(1.f, std::round(tokens::kGrid * scale)); }
-inline float Units(float count) { return GridStep(Scale()) * count; }
+inline float GridStep() { return (std::max)(1.f, std::round(tokens::kGrid * Scale())); }
+inline float Units(float count) { return std::round(GridStep() * count); }
+
+// The panel's box uses that grid too, but stops at kPanelMaxScale so it stays a panel on large displays.
+inline float PanelUnits(float count) {
+  const float step = (std::max)(1.f, std::round(tokens::kGrid * (std::min)(Scale(), tokens::kPanelMaxScale)));
+  return std::round(step * count);
+}
+// Designed size in panel units, kept one inset clear of each display edge.
+inline ImVec2 PanelBox(const ImVec2& display) {
+  const float inset = PanelUnits(tokens::kPanelMargin);
+  return {std::clamp(PanelUnits(tokens::kPanelWidth), 1.f, (std::max)(1.f, display.x - inset * 2.f)),
+          std::clamp(PanelUnits(tokens::kPanelHeight), 1.f, (std::max)(1.f, display.y - inset * 2.f))};
+}
 inline float RowGap() { return Units(tokens::kRowGap); }
 inline float BlockGap() { return Units(tokens::kBlockGap); }
 inline float CardInset() { return Units(tokens::kCardInset); }
 inline float CardGap() { return Units(tokens::kCardGap); }
-inline float SnapDown(float size) { const float step = Units(1); return std::floor(size / step) * step; }
-inline float SnapUp(float size) { const float step = Units(1); return std::ceil(size / step) * step; }
-inline float ControlRadius() { return Units(tokens::kRadius); }
-inline float Hairline() { return (std::max)(1.f, std::round(Px(tokens::kStroke))); }
+inline float SnapDown(float size) { const float step = GridStep(); return std::floor(size / step) * step; }
+inline float SnapUp(float size) { const float step = GridStep(); return std::ceil(size / step) * step; }
+inline float PanelRadius() { return Units(tokens::kPanelRadius); }
+inline float SurfaceRadius() { return Units(tokens::kSurfaceRadius); }
+inline float ControlRadius() { return Units(tokens::kControlRadius); }
 inline float HeaderHeight() { return SnapUp(gui::GetFontSize() * tokens::kHeaderHeightEm); }
 inline float CloseSize() { return SnapUp(gui::GetFontSize() * tokens::kCloseSizeEm); }
 
 inline ImU32 ToU32(const ImVec4& color) { return ImGui::GetColorU32(color); }
 
-inline void PanelSurface(ImDrawList* draw, const ImVec2& lo, const ImVec2& hi) {
-  draw->AddRectFilled(lo, hi, ToU32(tokens::kBgPanel), ControlRadius());
+// A filled plate with no outline of its own: the panel itself (the window paints no background of its own,
+// so this is what the game shows through) and the translucent pane on it, still legible through both. Areas
+// tell themselves apart by their fill level, never by a border line. The fill runs from its top colour to
+// its bottom colour (AddRectFilledMultiColor cannot round its corners, so the fill is a triangle fan over
+// the rounded outline, each vertex coloured by its height).
+inline void Plate(ImDrawList* draw, const ImVec2& lo, const ImVec2& hi, const ImVec4& fill_top,
+                  const ImVec4& fill_bottom, float radius) {
+  const float height = hi.y - lo.y;
+  if (height > 0.f && hi.x > lo.x) {
+    const float r = (std::min)(radius, (std::min)(hi.x - lo.x, height) * 0.5f);
+    const bool flat = fill_top.x == fill_bottom.x && fill_top.y == fill_bottom.y && fill_top.z == fill_bottom.z &&
+                      fill_top.w == fill_bottom.w;
+    if (flat) {
+      draw->AddRectFilled(lo, hi, ToU32(fill_top), r);
+      return;
+    }
+    const ImVec2 corners[4] = {{lo.x + r, lo.y + r}, {hi.x - r, lo.y + r}, {hi.x - r, hi.y - r}, {lo.x + r, hi.y - r}};
+    ImVec2 outline[24];
+    int count = 0;
+    for (int corner = 0; corner < 4; ++corner) {
+      const float from = (180.f + 90.f * static_cast<float>(corner)) * tokens::icon::kDegreesToRadians;
+      for (int step = 0; step < 6; ++step) {
+        const float angle = from + static_cast<float>(step) * 15.f * tokens::icon::kDegreesToRadians;
+        outline[count++] = {corners[corner].x + std::cos(angle) * r, corners[corner].y + std::sin(angle) * r};
+      }
+    }
+    // Fill flat, then recolour the new vertices by height: the gradient follows the outline exactly.
+    const int first = draw->VtxBuffer.Size;
+    draw->AddConvexPolyFilled(outline, count, ToU32(fill_top));
+    for (int i = first; i < draw->VtxBuffer.Size; ++i) {
+      ImDrawVert& vert = draw->VtxBuffer[i];
+      const float t = std::clamp((vert.pos.y - lo.y) / height, 0.f, 1.f);
+      // The outer antialiasing vertices must stay transparent after recolouring.
+      const bool fringe = (vert.col & IM_COL32_A_MASK) == 0u;
+      vert.col = ToU32(tokens::Mix(fill_top, fill_bottom, t));
+      if (fringe) vert.col &= ~IM_COL32_A_MASK;
+    }
+  }
 }
 
 // Small, ID-backed transitions keep animation state with ImGui's window and disappear with it.
@@ -214,9 +249,7 @@ inline float Animate(ImGuiID id, float target, float duration) {
 
 constexpr float EaseOut(float t) { return 1.f - (1.f - t) * (1.f - t); }
 
-// Pushes and pops in one object, so a return from the middle of a panel cannot leave a colour or a variable
-// on ReShade's stacks. The named pairs are the two control roles the panel draws: its primary action, and a
-// quiet icon button.
+// Restore style stacks on every return path.
 class StyleScope {
  public:
   StyleScope() = default;
@@ -271,8 +304,8 @@ struct SlotColor {
 constexpr SlotColor kPalette[] = {
     {ImGuiCol_Text, tokens::kTextPrimary},
     {ImGuiCol_TextDisabled, tokens::kTextFaint},
-    {ImGuiCol_WindowBg, tokens::kBgWindow},
-    {ImGuiCol_ChildBg, tokens::kBgPanel},
+    {ImGuiCol_WindowBg, tokens::kTransparent},  // painted by Plate
+    {ImGuiCol_ChildBg, tokens::kGlassCard},
     {ImGuiCol_PopupBg, tokens::kBgPopup},
     {ImGuiCol_Border, tokens::kBorder},
     {ImGuiCol_BorderShadow, tokens::kTransparent},
@@ -310,14 +343,14 @@ inline void ApplyPanelStyle() {
   style.WindowBorderSize = 0.f;
   style.ChildBorderSize = 0.f;
   style.FrameBorderSize = 0.f;
-  style.PopupBorderSize = Hairline();
+  style.PopupBorderSize = 0.f;
 
   const float step = RowGap();
-  style.WindowRounding = ControlRadius();
-  style.ChildRounding = ControlRadius();
-  style.PopupRounding = ControlRadius();
+  style.WindowRounding = PanelRadius();
+  style.ChildRounding = SurfaceRadius();
+  style.PopupRounding = SurfaceRadius();
   style.ScrollbarRounding = ControlRadius();
-  style.WindowPadding = ImVec2(CardInset(), CardInset());
+  style.WindowPadding = ImVec2(CardGap(), CardInset());
   style.FramePadding = ImVec2(BlockGap(), RowGap());
   style.FrameRounding = ControlRadius();
   style.GrabRounding = ControlRadius();
@@ -326,7 +359,6 @@ inline void ApplyPanelStyle() {
 
   style.ScrollbarSize = step;
   style.ScrollbarPadding = 0.f;
-  style.WindowMinSize = ImVec2(Px(tokens::kWindowMinSize), Px(tokens::kWindowMinSize));
 
   style.DisabledAlpha = tokens::kDisabledAlpha;
   style.HoverDelayNormal = tokens::kTooltipDelay;
@@ -338,13 +370,15 @@ inline void ApplyPanelStyle() {
 
 }  // namespace detail
 
-// Keep nested font and style overrides scoped to the panel frame.
+// The panel's type and style, scoped to its frames. The type follows the display's DPI alone: a resize may clip or
+// uncover the panel, but it never rescales the words and controls inside it.
 class PanelStyle {
  public:
-  explicit PanelStyle(float font_size) : saved_(ImGui::GetStyle()) {
+  explicit PanelStyle(unsigned dpi) : saved_(ImGui::GetStyle()) {
+    const float scale = dpi != 0 ? static_cast<float>(dpi) / tokens::kDefaultDpi : 1.f;
     auto& style = ImGui::GetStyle();
     style.FontScaleMain = style.FontScaleDpi = 1.f;
-    ImGui::PushFont(nullptr, font_size);
+    ImGui::PushFont(nullptr, std::round((std::min)(tokens::kBodyFont * scale, tokens::kMaxFont)));
     detail::ApplyPanelStyle();
   }
   PanelStyle(const PanelStyle&) = delete;

@@ -1,8 +1,13 @@
 #include <Windows.h>
 #include <d3d11.h>
+#include <wincodec.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <string>
+#include <vector>
 
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
@@ -17,6 +22,62 @@ using Microsoft::WRL::ComPtr;
 using namespace uplift::ui;
 
 uint32_t pressed_key = 0;
+
+// The veil is judged over a real frame: a translucent plate shows nothing of itself against a clear colour. Drop any
+// screenshot as backdrop.jpg beside the executable and the preview uses it; without one the window keeps its clear colour.
+struct Backdrop {
+  ComPtr<ID3D11ShaderResourceView> view;
+  ImVec2 size{};
+
+  void Load(ID3D11Device* device) {
+    wchar_t module[MAX_PATH] = {};
+    const DWORD length = GetModuleFileNameW(nullptr, module, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) return;
+    std::wstring folder(module, length);
+    folder.resize(folder.rfind(L'\\') + 1);
+    ComPtr<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return;
+    // Beside the executable, else the source tree's copy: the build output sits two levels under the repository root.
+    for (const wchar_t* suffix : {L"backdrop.jpg", L"..\\..\\tools\\ui_preview\\backdrop.jpg"}) {
+      if (Decode(device, factory.Get(), folder + suffix)) return;
+    }
+  }
+
+  bool Decode(ID3D11Device* device, IWICImagingFactory* factory, const std::wstring& path) {
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand,
+                                                  &decoder))) return false;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    ComPtr<IWICFormatConverter> converter;
+    UINT width = 0, height = 0;
+    if (FAILED(decoder->GetFrame(0, &frame)) || FAILED(factory->CreateFormatConverter(&converter))
+        || FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
+                                        WICBitmapPaletteTypeCustom))
+        || FAILED(converter->GetSize(&width, &height)) || width == 0 || height == 0) return false;
+    const UINT stride = width * 4u;
+    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(stride) * height);
+    if (FAILED(converter->CopyPixels(nullptr, stride, static_cast<UINT>(pixels.size()), pixels.data()))) return false;
+    const D3D11_TEXTURE2D_DESC desc = {.Width = width, .Height = height, .MipLevels = 1u, .ArraySize = 1u,
+                                       .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .SampleDesc = {1u, 0u},
+                                       .Usage = D3D11_USAGE_IMMUTABLE, .BindFlags = D3D11_BIND_SHADER_RESOURCE};
+    const D3D11_SUBRESOURCE_DATA initial = {.pSysMem = pixels.data(), .SysMemPitch = stride};
+    ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(device->CreateTexture2D(&desc, &initial, &texture))
+        || FAILED(device->CreateShaderResourceView(texture.Get(), nullptr, &view))) return false;
+    size = ImVec2(static_cast<float>(width), static_cast<float>(height));
+    return true;
+  }
+
+  // Cover the window, cropped to its aspect rather than stretched.
+  void Draw() const {
+    if (view.Get() == nullptr) return;
+    const ImVec2 room = ImGui::GetIO().DisplaySize;
+    const float scale = (std::max)(room.x / size.x, room.y / size.y);
+    const ImVec2 at((room.x - size.x * scale) * 0.5f, (room.y - size.y * scale) * 0.5f);
+    ImGui::GetBackgroundDrawList()->AddImage(static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(view.Get())), at,
+                                            ImVec2(at.x + size.x * scale, at.y + size.y * scale));
+  }
+};
 
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
   if ((message == WM_KEYDOWN || message == WM_SYSKEYDOWN) && !(lparam & (1LL << 30))) {
@@ -69,6 +130,8 @@ bool RunPreview(HWND window) {
 
   const bool win32_ready = ImGui_ImplWin32_Init(window);
   const bool dx11_ready = win32_ready && ImGui_ImplDX11_Init(device.Get(), context.Get());
+  Backdrop backdrop;
+  if (dx11_ready) backdrop.Load(device.Get());
   bool ok = dx11_ready;
   if (ok) {
     Settings settings;
@@ -127,6 +190,7 @@ bool RunPreview(HWND window) {
       ImGui_ImplDX11_NewFrame();
       ImGui_ImplWin32_NewFrame();
       ImGui::NewFrame();
+      backdrop.Draw();
       const auto now = std::chrono::steady_clock::now();
       ExpireKeyCapture(&state, now);
       const auto key = std::exchange(pressed_key, 0u);
@@ -190,7 +254,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   AdjustWindowRect(&rect, style, FALSE);
   HWND window = CreateWindowExW(0, class_name, L"GITC Uplift UI Preview", style, CW_USEDEFAULT, CW_USEDEFAULT,
                                 rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr, instance, nullptr);
+  // The backdrop fixture is decoded through WIC, which wants an apartment of its own.
+  const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   const bool ok = window && RunPreview(window);
+  if (SUCCEEDED(com)) CoUninitialize();
   if (IsWindow(window)) DestroyWindow(window);
   if (!ok) MessageBoxW(nullptr, L"Could not start or render the Direct3D 11 preview.", L"GITC Uplift UI Preview", MB_OK | MB_ICONERROR);
   return ok ? 0 : 1;

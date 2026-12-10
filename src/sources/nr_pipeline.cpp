@@ -234,8 +234,13 @@ bool NrPipeline::MakeDepthCopies(size_t first, size_t end, nr::Size size) {
 
 void NrPipeline::RetireDepthCopies() {
   for (size_t index = 0u; index < depth_copies_.textures.size(); ++index) {
-    if (depth_copies_.textures[index] && !timeline_.IsComplete(depth_copies_.last_use[index])) {
-      timeline_.ReleaseAfter(depth_copies_.last_use[index], [retired = depth_copies_.textures[index]] {});
+    if (!depth_copies_.textures[index]) continue;
+    const Texture retired = depth_copies_.textures[index];
+    if (!timeline_.IsComplete(depth_copies_.last_write[index])) {
+      timeline_.ReleaseAfter(depth_copies_.last_write[index], [retired] {});
+    }
+    if (!timeline_.IsComplete(depth_copies_.last_read[index])) {
+      timeline_.ReleaseAfter(depth_copies_.last_read[index], [retired] {});
     }
   }
   depth_copies_ = {};
@@ -566,6 +571,31 @@ void NrPipeline::PollExposureChecks() {
   }
 }
 
+std::shared_ptr<color::HudGpuTimingD3D12>& NrPipeline::EnsureTiming(uint32_t stage) {
+  auto& timing = stage_timing_[stage];
+  if (stage_timing_tried_[stage]) return timing;
+  stage_timing_tried_[stage] = true;
+  auto timer = std::make_shared<color::HudGpuTimingD3D12>(stage);
+  if (timer->Initialize(device_.Get())) {
+    timing = std::move(timer);
+  } else {
+    nr::Log(nr::LogLevel::WARN, "NR GPU stage timing unavailable; NR continues without timestamps");
+  }
+  return timing;
+}
+
+color::HudGpuTimingD3D12* NrPipeline::BeginTiming(uint32_t stage, ID3D12GraphicsCommandList* list, nr::Size size, DXGI_FORMAT format) {
+  auto& timer = EnsureTiming(stage);
+  timing_source_ = timer;
+  return timer && timer->Begin(list, false, size.width, size.height, format, false) ? timer.get() : nullptr;
+}
+
+bool NrPipeline::GpuTiming(double& nr_ms, double& total_ms, uint32_t& stage) const {
+  const auto source = timing_source_.lock();
+  stage = source ? source->Stage() : 2u;
+  return source && source->Latest(nr_ms, total_ms);
+}
+
 void NrPipeline::RecordMeter(ID3D12GraphicsCommandList* list, uint32_t slot, color::MeterPass pass, const ExposureChoice& exposure) {
   ID3D12Resource* const state = set_->exposure.state.Get();
   pass.state = state;
@@ -868,6 +898,26 @@ bool NrPipeline::Encode(ID3D12GraphicsCommandList* list, uint32_t slot, color::E
   return encoded;
 }
 
+// One recording's GPU timing (the panel's readout): TOTAL spans the recording, the
+// NR stage brackets the Session's evaluates. Samples use the recording's existing completion and
+// capture its real queue's frequency at submission.
+struct RecordingTimingScope {
+  color::HudGpuTimingD3D12* timer = nullptr;
+  ID3D12GraphicsCommandList* list = nullptr;
+  nr::Timeline& timeline;
+  nr::Mark mark;
+  ID3D12CommandQueue* queue = nullptr;
+  bool applied = false;
+  ~RecordingTimingScope() {
+    if (!timer) return;
+    timer->Finish(list, applied);
+    timer->TrackPresent(timeline, mark, queue);
+  }
+  void StampNr(bool end) {
+    if (timer) timer->Stamp(list, color::HudGpuStage::NR, end);
+  }
+};
+
 PipelineResult NrPipeline::RecordPresent(ID3D12GraphicsCommandList* list, const PresentTarget& target,
                                          const nr::Controls& controls, bool reset_hint, const WorkLayout& layout, const ChainPart& part,
                                          ID3D12CommandQueue* queue) {
@@ -936,31 +986,13 @@ PipelineResult NrPipeline::RecordPresent(ID3D12GraphicsCommandList* list, const 
   const ExposureChoice exposure = ChooseExposure(target.encoding, nullptr, 1.f);
   ID3D12Resource* const source_copy = set_->intermediates.source_copy.Get();
   auto* const hud = separate_source ? target.hud_composer : nullptr;
-  // Begin polls ordinary recordings below; drain old samples here only when it will not run.
-  if (present_timing_ && (hud || !queue)) present_timing_->Poll();
-  if (!hud && !present_timing_tried_ && queue) {
-    present_timing_tried_ = true;
-    auto timer = std::make_unique<color::HudGpuTimingD3D12>();
-    if (timer->Initialize(device_.Get())) {
-      present_timing_ = std::move(timer);
-    } else nr::Log(nr::LogLevel::WARN, "NR GPU present timing unavailable; NR continues without timestamps");
+  // Drain ordinary samples when this recording uses the HUD timer.
+  if (stage_timing_[2] && (hud || !queue)) stage_timing_[2]->Poll();
+  auto* timer = !hud && queue ? BeginTiming(2u, list, size, description.Format) : nullptr;
+  if (hud || !queue) {
+    timing_source_ = hud ? hud->TimingSource() : stage_timing_[2];
   }
-  // This recording is submitted by the existing Present host. Its frame timeline protects the queries too.
-  struct PresentTimingScope {
-    color::HudGpuTimingD3D12* timer;
-    ID3D12GraphicsCommandList* list;
-    nr::Timeline& timeline;
-    nr::Mark mark;
-    ID3D12CommandQueue* queue;
-    bool applied = false;
-    ~PresentTimingScope() {
-      if (!timer) return;
-      timer->Finish(list, applied);
-      timer->TrackPresent(timeline, mark, queue);
-    }
-  } present_timing{!hud && queue && present_timing_
-      && present_timing_->Begin(list, false, size.width, size.height, description.Format, false) ? present_timing_.get() : nullptr,
-      list, timeline_, timeline_.MarkNow(), queue};
+  RecordingTimingScope present_timing{timer, list, timeline_, timeline_.MarkNow(), queue};
   if (hud) hud->BeginTiming(list);
   const auto timing = [&](color::HudGpuStage stage, bool end) {
     if (hud) hud->Timing(list, stage, end);
@@ -1048,7 +1080,7 @@ PipelineResult NrPipeline::RecordPresent(ID3D12GraphicsCommandList* list, const 
       const size_t copy = *depth_pick.slot;
       inputs.depth = {.resource = depth_copies_.textures[copy].Get()};  // full subrect: the copy is the depth's own region
       inputs.depth_inverted = depth_copies_.inverted[copy] ? 1 : 0;
-      depth_copies_.last_use[copy] = slot_marks_[slot];
+      depth_copies_.last_read[copy] = slot_marks_[slot];
     }
   }
   if (motion_source != MotionSource::LAUNCHPAD && launchpad_motion_.texture) {
@@ -1294,6 +1326,7 @@ PipelineResult NrPipeline::RecordUav(ID3D12GraphicsCommandList* list, const UavT
   if (!EnsureChange(reduced || foveated || look_plan.shape || look_plan.change)) return {.reason = nr::SkipReason::OUT_OF_MEMORY};
   const bool look_ready = EnsureLook(look_plan);
   CommitSlot(slot, true);
+  RecordingTimingScope timing{BeginTiming(1u, list, size, description.Format), list, timeline_, slot_marks_[slot]};
   const float input_scale = color::InputScale(target.encoding, target.diffuse_white_nits, config_.fixes.linear_unit_nits);
   NoteEncoding(target.encoding, input_scale);
   const uint32_t options = ShaderOptions(config_.fixes);
@@ -1369,7 +1402,9 @@ PipelineResult NrPipeline::RecordUav(ID3D12GraphicsCommandList* list, const UavT
   if (!Encode(list, slot, encode, nr_inputs.motion.resource == nullptr)) return {.recorded = true, .reason = nr::SkipReason::ENCODE_FAILED, .motion_source = motion_source};
   // 3. NR uses the motion in the same coordinates as the encoded input.
   const bool look_reset = (nr_inputs.reset_hint || set_->intermediates.reset_pending);  // Evaluate pays the owed reset off
+  timing.StampNr(false);
   const nr::EvaluateResult evaluated = Evaluate(list, slot, nr_inputs, controls, part.slice);
+  timing.StampNr(true);
   if (evaluated.output == nullptr) {
     return {.recorded = true, .reason = evaluated.reason, .from_session = nr::SessionWroteMessage(evaluated.reason),
             .motion_source = motion_source, .motion_scale_x = inputs.motion_scale_x, .motion_scale_y = inputs.motion_scale_y, .first_pass_reset = evaluated.first_pass_reset};
@@ -1399,6 +1434,7 @@ PipelineResult NrPipeline::RecordUav(ID3D12GraphicsCommandList* list, const UavT
     return {.recorded = true, .reason = nr::SkipReason::DECODE_FAILED, .motion_source = motion_source,
             .motion_scale_x = inputs.motion_scale_x, .motion_scale_y = inputs.motion_scale_y, .first_pass_reset = evaluated.first_pass_reset};
   }
+  timing.applied = true;
   return {.recorded = true, .nr_applied = true, .passes_run = evaluated.passes_run, .reason = evaluated.reason,
           .from_session = nr::SessionWroteMessage(evaluated.reason), .motion_source = motion_source,
           .motion_scale_x = inputs.motion_scale_x, .motion_scale_y = inputs.motion_scale_y, .first_pass_reset = evaluated.first_pass_reset,
@@ -1460,6 +1496,7 @@ PipelineResult NrPipeline::RecordPreSr(ID3D12GraphicsCommandList* list, const Ua
   if (!EnsureChange(reduced || foveated || look_plan.shape || look_plan.change)) return {.reason = nr::SkipReason::OUT_OF_MEMORY};
   const bool look_ready = EnsureLook(look_plan);
   CommitSlot(slot, true);
+  RecordingTimingScope timing{BeginTiming(0u, list, size, description.Format), list, timeline_, slot_marks_[slot]};
   const float input_scale = color::InputScale(color.encoding, color.diffuse_white_nits, config_.fixes.linear_unit_nits);
   NoteEncoding(color.encoding, input_scale);
   const uint32_t options = ShaderOptions(config_.fixes);
@@ -1498,7 +1535,9 @@ PipelineResult NrPipeline::RecordPreSr(ID3D12GraphicsCommandList* list, const Ua
   if (!Encode(list, slot, encode, nr_inputs.motion.resource == nullptr)) return {.recorded = true, .reason = nr::SkipReason::ENCODE_FAILED};
   // 3. NR on the canvas (or the unpadded work image).
   const bool look_reset = (nr_inputs.reset_hint || set_->intermediates.reset_pending);  // Evaluate pays the owed reset off
+  timing.StampNr(false);
   const nr::EvaluateResult evaluated = Evaluate(list, slot, nr_inputs, controls, part.slice);
+  timing.StampNr(true);
   if (evaluated.output == nullptr) {
     return {.recorded = true, .reason = evaluated.reason, .from_session = nr::SessionWroteMessage(evaluated.reason),
             .motion_source = motion_source, .motion_scale_x = inputs.motion_scale_x, .motion_scale_y = inputs.motion_scale_y};
@@ -1552,6 +1591,7 @@ PipelineResult NrPipeline::RecordPreSr(ID3D12GraphicsCommandList* list, const Ua
     return {.recorded = true, .reason = nr::SkipReason::DECODE_FAILED, .motion_source = motion_source,
             .motion_scale_x = inputs.motion_scale_x, .motion_scale_y = inputs.motion_scale_y};
   }
+  timing.applied = true;
   return {.recorded = true, .nr_applied = true, .passes_run = evaluated.passes_run, .reason = evaluated.reason,
           .from_session = nr::SessionWroteMessage(evaluated.reason), .motion_source = motion_source,
           .motion_scale_x = inputs.motion_scale_x, .motion_scale_y = inputs.motion_scale_y};
@@ -1704,12 +1744,18 @@ bool NrPipeline::RecordDepthCopy(ID3D12GraphicsCommandList* list, const nr::Boun
     }
     depth_copies_.size = size;
   }
-  const size_t index = PresentMotionSlotOf(frame, depth_copies_.slots);
-  if (!timeline_.IsComplete(depth_copies_.last_use[index])) {
-    // No growth (2026-11-07): the depth is not worth four more full-size textures, and a busy slot loses only this frame's copy -- the present falls
-    // back to the newest copy within its age, and DLSSNR.Depth is optional (NR runs on its own estimate without it).
-    return false;
+  std::array<uint8_t, MOTION_COPY_SLOTS> writable{};
+  for (size_t index = 0u; index < depth_copies_.slots; ++index) {
+    writable[index] = timeline_.IsReusable(depth_copies_.last_write[index])
+        && timeline_.IsExecutionComplete(depth_copies_.last_read[index]);
   }
+  const auto selected = PickPresentMotionWriteSlot(
+      std::span<const uint64_t>{depth_copies_.frames.data(), depth_copies_.slots},
+      std::span<const uint8_t>{writable.data(), depth_copies_.slots}, PresentMotionSlotOf(frame, depth_copies_.slots));
+  // Keep four textures, but use any safe slot. Only its own replayable writer and outstanding readers own a slot;
+  // an unrelated old executable game list must not permanently exhaust the ring.
+  if (!selected) return false;
+  const size_t index = *selected;
   CommitSlot(slot, true);
   ID3D12Resource* const target = depth_copies_.textures[index].Get();
   // Like the direct After DLSS input, depth is already a compute-readable DLSS input. A Load uses the same
@@ -1720,7 +1766,7 @@ bool NrPipeline::RecordDepthCopy(ID3D12GraphicsCommandList* list, const nr::Boun
   depth_copies_.frames[index] = copied ? frame : 0u;
   depth_copies_.inverted[index] = inverted;
   depth_copies_.producers[index] = producer;
-  depth_copies_.last_use[index] = slot_marks_[slot];
+  depth_copies_.last_write[index] = slot_marks_[slot];
   return copied;
 }
 

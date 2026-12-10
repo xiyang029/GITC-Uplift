@@ -210,6 +210,13 @@ void Run() {
     const auto adopted = Snapshot().counters.executeLists;
     Adopt(direct.Get());
     Check(Snapshot().counters.executeLists == adopted && direct.refs == 2, "repeated adoption was not idempotent");
+    auto& dropped = NewList();
+    Adopt(dropped.Get());
+    Check(dropped.refs == 2 && dropped.Get()->Release() == 1, "temporary list retention fixture failed");
+    Adopt(direct.Get());  // common already-adopted path must still collect abandoned private lists
+    Check(dropped.refs == 0 && dropped.table[kDispatch] == reinterpret_cast<void*>(&Dispatch)
+        && !FindTable(dropped.table)->complete.load(), "known-list fast path retained an abandoned private list");
+    std::cout << "PASS dropped private list reclaimed and hooks restored through known-list fast path" << std::endl;
     direct.Get()->Dispatch(1, 1, 1);
     Check(direct.dispatches == 1 && driverLaunches == 0, "unrecognized dispatch was replaced");
     Bind(direct.Get(), heap.Get());
@@ -350,7 +357,7 @@ void Run() {
     Initialize(wrapperTable);
     VirtualProtect(wrapperTable.data(), sizeof(wrapperTable), protection, &unused);
     for (auto& record : gTables) Check(Retire(record), "private list retirement failed");
-    for (const auto& list : lists) Check(list->refs == 1, "adopted list reference leaked");
+    for (const auto& list : lists) Check(list->refs == (list.get() == &dropped ? 0u : 1u), "adopted list reference leaked");
 }
 
 // Optional hardware oracle, in a fresh process: production Launch unwraps both objects, creates

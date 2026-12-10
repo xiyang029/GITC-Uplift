@@ -31,6 +31,8 @@
 namespace uplift::ngx_hooks { struct DlssFrame; }
 namespace uplift::color { class HudComposerD3D12; }
 
+namespace uplift::testing { struct NrPipelineProbe; }
+
 namespace uplift::sources {
 class DlssFrameHost;
 
@@ -195,6 +197,9 @@ class NrPipeline final : private nr::PassResolver {
   // Depth input: the depth copies alone, the same way -- for a caller whose Present group went away without waiting for a drain to OFF.
   void ReleaseDepthCopies() { RetireDepthCopies(); }
   [[nodiscard]] uint64_t HeldBytes() const;
+  // The panel's GPU readout: model inference and the latest recorded stage from the newest completed
+  // Direct3D 12 timestamp sample, without smoothing. False until a sample has been read back.
+  [[nodiscard]] bool GpuTiming(double& nr_ms, double& total_ms, uint32_t& stage) const;
   // A DLSS Output format RecordUav can write: DescribeUavFormat knows it and the device stores to it.
   [[nodiscard]] bool SupportsUavTarget(DXGI_FORMAT format) const;
   // The look stage, the colour fixes, the mask and passes 2..10 for the next recordings.
@@ -211,6 +216,7 @@ class NrPipeline final : private nr::PassResolver {
 
  private:
   friend struct uplift::testing::HudGpuTimingProbe;
+  friend struct uplift::testing::NrPipelineProbe;
   using Texture = Microsoft::WRL::ComPtr<ID3D12Resource>;
   // The look stage's surfaces (sources::LookPlan), apart from the main set so that the look never restarts
   // NR's history. Freed like the main set: at once when the GPU is done with them, else at their mark.
@@ -311,6 +317,8 @@ class NrPipeline final : private nr::PassResolver {
   // The meter (and, for Auto's check, the copy of its state into the readback ring) before the encode.
   void RecordMeter(ID3D12GraphicsCommandList* list, uint32_t slot, color::MeterPass pass, const ExposureChoice& exposure);
   void PollExposureChecks();  // reads the samples the GPU has passed into the set's auto_exposure
+  std::shared_ptr<color::HudGpuTimingD3D12>& EnsureTiming(uint32_t stage);
+  color::HudGpuTimingD3D12* BeginTiming(uint32_t stage, ID3D12GraphicsCommandList* list, nr::Size size, DXGI_FORMAT format);
   struct MaskBinding { ID3D12Resource* texture = nullptr; DXGI_FORMAT format = DXGI_FORMAT_R16G16B16A16_FLOAT; };
   MaskBinding BoundMask(uint32_t slot, ID3D12Resource* shared);
   AfterNr RecordAfterNr(ID3D12GraphicsCommandList* list, uint32_t slot, const color::EncodePass& encode,
@@ -398,7 +406,8 @@ class NrPipeline final : private nr::PassResolver {
     std::array<std::shared_ptr<nr::Timeline::SubmissionProof>, MOTION_COPY_SLOTS> producers;
     std::array<uint64_t, MOTION_COPY_SLOTS> frames = {};  // the frame each copy was made for; 0 = none
     size_t slots = PRESENT_MOTION_MIN_SLOTS;
-    std::array<nr::Mark, MOTION_COPY_SLOTS> last_use = {};
+    std::array<nr::Mark, MOTION_COPY_SLOTS> last_write = {};  // replayable game recording
+    std::array<nr::Mark, MOTION_COPY_SLOTS> last_read = {};   // one-shot Present execution
     nr::Size size;
     std::array<bool, MOTION_COPY_SLOTS> inverted = {};
     bool warned_format = false;
@@ -467,8 +476,10 @@ class NrPipeline final : private nr::PassResolver {
   nr::Session& session_;
   nr::Timeline& timeline_;
   color::ColorPipeline color_;
-  std::unique_ptr<color::HudGpuTimingD3D12> present_timing_;
-  bool present_timing_tried_ = false;
+  // Independent sampling and readouts for Before upscaling, After DLSS and Present.
+  std::array<std::shared_ptr<color::HudGpuTimingD3D12>, 3> stage_timing_;
+  std::array<bool, 3> stage_timing_tried_ = {};
+  std::weak_ptr<const color::HudGpuTimingD3D12> timing_source_;  // the current route; never owns the composer
   std::array<StageSet, STAGE_SETS> sets_;
   StageSet* set_ = &sets_[0];  // the recording's (ChainPart::set)
   std::array<nr::Mark, color::ColorPipeline::RING_SLOTS> slot_marks_ = {};

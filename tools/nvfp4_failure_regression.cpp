@@ -13,7 +13,7 @@
 
 namespace {
 void Check(bool yes, const char* why) { if (!yes) throw std::runtime_error(why); }
-void Hr(HRESULT result) { if (FAILED(result)) throw std::runtime_error("D3D12 test setup failed"); }
+inline void Hr(HRESULT value) { if (FAILED(value)) throw std::runtime_error("D3D12 failure: " + std::to_string(value)); }
 unsigned launches = 0;
 NvAPI_Status launchResult = NVAPI_OK;
 NvAPI_Status __cdecl Driver(ID3D12GraphicsCommandList*, const NVAPI_CU_KERNEL_LAUNCH_PARAMS*, NvU32) {

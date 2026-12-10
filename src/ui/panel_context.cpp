@@ -1,5 +1,7 @@
 #include "ui/panel_context.hpp"
 
+#include <Windows.h>
+
 #include <imgui.h>
 #include <imgui_internal.h>
 
@@ -78,12 +80,22 @@ bool PanelContext::DrawFrame(const PanelInput& input, PanelFrameSink& sink, void
     LoadPanelTypeface();
   }
   auto& io = ImGui::GetIO();
-  io.DisplaySize = {input.width, input.height};
+  // Lay out in client pixels so a stretched swapchain cannot distort the panel.
+  ImVec2 display(input.width, input.height);
+  RECT client{};
+  if (window && GetClientRect(static_cast<HWND>(window), &client) && client.right > client.left && client.bottom > client.top) {
+    display = {static_cast<float>(client.right - client.left), static_cast<float>(client.bottom - client.top)};
+  }
+  const ImVec2 scale(input.width / display.x, input.height / display.y);
+  const bool scaled = scale.x != 1.f || scale.y != 1.f;
+  io.DisplaySize = display;
   io.DeltaTime = (std::max)(input.dt, 0.0001f);
   // Normally the host has already processed its input. Keep trickling only while replaying a short click.
   io.ConfigInputTrickleEventQueue = !ImGui::GetCurrentContext()->InputEventsQueue.empty();
   io.AddFocusEvent(input.focused);
-  io.AddMousePosEvent(input.mouse_x, input.mouse_y);
+  ImVec2 mouse(input.mouse_x, input.mouse_y);
+  if (scaled && ImGui::IsMousePosValid(&mouse)) mouse = {mouse.x / scale.x, mouse.y / scale.y};
+  io.AddMousePosEvent(mouse.x, mouse.y);
   for (int i = 0; i < IM_ARRAYSIZE(input.mouse_down); ++i) {
     // ReShade retains the release when a whole click happens between polls. Queue the missing
     // down before the up so ImGui can deliver them on separate frames at the sampled position.
@@ -113,10 +125,18 @@ bool PanelContext::DrawFrame(const PanelInput& input, PanelFrameSink& sink, void
     state->panel_drew = false;  // Do not block game input when the panel could not be rendered.
     return edited;
   }
-  for (const auto* list : data.CmdLists) {
+  for (auto* list : data.CmdLists) {
+    // Convert vertices and clipping together back to the host display coordinates.
+    if (scaled) {
+      for (auto& vertex : list->VtxBuffer) {
+        vertex.pos.x *= scale.x;
+        vertex.pos.y *= scale.y;
+      }
+    }
     for (const auto& cmd : list->CmdBuffer) {
       if (cmd.UserCallback || !cmd.ElemCount || cmd.GetTexID() == ImTextureID_Invalid) continue;
-      const float clip[] = {cmd.ClipRect.x, cmd.ClipRect.y, cmd.ClipRect.z, cmd.ClipRect.w};
+      const float clip[] = {cmd.ClipRect.x * scale.x, cmd.ClipRect.y * scale.y,
+                            cmd.ClipRect.z * scale.x, cmd.ClipRect.w * scale.y};
       sink.Draw(cmd.GetTexID(), clip, list->VtxBuffer.Data + cmd.VtxOffset,
                 {list->IdxBuffer.Data + cmd.IdxOffset, cmd.ElemCount});
     }

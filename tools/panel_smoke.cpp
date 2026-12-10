@@ -1,3 +1,6 @@
+#include <Windows.h>
+#include <imgui.h>
+#include <vector>
 #include <array>
 #include <cmath>
 #include <iostream>
@@ -26,8 +29,16 @@ class Sink final : public uplift::ui::PanelFrameSink {
             std::span<const unsigned short> indices) override {
     Check(textures.contains(texture) && vertices && !indices.empty(), "invalid panel draw");
     for (unsigned i = 0; i < 4; ++i) Check(std::isfinite(clip[i]), "non-finite panel clipping");
+    if (capture) {
+      for (auto index : indices) {
+        const auto& pos = vertices[index].pos;
+        geometry.push_back({pos.x, pos.y, clip[0], clip[1], clip[2], clip[3]});
+      }
+    }
     ++draws;
   }
+  bool capture = false;
+  std::vector<std::array<float, 6>> geometry;
   unsigned draws = 0;
  private:
   uint64_t next = 0;
@@ -59,6 +70,11 @@ int main() try {
   Check(live_card.resolution == "Custom 50 %", "card custom scale differs from 2.1.0");
   Check(live_card.note == "Frame generation: on (3x, NGX)", "card lost the 2.1.0 FG note and source");
   Check(live_card.footer == "Direct3D 12 · 1/1 pass · VRAM 412 MiB", "card no longer shows total VRAM only");
+  card_facts.gpu_timing_valid = true;
+  card_facts.gpu_nr_ms = 3.42;
+  card_facts.gpu_total_ms = 5.10;
+  Check(BuildLiveCard(card_facts, card_setup).footer == "Direct3D 12 · 1/1 pass · VRAM 412 MiB · On Present: NR 3.42 ms / stage 5.10 ms",
+        "card footer lost the GPU timing readout");
   card_facts.chain_note = "rerouted";
   Check(BuildLiveCard(card_facts, card_setup).note == "rerouted", "FG overrode the chain note");
   card_facts.passes_note = "limited passes";
@@ -189,8 +205,8 @@ int main() try {
     input.mouse_released[0] = false;
   };
   // Points inside the first tab and close button in the 1920x1080 fixture at 96 DPI.
-  constexpr float general_x = 80.f, general_y = 140.f;
-  constexpr float close_x = 1194.f, close_y = 99.f;
+  constexpr float general_x = 80.f, general_y = 111.f;
+  constexpr float close_x = 1182.f, close_y = 63.f;
   click(general_x, general_y);
   Check(state.panel_tab == 0, "mouse click did not select the General tab");
   const auto quick_click = [&](float x, float y) {
@@ -213,6 +229,42 @@ int main() try {
   for (unsigned frame = 0; frame != 20; ++frame) panel.DrawFrame(input, sink, nullptr, view, &settings, &state);
   click(close_x, close_y);
   Check(!state.panel_open, "mouse click did not close the reopened panel");
+  panel.Suspend();
+  // A real client rect exercises the stretch correction, including clipping and hit testing.
+  struct TestWindow {
+    HWND handle = CreateWindowExW(0, L"STATIC", L"Uplift panel scaling regression", WS_POPUP, 0, 0, 1920, 1080,
+        nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    ~TestWindow() { if (handle) DestroyWindow(handle); }
+  } window;
+  Check(window.handle != nullptr, "could not create scaling fixture window");
+  settings.language = Language::ENGLISH;
+  state.panel_tab = 5;
+  OpenPanel(&state);
+  input.mouse_x = input.mouse_y = -100.f;
+  for (unsigned i = 0; i < 30; ++i) panel.DrawFrame(input, sink, window.handle, view, &settings, &state);
+  sink.capture = true;
+  panel.DrawFrame(input, sink, window.handle, view, &settings, &state);
+  const auto baseline = sink.geometry;
+  sink.geometry.clear();
+  constexpr float sx = 2.f, sy = .5f;
+  input.width *= sx; input.height *= sy;
+  panel.DrawFrame(input, sink, window.handle, view, &settings, &state);
+  Check(!baseline.empty() && baseline.size() == sink.geometry.size(), "stretch changed panel geometry count");
+  for (size_t i = 0; i < baseline.size(); ++i) {
+    for (size_t component = 0; component < 6; ++component) {
+      const float scale = component % 2 == 0 ? sx : sy;
+      Check(std::abs(sink.geometry[i][component] - baseline[i][component] * scale) < .05f,
+          "stretch did not transform panel vertices and clipping together");
+    }
+  }
+  sink.capture = false;
+  input.mouse_x = general_x * sx; input.mouse_y = general_y * sy;
+  panel.DrawFrame(input, sink, window.handle, view, &settings, &state);
+  input.mouse_down[0] = true;
+  panel.DrawFrame(input, sink, window.handle, view, &settings, &state);
+  input.mouse_down[0] = false;
+  panel.DrawFrame(input, sink, window.handle, view, &settings, &state);
+  Check(state.panel_tab == 0, "stretched window mouse hit testing missed General tab");
   panel.Suspend();
   std::cout << "PASS 2.1.0 status cards, motion-copy fallback/recovery, actions and note priority, upstream diagnostic-note priority, all six panel tabs in English and Chinese, mouse clicks, atlas lifecycle and valid draw geometry\n";
   return 0;

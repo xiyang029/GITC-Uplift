@@ -55,15 +55,61 @@ void Upload(Gpu& gpu, ID3D12Resource* image, const void* pixels, unsigned pixelB
   Barrier(gpu.list.Get(), image, D3D12_RESOURCE_STATE_COPY_DEST, state);
   gpu.uploads.push_back(std::move(upload));
 }
+void ContextResizeSmoke(Gpu& gpu) {
+  // Run actual factory/Init/Execute calls after returning to a previously used shape, not only
+  // fake handles. Submit each pair so failure attribution does not depend on queue backlog.
+  const auto initialContexts = generator::Get().contexts;
+  uint32_t contextsAfterFirstCycle = 0;
+  unsigned generated = 0;
+  for (unsigned segment = 0; segment < 8; ++segment) {
+    const unsigned width = segment % 2 ? 640u : 800u, height = segment % 2 ? 360u : 450u;
+    std::vector<uint32_t> colors(size_t(width) * height);
+    std::vector<float> depths(size_t(width) * height, .5f), motion(size_t(width) * height * 2u, 0.f);
+    auto color = gpu.Texture(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, nullptr, 4, READ);
+    auto depth = gpu.Texture(width, height, DXGI_FORMAT_R32_FLOAT, depths.data(), 4, generator::kInputState, D3D12_RESOURCE_FLAG_NONE);
+    auto mvec = gpu.Texture(width, height, DXGI_FORMAT_R32G32_FLOAT, motion.data(), 8, generator::kInputState, D3D12_RESOURCE_FLAG_NONE);
+    auto output = gpu.Texture(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, nullptr, 4, UAV);
+    Parameters params;
+    params.Set("DLSSG.Backbuffer", color.Get()); params.Set("DLSSG.Depth", depth.Get());
+    params.Set("DLSSG.MVecs", mvec.Get()); params.Set("DLSSG.OutputInterpolated", output.Get());
+    params.Set("DLSSG.MultiFrameCount", 5u);
+    params.Set("DLSSG.MvecScaleX", 1.f); params.Set("DLSSG.MvecScaleY", 1.f);
+    std::array<float, 16> projection{};
+    projection[0] = 1.f; projection[5] = float(width) / height; projection[10] = 1.0001f;
+    projection[11] = 1.f; projection[14] = -.10001f;
+    params.Set("DLSSG.CameraViewToClip", static_cast<void*>(projection.data()));
+    for (unsigned pair = 0; pair < 4; ++pair) {
+      for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < width; ++x)
+        colors[y * width + x] = Pixel(x + .5, y + .5, pair, width, height);
+      Upload(gpu, color.Get(), colors.data(), 4, READ);
+      for (unsigned index = 1; index <= 5; ++index) {
+        params.Set("DLSSG.MultiFrameIndex", index); bool realWritten = false;
+        Check(generator::Generate(gpu.list.Get(), &params, realWritten), "Generate refused a resized/cached context");
+        if (pair > 0) {
+          Check(generator::Get().lastGenerated, "cached context did not resume actual generation");
+          ++generated;
+        }
+      }
+      gpu.Submit();
+    }
+    Check(!generator::Get().contextResetOwed, "cached context never consumed its history reset");
+    if (segment == 1) contextsAfterFirstCycle = generator::Get().contexts;
+    if (segment > 1) Check(generator::Get().contexts == contextsAfterFirstCycle, "size switching kept allocating native contexts");
+  }
+  Check(generator::Get().contexts <= initialContexts + 2u, "repeated shapes exceeded native context bound");
+  std::cout << "PASS real XMX cached-context Execute: 8 size switches, " << generated
+            << " generated frames, retained contexts " << generator::Get().contexts << '\n';
+}
 }
 int main(int argc, char** argv) { try {
-  Check(argc == 7 || argc == 10, "usage: benchmark runtime-dir output-dir width height generated-frames atlas[0/1] [pairs warmup batch-size]");
+  Check(argc == 7 || argc == 10 || (argc == 11 && std::string_view(argv[10]) == "--resize"),
+        "usage: benchmark runtime-dir output-dir width height generated-frames atlas[0/1] [pairs warmup batch-size [--resize]]");
   const std::filesystem::path runtime = std::filesystem::absolute(argv[1]), output = std::filesystem::absolute(argv[2]);
   const unsigned width = std::stoul(argv[3]), height = std::stoul(argv[4]), frames = std::stoul(argv[5]);
   const bool atlas = std::stoul(argv[6]) != 0;
-  const unsigned pairs = argc == 10 ? std::stoul(argv[7]) : 40;
-  const unsigned warmup = argc == 10 ? std::stoul(argv[8]) : 8;
-  const unsigned batchSize = argc == 10 ? std::stoul(argv[9]) : 1;
+  const unsigned pairs = argc >= 10 ? std::stoul(argv[7]) : 40;
+  const unsigned warmup = argc >= 10 ? std::stoul(argv[8]) : 8;
+  const unsigned batchSize = argc >= 10 ? std::stoul(argv[9]) : 1;
   Check(pairs >= 2 && pairs <= 512 && warmup < pairs - 1 && batchSize >= 1 && batchSize <= pairs, "invalid sample count/batch size");
   Check(width >= 640 && height >= 360 && width <= 3840 && height <= 2160 && frames >= 1 && frames <= 5, "invalid benchmark dimensions/count");
   std::filesystem::create_directories(output);
@@ -188,5 +234,6 @@ int main(int argc, char** argv) { try {
     << ", \"cuda_launches\": " << route.counters.launches << ", \"cuda_fallbacks\": " << route.counters.fallbacks << "\n}\n";
   std::cout << "RESULT gpu pair mean " << mean << " us, generated " << generated << ", repeated " << repeated
             << ", CUDA launches " << route.counters.launches << ", fallbacks " << route.counters.fallbacks << '\n';
+  if (argc == 11) ContextResizeSmoke(gpu);
   return repeated == 0 && generated != 0 ? 0 : 2;
 } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; } }

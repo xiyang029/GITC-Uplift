@@ -27,6 +27,13 @@ std::string SavedNote(std::string_view preference) {
   return std::format("Saved: {}; it runs again by itself when it can.", preference);
 }
 
+// A condition the row cannot satisfy, said in the danger colour where its control would have been.
+void WarnText(const char* text) {
+  style::StyleScope warn;
+  warn.Color(ImGuiCol_Text, style::tokens::kBad);
+  gui::TextWrapped("%s", text);
+}
+
 bool DrawReset(const SettingDescriptor& descriptor, Settings& settings, OverlayState& state, const SetupView& setup) {
   if (descriptor.section == SettingSection::TOP || IsDefault(settings, descriptor)) return false;
   // The row's end slot as RowLabel measured it: an undo arrow in the secondary colour, the accent while the
@@ -190,11 +197,12 @@ bool DrawRow(const SettingDescriptor& descriptor, const OverlayView& view, Setti
   // Keep faces: its rows where it cannot run, and the face mask's view (in Advanced, far from the switch) while it is off.
   const bool keep_faces_row = (descriptor.key == "KeepFaces" || descriptor.key == "FaceProtection" || descriptor.key == "LightingScale"
                                || descriptor.key == "ShowFaceMask" || keep_faces_tuning || keep_faces_here);
+  // Skin structure reaches NR only through the character-mask path; with the mask off the row is inert,
+  // so it greys like the other rows that do nothing (the Keep faces twin forces its own mask and skin value).
   const std::string_view white_unavailable = DiffuseWhiteUnavailable(view.encoding);
   const std::string_view fix_unavailable = ColorFixUnavailable(descriptor.key, view.encoding);
   const std::string_view disabled_reason =
       ((descriptor.flags & setting_flags::NETWORK_PRESET) != 0u && view.legacy_runtime)                   ? std::string_view("NR 310.8 only provides the Legacy network.")
-      : (descriptor.key == "MaskBlendMode" && view.legacy_runtime)           ? std::string_view("NR 310.8 does not support native mask blend mode.")
       : (descriptor.key == "StateRestore" && !view.dlss_unavailable.empty())   ? std::string_view(view.dlss_unavailable)
       : (descriptor.key == "UseD3D9Ex" && !view.d3d9ex_unavailable.empty())    ? std::string_view(view.d3d9ex_unavailable)
       : (descriptor.key == "VulkanNr" && !view.vulkan_nr_unavailable.empty()) ? std::string_view(view.vulkan_nr_unavailable)
@@ -202,6 +210,7 @@ bool DrawRow(const SettingDescriptor& descriptor, const OverlayView& view, Setti
       : (!fix_unavailable.empty())                                               ? fix_unavailable
       : (descriptor.key == "AllowCrossQueuePasses" && !view.cross_queue_passes_available) ? std::string_view("Only for 64-bit Direct3D 12 games")
       : (keep_faces_row && !view.keep_faces_unavailable.empty())               ? std::string_view(view.keep_faces_unavailable)
+      : (SkinStructureUnavailable(descriptor, *settings))              ? std::string_view("Skin structure needs the character mask on.")
       : (descriptor.key == "ShowFaceMask" && !settings->keep_faces)            ? std::string_view("Turn on Keep faces (Look) first")
                                                                                : std::string_view();
   // Contextual notes belong to the detail pane; unavailable reasons are shown separately there.
@@ -609,8 +618,7 @@ bool DrawDlssReflexTab(const OverlayView& view, Settings* settings, OverlayState
     if (descriptor.section != SettingSection::DLSS_REFLEX || descriptor.kind == SettingKind::KEY) continue;
     if (sizeof(void*) != 8 && descriptor.key == "ReflexFpsCapEnabled") continue;
     if (const char* const next = DlssReflexGroup(descriptor.key); next != nullptr && next != group) {
-      if (group != nullptr) widgets::NextGap(style::BlockGap());
-      widgets::GroupHeading(next);
+      widgets::GroupHeading(next, nullptr, group != nullptr);
       group = next;
     }
     const char* label = nullptr;
@@ -626,8 +634,7 @@ bool DrawDlssReflexTab(const OverlayView& view, Settings* settings, OverlayState
                                                   &view.fg_multiplier_line, &view.dynamic_mfg_line, &view.frame_rate_line,
                                                   &view.reflex_live_line,   &view.xmx_live_line};
   if (std::ranges::any_of(live, [](const std::string* line) { return !line->empty(); })) {
-    widgets::NextGap(style::BlockGap());
-    widgets::GroupHeading("Currently");
+    widgets::GroupHeading("Currently", nullptr, true);
     for (const std::string* line : live) {
       if (!line->empty()) widgets::SecondaryWrapped(line->c_str());
     }
@@ -640,8 +647,7 @@ bool DrawSetupGroups(const OverlayView& view, Settings* settings, OverlayState* 
   changed |= DrawMotionRow(view, settings, state);
   widgets::NextGap(style::BlockGap());
   changed |= DrawRow(*FindSetting("PassCount"), view, settings, state);
-  widgets::NextGap(style::BlockGap());
-  widgets::GroupHeading("NR processing", "Pass 1 defaults");
+  widgets::GroupHeading("NR processing", "Pass 1 defaults", true);
   changed |= DrawRow(*FindSetting("Preset"), view, settings, state);
   changed |= DrawRow(*FindSetting("ResolutionMode"), view, settings, state);
   changed |= DrawRow(*FindSetting("ResolutionScale"), view, settings, state);
@@ -666,13 +672,11 @@ bool DrawSetupGroups(const OverlayView& view, Settings* settings, OverlayState* 
 
 bool DrawLookGroups(const OverlayView& view, Settings* settings, OverlayState* state) {
   bool changed = false;
-  widgets::NextGap(style::BlockGap());
-  widgets::GroupHeading("Image", "Pass 1");
+  widgets::GroupHeading("Image", "Pass 1", true);
   for (const char* key : {"Style", "Intensity", "LocalStructure", "LocalTone"}) {
     changed |= DrawRow(*FindSetting(key), view, settings, state);
   }
-  widgets::NextGap(style::BlockGap());
-  widgets::GroupHeading("Characters");
+  widgets::GroupHeading("Characters", nullptr, true);
   for (const char* key : {"AutoMask", "SkinStructure", "KeepFaces", "FaceProtection", "LightingScale"}) {
     changed |= DrawRow(*FindSetting(key), view, settings, state);
   }
@@ -782,9 +786,7 @@ bool DrawHotkeyButton(const OverlayView& view, const SettingDescriptor& descript
       }
     }
     if (!state->capturing_hotkey.empty() && state->hotkey_conflict) {
-      style::StyleScope scope;
-      scope.Color(ImGuiCol_Text, style::tokens::kBad);
-      gui::TextWrapped("Hotkey already in use.");
+      WarnText("Hotkey already in use.");
     }
     return changed;
   }
@@ -877,6 +879,10 @@ bool DrawPanelTabs(const OverlayView& view, Settings* settings, OverlayState* st
   bool reset = false;
   if (widgets::TabBar("##panel_tabs", panel::kNames, &tab, label, enabled, &reset)) {
     state->panel_tab = tab;
+    // Start the slide/fade on the click frame itself: DrawOverlayWindow would otherwise restart it next
+    // frame, flashing the new tab at full alpha for one frame before the transition begins.
+    state->panel_tab_transition_started = ImGui::GetTime();
+    state->panel_animation_tab = tab;
     state->panel_focus.clear();
     if (tab == panel::LOOK) state->panel_focus = "Source";
   }
@@ -1005,8 +1011,7 @@ void DrawSafetyPanel(const OverlayView& view, Settings* settings, OverlayState* 
   widgets::Heading("SAFETY LATCH ACTIVE", style::tokens::kBad);
   for (const auto& lock : view.safety_locks) {
     gui::PushID(lock.feature.data());
-    widgets::NextGap(style::BlockGap());
-    widgets::GroupHeading(lock.feature.data());
+    widgets::GroupHeading(lock.feature.data(), nullptr, true);
     gui::TextWrapped("%s", lock.reason.c_str());
     if (lock.setting != nullptr) {
       if (settings->*(lock.setting) == lock.restore_value) {
@@ -1036,17 +1041,13 @@ bool DrawGeneralTab(const OverlayView& view, Settings* settings, OverlayState* s
   changed |= DrawHotkeyButton(view, *FindSetting("PanelKey"), &settings->panel_key, state, settings->enable_key, reflex_key);
   if (settings->panel_key == 0x24u) {
     // ReShade consumes its own overlay key before an add-on sees the press, so Home can never reach this panel.
-    style::StyleScope scope;
-    scope.Color(ImGuiCol_Text, style::tokens::kBad);
-    gui::TextWrapped("Home is ReShade's own overlay key, so it cannot open this panel. Pick another key here.");
+    WarnText("Home is ReShade's own overlay key, so it cannot open this panel. Pick another key here.");
   }
   if constexpr (sizeof(void*) == 8) {
     widgets::NextGap(style::BlockGap());
     changed |= DrawHotkeyButton(view, *FindSetting("ReflexFpsCapKey"), &settings->reflex_fps_cap_key, state, settings->enable_key, settings->panel_key);
     if (HotkeyInUse(settings->reflex_fps_cap_key, settings->enable_key, settings->panel_key)) {
-      style::StyleScope scope;
-      scope.Color(ImGuiCol_Text, style::tokens::kBad);
-      gui::TextWrapped("Reflex hotkey conflicts with another binding.");
+      WarnText("Reflex hotkey conflicts with another binding.");
     }
   }
   widgets::NextGap(style::BlockGap());
@@ -1077,24 +1078,18 @@ bool DrawLayersTab(const OverlayView& view, Settings* settings, OverlayState* st
   bool changed = false;
   changed |= DrawRows(view, settings, state, {"ShapeResult"});
   if (settings->look.enabled) {
-    widgets::NextGap(style::BlockGap());
-    widgets::GroupHeading("Strength and colour");
+    widgets::GroupHeading("Strength and colour", nullptr, true);
     changed |= DrawRows(view, settings, state, {"EditStrength", "Brighten", "Darken", "ResultColor", "HueShift"});
-    widgets::NextGap(style::BlockGap());
-    widgets::GroupHeading("Tonal range");
+    widgets::GroupHeading("Tonal range", nullptr, true);
     changed |= DrawRows(view, settings, state, {"Shadows", "Midtones", "Highlights"});
-    widgets::NextGap(style::BlockGap());
-    widgets::GroupHeading("Limits");
+    widgets::GroupHeading("Limits", nullptr, true);
     changed |= DrawRows(view, settings, state, {"MaxBrighten", "MaxDarken", "MaxColorChange"});
-    widgets::NextGap(style::BlockGap());
-    widgets::GroupHeading("Detail and stability");
+    widgets::GroupHeading("Detail and stability", nullptr, true);
     changed |= DrawRows(view, settings, state, {"LargeScaleTone", "FineDetail", "DetailRadius", "HaloSuppression", "Stabilize", "StabilizeMs", "StabilizeDetail"});
   }
-  widgets::NextGap(style::BlockGap());
-  widgets::GroupHeading("NR change");
+  widgets::GroupHeading("NR change", nullptr, true);
   changed |= DrawRows(view, settings, state, {"StabilizeChange"});
-  widgets::NextGap(style::BlockGap());
-  widgets::GroupHeading("Mask and HUD");
+  widgets::GroupHeading("Mask and HUD", nullptr, true);
   changed |= DrawRows(view, settings, state, {"Mask", "UICorrection"});
   return changed;
 }
@@ -1103,7 +1098,8 @@ bool DrawLayersTab(const OverlayView& view, Settings* settings, OverlayState* st
 // additional pass look. The reset button in the tab bar restores all three sections at once.
 bool DrawLookTab(const OverlayView& view, Settings* settings, OverlayState* state) {
   bool changed = false;
-  changed |= DrawRows(view, settings, state, {"MaskBlendMode"});
+  // MaskBlendMode is not drawn: it only takes effect when a game ControlMask is bound, which no
+  // Uplift pass does, so the row would be a dead control. The INI key stays (the schema still loads it).
   changed |= DrawStageRow(view, settings, state);
   changed |= DrawSetupGroups(view, settings, state);
   changed |= DrawLookGroups(view, settings, state);
@@ -1114,9 +1110,8 @@ bool DrawLookTab(const OverlayView& view, Settings* settings, OverlayState* stat
     const auto pass_key = [pass](const char* suffix) { return std::format("Pass{}{}", pass, suffix); };
     const PassStageRow& stage_row = view.setup.pass_stages[pass - 2u];
     gui::PushID(static_cast<int>(pass));
-    widgets::NextGap(style::BlockGap());
     const std::string label = std::format("Pass {}", pass);
-    widgets::GroupHeading(label.c_str());
+    widgets::GroupHeading(label.c_str(), nullptr, true);
     changed |= DrawPassStageRow(*FindSetting(pass_key("Stage")), view, settings, state);
     changed |= DrawRow(*FindSetting(pass_key("Preset")), view, settings, state);
     if (stage_row.starts_group && stage_row.runs != SourcePick::BEFORE_UPSCALING) {
@@ -1144,16 +1139,13 @@ bool DrawFixesTab(const OverlayView& view, Settings* settings, OverlayState* sta
   const bool white_in_exposure = DiffuseWhiteInExposureGroup(*settings);
   if (!white_in_exposure) changed |= DrawRows(view, settings, state, {"DiffuseWhiteNits"});
   changed |= DrawRows(view, settings, state, {"TransferStrength", "ColorStrength"});
-  widgets::NextGap(style::BlockGap());
-  widgets::GroupHeading("Exposure");
+  widgets::GroupHeading("Exposure", nullptr, true);
   changed |= DrawRows(view, settings, state, {"InputExposure"});
   if (white_in_exposure) changed |= DrawRows(view, settings, state, {"DiffuseWhiteNits"});
   changed |= DrawRows(view, settings, state, {"AutoExposureBlend", "ExposureAdapt", "AdaptBrighterStops", "AdaptDarkerStops"});
-  widgets::NextGap(style::BlockGap());
-  widgets::GroupHeading("Colour conversion");
+  widgets::GroupHeading("Colour conversion", nullptr, true);
   changed |= DrawRows(view, settings, state, {"LinearUnitNits", "SourcePrimaries", "NeuralTransfer", "ChromaClamp", "NearBlackGuard"});
-  widgets::NextGap(style::BlockGap());
-  widgets::GroupHeading("Motion and game state");
+  widgets::GroupHeading("Motion and game state", nullptr, true);
   changed |= DrawRows(view, settings, state, {"MotionScaleX", "MotionScaleY", "ChainedHistory", "StateRestore"});
   return changed;
 }
@@ -1223,9 +1215,8 @@ void DrawRuntimeDiagnostics(const OverlayView& view, const Settings& settings, O
     }
     for (uint32_t n = 0; n < group.count && group.first + n < view.pass_models.size(); ++n) {
       const uint32_t pass = group.first + n;
-      widgets::NextGap(style::BlockGap());
       const auto label = std::format("Pass {}", pass + 1u);
-      widgets::GroupHeading(label.c_str(), NR_STAGE_NAMES[i]);
+      widgets::GroupHeading(label.c_str(), NR_STAGE_NAMES[i], true);
       const auto& model = view.pass_models[pass];
       const char* network = model.network == nr::RecordedNetwork::LEGACY ? "Legacy"
           : model.network == nr::RecordedNetwork::SMALL_FP8 ? "Small FP8"
@@ -1260,18 +1251,14 @@ void DrawRuntimeDiagnostics(const OverlayView& view, const Settings& settings, O
 
 bool DrawAdvancedTab(const OverlayView& view, Settings* settings, OverlayState* state) {
   bool changed = false;
-  const auto next_group = [](const char* title) {
-    widgets::NextGap(style::CardInset());
-    widgets::GroupHeading(title);
-  };
   widgets::GroupHeading("Routing");
   changed |= DrawRows(view, settings, state, {"NativeNrMode", "PresentWithFrameGen", "BeforeFGMotion", "HideHudless", "VulkanNr", "AllowCrossQueuePasses", "UseD3D9Ex"});
-  next_group("Memory and recovery");
+  widgets::GroupHeading("Memory and recovery", nullptr, true);
   changed |= DrawRows(view, settings, state, {"VramCheck", "BudgetMarginMB", "GraceSeconds", "AutoResume", "AutoRetry"});
-  next_group("Runtime and logging");
+  widgets::GroupHeading("Runtime and logging", nullptr, true);
   changed |= DrawRows(view, settings, state, {"SnippetPath", "NgxHooks", "ForeignNr", "LogLevel", "ShowNvIndicator"});
   if (settings->keep_faces) {
-    next_group("Face mask tuning");
+    widgets::GroupHeading("Face mask tuning", nullptr, true);
     changed |= DrawRows(view, settings, state, {"ShowFaceMask", "FaceMaskThreshold", "FaceMaskFull", "FaceMaskStrength", "FaceMaskSoftness", "FaceEdgeFalloff",
                                                "FaceLightingDensity", "FaceSpeckSize", "FaceFillSkin", "FaceFillRadius", "FaceFillTolerance"});
   }
@@ -1337,21 +1324,30 @@ bool DrawPanel(const OverlayView& view, Settings* settings, OverlayState* state)
     style::StyleScope transition;
     transition.Var(ImGuiStyleVar_Alpha, gui::GetStyle().Alpha * tab_eased);
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + style::Units(style::tokens::motion::kTabOffset) * (1.f - tab_eased));
-    const float total = (std::max)(1.f, style::SnapDown(gui::GetContentRegionAvail().x));
-    const float gutter = style::BlockGap();
-    const float body_height = (std::max)(1.f, style::SnapDown(gui::GetContentRegionAvail().y));
+    const ImVec2 available = gui::GetContentRegionAvail();
+    const float gutter = style::CardGap();
+    const auto fit = [](float size) { return (std::max)(1.f, style::SnapDown(size)); };
+    const float total = fit(available.x);
+    const float body_height = fit(available.y);
     const bool stacked = total < style::tokens::kColumnStackEm * gui::GetFontSize();
-    const float settings_height = stacked ? (std::max)(1.f, style::SnapDown((body_height - gutter) * style::tokens::kSettingsHeightShare)) : body_height;
-    const float detail_height = stacked ? (std::max)(1.f, body_height - gutter - settings_height) : body_height;
-    const float right_width = stacked ? total : style::SnapDown((total - gutter) * style::tokens::kDetailWidthShare);
-    const float left_width = stacked ? total : total - right_width - gutter;
+    float settings_height = body_height;
+    float detail_height = body_height;
+    float left_width = total;
+    float right_width = total;
+    if (stacked) {
+      settings_height = fit((body_height - gutter) * style::tokens::kSettingsHeightShare);
+      detail_height = fit(body_height - gutter - settings_height);
+    } else {
+      right_width = style::SnapDown((total - gutter) * style::tokens::kDetailWidthShare);
+      left_width = total - right_width - gutter;
+    }
 
+    style::StyleScope columns;
+    columns.Var(ImGuiStyleVar_WindowPadding, {style::CardInset(), style::CardInset()});
+    constexpr auto flags = ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_NavFlattened;
     // The wheel is handled by hand inside each column (ScrollColumnWithWheel); NoScrollWithMouse keeps ImGui from
     // scrolling them a second time under the pointer.
     {
-      style::StyleScope column;
-      column.Var(ImGuiStyleVar_WindowPadding, {style::CardInset(), style::CardInset()});
-      constexpr auto flags = ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_NavFlattened;
       gui::PushID(state->panel_tab);  // each tab keeps its own scroll offset and navigation history
       if (gui::BeginChild("##panel_left", ImVec2(left_width, settings_height), flags,
                           ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollWithMouse)) {
@@ -1376,9 +1372,6 @@ bool DrawPanel(const OverlayView& view, Settings* settings, OverlayState* state)
     if (stacked) widgets::NextGap(gutter);
     else gui::SameLine(0.f, gutter);
     {
-      style::StyleScope column;
-      column.Var(ImGuiStyleVar_WindowPadding, {style::CardInset(), style::CardInset()});
-      constexpr auto flags = ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_NavFlattened;
       const ImVec2 pane_min = gui::GetCursorScreenPos();
       const float pane_bottom = pane_min.y + detail_height;
       float background_bottom = pane_bottom;
@@ -1394,7 +1387,8 @@ bool DrawPanel(const OverlayView& view, Settings* settings, OverlayState* state)
       gui::EndChild();
       // The parent's draw list is rendered before its child. Size the surface to the content without
       // changing the scroll viewport or moving a control as the focused setting changes.
-      style::PanelSurface(gui::GetWindowDrawList(), pane_min, {pane_min.x + right_width, background_bottom});
+      style::Plate(gui::GetWindowDrawList(), pane_min, {pane_min.x + right_width, background_bottom},
+                   style::tokens::kGlassCard, style::tokens::kGlassCard, style::SurfaceRadius());
     }
     detail = {};
     changed |= DrawEnableWarning(settings, state, view.dlss_explicit);
@@ -1411,9 +1405,9 @@ bool DrawOverlayWindow(const OverlayView& view, Settings* settings, OverlayState
   static const auto get_window_dpi = reinterpret_cast<GetWindowDpi>(
       GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
   const UINT dpi = get_window_dpi && window_handle ? get_window_dpi(static_cast<HWND>(window_handle)) : 0u;
-  // Panel coordinates are relative to the input display, whose origin is (0, 0).
   const ImVec2 room = gui::GetIO().DisplaySize;
-  const style::PanelStyle panel_style(style::PanelFontSize(room.y, dpi));
+  const style::PanelStyle panel_style(dpi);
+  const ImVec2 size = style::PanelBox(room);  // needs the panel font pushed by panel_style
   const double now = ImGui::GetTime();
   if (state->panel_intro_started < 0.0) state->panel_intro_started = now;
   if (state->panel_animation_tab < 0) {
@@ -1424,36 +1418,34 @@ bool DrawOverlayWindow(const OverlayView& view, Settings* settings, OverlayState
   }
   const float intro_progress = std::clamp(static_cast<float>((now - state->panel_intro_started) / style::tokens::motion::kIntro), 0.f, 1.f);
   const float intro_eased = style::EaseOut(intro_progress);
-  // Wide enough for both columns at the panel's font size, bounded by the available display area.
-  const float width = std::clamp(room.x - style::Units(style::tokens::kPanelMargin), 1.f, style::Units(style::tokens::kPanelWidth));
-  const float height = std::clamp(room.y - style::Units(style::tokens::kPanelMargin), 1.f, style::Units(style::tokens::kPanelHeight));
   if (!state->panel_position_set) {
-    state->panel_x = std::clamp((room.x - width) * 0.5f, 0.f, style::Units(style::tokens::kPanelOffsetX));
-    state->panel_y = std::clamp((room.y - height) * 0.5f, 0.f, style::Units(style::tokens::kPanelOffsetY));
+    state->panel_x = style::PanelUnits(style::tokens::kPanelMargin);
+    state->panel_y = state->panel_x;
     state->panel_position_set = true;
   }
-  // Keep a useful piece of the draggable title band reachable, rather than requiring the whole panel to stay on-screen.
-  const float header_height = style::HeaderHeight();
-  const float close_width = style::CloseSize();
-  const float title_grab = (std::min)(style::Units(style::tokens::kTitleGrab), (std::max)(1.f, width - close_width - style::RowGap()));
-  const float min_x = close_width + style::RowGap() + title_grab - width;
-  const float max_x = room.x - title_grab;
-  state->panel_x = std::clamp(state->panel_x, (std::min)(0.f, min_x), (std::max)(0.f, max_x));
-  state->panel_y = std::clamp(state->panel_y, 0.f, (std::max)(0.f, room.y - header_height));
-  gui::SetNextWindowPos(ImVec2(state->panel_x, state->panel_y + style::Units(style::tokens::motion::kIntroOffset) * (1.f - intro_eased)), ImGuiCond_Always);
-  gui::SetNextWindowSize(ImVec2(width, height), ImGuiCond_Always);
+  // A panel that hangs off an edge keeps its title band on screen, so it can always be dragged back.
+  const float grab = (std::min)(style::PanelUnits(style::tokens::kTitleGrab), size.x);
+  const float min_x = grab - size.x;
+  state->panel_x = std::clamp(state->panel_x, min_x, (std::max)(min_x, room.x - grab));
+  state->panel_y = std::clamp(state->panel_y, 0.f, (std::max)(0.f, room.y - style::HeaderHeight()));
+  const ImVec2 pos(state->panel_x, state->panel_y + style::Units(style::tokens::motion::kIntroOffset) * (1.f - intro_eased));
+  gui::SetNextWindowPos(pos, ImGuiCond_Always);
+  gui::SetNextWindowSize(size, ImGuiCond_Always);
   bool changed = false;
   {
     style::StyleScope window;
-    window.Var(ImGuiStyleVar_WindowBorderSize, style::Hairline())
-        .Var(ImGuiStyleVar_WindowPadding, ImVec2(style::CardGap(), style::CardInset()))
-        .Var(ImGuiStyleVar_Alpha, intro_eased);
+    window.Var(ImGuiStyleVar_Alpha, intro_eased);
     const bool visible = gui::Begin("GITC Uplift###UpliftPanel", nullptr,
                                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove
                                         | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings
                                         | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     if (visible) {
       state->panel_drew = true;  // the present handler blocks the game's input only while this window really draws
+      // The plate goes under everything the panel draws, the header included.
+      const ImVec2 plate = gui::GetWindowPos();
+      const ImVec2 plate_size = gui::GetWindowSize();
+      style::Plate(gui::GetWindowDrawList(), plate, {plate.x + plate_size.x, plate.y + plate_size.y},
+                   style::tokens::kFrostVeilTop, style::tokens::kFrostVeil, style::PanelRadius());
       // Sample both sides of the draw: Enter or Escape can close an input that consumed this press.
       state->text_input_this_frame = ImGui::GetInputTextState(ImGui::GetActiveID()) != nullptr;
       changed = DrawPanel(view, settings, state);

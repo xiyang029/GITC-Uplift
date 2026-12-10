@@ -52,6 +52,7 @@ class HudComposerD3D12 {
   void CompleteFusedDecode(ID3D12GraphicsCommandList* list, bool decoded);
   void BeginTiming(ID3D12GraphicsCommandList* list);
   void Timing(ID3D12GraphicsCommandList* list, HudGpuStage stage, bool end);
+  [[nodiscard]] std::weak_ptr<const HudGpuTimingD3D12> TimingSource() const { return timing_; }
   // Always after Begin: N to N_REST_STATE.
   void Close(ID3D12GraphicsCommandList* list);
   // After the list with this frame's commands was executed on `queue`: the slot is busy until this signal.
@@ -103,7 +104,7 @@ class HudComposerD3D12 {
   bool begun_ = false;
   bool ended_ = false;
   bool fused_ = false, preparing_fused_ = false;
-  std::unique_ptr<HudGpuTimingD3D12> timing_;
+  std::shared_ptr<HudGpuTimingD3D12> timing_;
   uint32_t next_slot_ = 0u;
 };
 

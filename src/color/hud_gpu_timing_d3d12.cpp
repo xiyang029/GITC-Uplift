@@ -22,10 +22,13 @@ bool HudGpuTimingD3D12::Initialize(ID3D12Device* device, ID3D12Fence* completion
 bool HudGpuTimingD3D12::Begin(ID3D12GraphicsCommandList* list, bool fused, uint32_t width, uint32_t height, DXGI_FORMAT format, bool hud) {
   Poll();
   if (!list || !heap_ || !readback_ || (hud && !fence_) || current_ >= 0) { ++dropped_; return false; }
+  if (recordings_until_sample_ != 0u) { --recordings_until_sample_; return false; }
+  recordings_until_sample_ = sample_period_ - 1u;
   for (uint32_t step = 0u; step < RING; ++step) {
     const uint32_t index = (next_ + step) % RING;
     if (slots_[index].pending) continue;
-    slots_[index] = {.sample = {.fused = fused, .hud = hud, .width = width, .height = height, .format = format}, .pending = true};
+    slots_[index] = {.sample = {.fused = fused, .hud = hud, .width = width, .height = height, .stage = stage_, .format = format},
+                    .sequence = ++sample_sequence_, .pending = true};
     current_ = static_cast<int>(index);
     next_ = (index + 1u) % RING;
     Stamp(list, HudGpuStage::TOTAL, false);
@@ -75,7 +78,7 @@ void HudGpuTimingD3D12::Submitted(ID3D12CommandQueue* queue, uint64_t completion
   auto& slot = slots_[current_];
   // A failed signal quarantines this slot. Never reuse query storage without completion proof.
   slot.fence = completion_value != 0u ? completion_value : UINT64_MAX;
-  if (!queue || FAILED(queue->GetTimestampFrequency(&slot.frequency))) slot.frequency = 0u;
+  if (queue) queue->GetTimestampFrequency(&slot.frequency);
   current_ = -1;
 }
 
@@ -84,7 +87,8 @@ void HudGpuTimingD3D12::TrackPresent(nr::Timeline& timeline, const nr::Mark& mar
   auto& slot = slots_[current_];
   slot.timeline = &timeline;
   slot.mark = mark;
-  if (!queue || FAILED(queue->GetTimestampFrequency(&slot.frequency))) slot.frequency = 0u;
+  if (queue) queue->GetTimestampFrequency(&slot.frequency);
+  else slot.submission = timeline.TrackSubmission(mark.recording_token, true);
   current_ = -1;
 }
 
@@ -98,6 +102,7 @@ void HudGpuTimingD3D12::Poll() {
     if (slot.timeline) {
       if (slot.timeline->CompletedFrame() == UINT64_MAX || !slot.timeline->IsReusable(slot.mark)) continue;
     } else if (!fence_ || slot.fence == 0u || slot.fence > completed) continue;
+    if (slot.submission) slot.frequency = slot.timeline->TimestampFrequency(slot.submission.get());
     if (slot.applied && slot.resolved && slot.frequency != 0u) {
       const SIZE_T offset = static_cast<SIZE_T>(index) * QUERIES * sizeof(uint64_t);
       const D3D12_RANGE range = {offset, offset + QUERIES * sizeof(uint64_t)};
@@ -113,9 +118,10 @@ void HudGpuTimingD3D12::Poll() {
         }
         const D3D12_RANGE no_writes{};
         readback_->Unmap(0u, &no_writes);
-        if (valid) Report(slot.sample);
+        if (valid) Report(slot.sample, slot.sequence);
       }
     }
+    slot.submission.reset();
     slot.pending = false;
   }
 }
@@ -129,9 +135,19 @@ bool detail::HudGpuReportWindow::Push(const HudGpuSample& sample, Clock::time_po
   return true;
 }
 
-void HudGpuTimingD3D12::Report(const HudGpuSample& sample) {
+void HudGpuTimingD3D12::Report(const HudGpuSample& sample, uint64_t sequence) {
+  const auto now = detail::HudGpuReportWindow::Clock::now();
+  // Publish the actual latest measurement. Averaging lets a startup spike linger for seconds at the
+  // sparse sampling cadence. Ring-slot order and delayed completions must not roll the readout back.
+  if (sequence > latest_sequence_ && (sample.stages & (1u << static_cast<uint32_t>(HudGpuStage::NR))) != 0u
+      && (sample.stages & (1u << static_cast<uint32_t>(HudGpuStage::TOTAL))) != 0u) {
+    latest_nr_ms_ = sample.ms[static_cast<uint32_t>(HudGpuStage::NR)];
+    latest_total_ms_ = sample.ms[static_cast<uint32_t>(HudGpuStage::TOTAL)];
+    latest_sequence_ = sequence;
+    latest_time_ = now;
+  }
   auto& report = report_[sample.hud ? (sample.fused ? 1u : 0u) : 2u];
-  if (!report.Push(sample, detail::HudGpuReportWindow::Clock::now())) return;
+  if (!report.Push(sample, now)) return;
   const auto& window = report.samples;
   std::array<double, HUD_GPU_STAGES> mean{};
   std::array<double, detail::HudGpuReportWindow::SAMPLES> totals{}, tails{};
@@ -146,6 +162,14 @@ void HudGpuTimingD3D12::Report(const HudGpuSample& sample) {
   std::sort(totals.begin(), totals.end());
   std::sort(tails.begin(), tails.end());
   const size_t p50 = (totals.size() - 1u) / 2u, p95 = (totals.size() * 95u - 1u) / 100u;
+  if (!sample.hud && sample.stage < 2u) {
+    constexpr const char* names[] = {"before-upscaling", "after-DLSS"};
+    nr::Logf(nr::LogLevel::INFO,
+        "NR GPU {} {}x{} format={} n={} (ms): NR={:.4f} total={:.4f} total-p50={:.4f} total-p95={:.4f}; dropped={}",
+        names[sample.stage], sample.width, sample.height, static_cast<int>(sample.format), window.size(),
+        mean[3], mean[0], totals[p50], totals[p95], dropped_);
+    return;
+  }
   nr::Logf(nr::LogLevel::INFO,
       "{} {} {}x{} format={} n={} (ms): {}={:.4f} encode={:.4f} NR={:.4f} look={:.4f} F-copy={:.4f} decode={:.4f} compose={:.4f} fused={:.4f} tail={:.4f} tail-p50={:.4f} tail-p95={:.4f} total={:.4f} total-p50={:.4f} total-p95={:.4f}; dropped={}",
       sample.hud ? "HUD GPU" : "NR GPU", sample.hud ? (sample.fused ? "fused" : "split") : "present",

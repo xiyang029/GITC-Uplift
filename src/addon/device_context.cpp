@@ -1296,6 +1296,7 @@ ContextStatus DeviceContext::Status() const {
   status.encoding = encoding_;
   status.diffuse_white_nits = diffuse_white_nits_;
   status.intermediate_bytes = present_source_->HeldBytes();
+  status.gpu_timing_valid = present_source_->Pipeline().GpuTiming(status.gpu_nr_ms, status.gpu_total_ms, status.gpu_timing_stage);
   status.keep_faces_supported = present_source_->Pipeline().KeepFacesSupported();
   status.device_lost = device_lost_;
   status.placement = placement_.placement;

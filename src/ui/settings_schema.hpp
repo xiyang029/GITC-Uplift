@@ -104,6 +104,12 @@ struct SettingDescriptor {
   double display_scale = 1.0;                 // FLOAT: the shown value is the stored value times this (AutoExposureBlend: 100)
 };
 
+// Skin structure is available only with the corresponding pass's character mask.
+[[nodiscard]] inline bool SkinStructureUnavailable(const SettingDescriptor& descriptor, const Settings& settings) {
+  if (descriptor.key != "SkinStructure" && !(descriptor.pass >= 2u && descriptor.key.ends_with("SkinStructure"))) return false;
+  return !(descriptor.pass >= 2u ? settings.passes[descriptor.pass - 2u].auto_mask : settings.auto_mask);
+}
+
 // Every persisted setting once, in save order.
 [[nodiscard]] std::span<const SettingDescriptor> SettingsSchema();
 [[nodiscard]] const SettingDescriptor* FindSetting(std::string_view key);

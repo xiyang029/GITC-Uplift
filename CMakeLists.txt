@@ -570,6 +570,8 @@ set(UPLIFT_HELPER_SOURCES src/helper/main.cpp src/helper/helper.cpp src/helper/t
 add_executable(uplift_deploy_features_regression EXCLUDE_FROM_ALL tools/deploy_features_regression.cpp)
 target_link_libraries(uplift_deploy_features_regression PRIVATE uplift_bridge)
 add_executable(uplift_panel_smoke EXCLUDE_FROM_ALL tools/panel_smoke.cpp)
+target_include_directories(uplift_panel_smoke SYSTEM PRIVATE "${UPLIFT_IMGUI_INCLUDE}")
+target_compile_definitions(uplift_panel_smoke PRIVATE ImTextureID=ImU64 IMGUI_DISABLE_OBSOLETE_FUNCTIONS)
 target_link_libraries(uplift_panel_smoke PRIVATE uplift_panel uplift_addon_core)
 add_executable(uplift_nr_regression EXCLUDE_FROM_ALL tools/nr_regression.cpp src/color/reference.cpp)
 target_link_libraries(uplift_nr_regression PRIVATE uplift_sources)
