@@ -92,7 +92,7 @@ struct FrameSettings {
   uint32_t foveation_edge_y = 50;     // density at the top/bottom edges
   bool pre_upscale = false;  // NR before DLSS-SR upscales
   ui::NativeNrMode native_nr_mode = ui::NativeNrMode::OFF;
-  sources::LookConfig look;  // the look stage, the colour fixes, Mask, UI correction, passes 2..10
+  sources::LookConfig look;  // the look stage, the colour fixes, UI correction, passes 2..10
   bool launchpad_motion = true;       // MotionVectors Auto, Launchpad or Lumenite: the Present path may bind UPLIFT_MV
   uint64_t settings_generation = 0u;  // changes with every saved settings change; restarts the retry backoff
   // Passes 2..10's stored "Runs at" (Pass{n}Stage). Without FrameFacts::split_capable every pass runs at pass 1's stage.

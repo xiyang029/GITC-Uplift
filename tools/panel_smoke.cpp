@@ -140,7 +140,6 @@ int main() try {
   view.details_note = view.chain_note;
   view.intermediate_bytes = 56u * 1024u * 1024u;
   view.runtime_bytes = 356u * 1024u * 1024u;
-  view.mask_note = "NR mask: UPLIFT_MASK (2560x1440)";
   view.lumenite_motion = true;
   view.stage_runs[3] = {.first = 0u, .count = 1u, .resolution = {1280u, 864u},
       .motion = uplift::sources::MotionSource::LAUNCHPAD, .planned = 2u, .skip = "Budget"};

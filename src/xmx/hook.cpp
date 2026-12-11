@@ -47,7 +47,9 @@ void ReportCudaRoute() {
 }  // namespace
 
 bool Evaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* parameters) {
-  if (!Enabled()) return false;
+  const ModeSnapshot mode = ReadMode();
+  generator::ObserveBackend(mode, parameters);
+  if (!mode.enabled) return false;
   // Read by the panel asynchronously: a game that stops calling DLSS-G (a menu, a cutscene, frame
   // generation switched off in its own settings) is pausing the mode, not failing it.
   const uint64_t now = GetTickCount64();

@@ -553,7 +553,7 @@ bool VkNrPipeline::EnsureLook(const LookPlan& plan) {
 }
 
 color::VkSampledView VkNrPipeline::BoundMask(uint32_t slot) {
-  if (!config_.mask || !mask_.copied) return {};
+  if (!mask_.copied) return {};
   mask_.last_use = slot_marks_[slot];
   return {.view = mask_.image.view, .layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 }

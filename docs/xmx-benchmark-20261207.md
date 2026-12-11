@@ -1,4 +1,6 @@
-# XeFG 离线对比与内核来源，2026-12-07
+# XeFG 离线实验，2026-12-07
+
+本文保留当日二进制身份、测量和来源判断；“本次”“新版”均指该轮实验。当前输入获取策略见 [构建输入说明](xmx-build-inputs.md)，历史本机数据和基线快照不随仓库分发。
 
 ## 结论
 
@@ -14,9 +16,9 @@
 
 | 文件 | FileVersion | SHA-256 | 本次用途 |
 | --- | --- | --- | --- |
-| C:/Optiscaler/libxess_fg.dll | 1.3.1.78 | EC5E0C65E075570C6EDE72618BB666D0BE0C2E10B2EA9762C0FE8CB8E375AB27 | 实际模型执行 |
-| C:/Optiscaler/libxell.dll | 1.3.2.10 | D2030DCD694FDA8F2EC7E044B13E6DB8F0B56D4BA9113A5EFAD334E3F3DED8C7 | 生成器的模型发布/帧数解锁所需配套 DLL；未测低延迟调度 |
-| C:/Optiscaler/nvngx_dlssg.dll | 310.9.16.0 | 8D59D49B36410DD6B62FEF2503A5871D347415BD85D943FA0848563A95DD50C7 | 只核对身份；未执行其生成或呈现 |
+| libxess_fg.dll | 1.3.1.78 | EC5E0C65E075570C6EDE72618BB666D0BE0C2E10B2EA9762C0FE8CB8E375AB27 | 实际模型执行 |
+| libxell.dll | 1.3.2.10 | D2030DCD694FDA8F2EC7E044B13E6DB8F0B56D4BA9113A5EFAD334E3F3DED8C7 | 生成器的模型发布/帧数解锁所需配套 DLL；未测低延迟调度 |
+| nvngx_dlssg.dll | 310.9.16.0 | 8D59D49B36410DD6B62FEF2503A5871D347415BD85D943FA0848563A95DD50C7 | 只核对身份；未执行其生成或呈现 |
 
 测试程序使用经过 SHA-256 比对的 XeFG/XeLL 副本，放在 build/release 下，遵循生产生成器的加载方式。没有改写用户 DLL 或重新部署游戏插件。
 
@@ -28,7 +30,7 @@
 
 输入为确定性的移动棋盘前景、静态渐变背景、深度与运动矢量。输出 1920×1080 RGBA8，正常场景的深度/运动也为 1920×1080；atlas 场景将有效区域放入 2048×1152 分配，原点 (64,36)，有效大小仍为 1920×1080。
 
-每进程 40 对帧，前 8 对预热，其后统计 32 对；每场景每版本启动 3 次独立进程，并交替执行顺序。D3D12 调试层关闭，实际 CUDA launch 非零，fallback 均为零。GPU 时间戳包括输入捕获、XeFG Execute 和本对请求的输出复制；排除输入上传、图像读回、磁盘写入与 DLL/上下文初始化。每对帧使用 fence 等待完成后读时间戳，统计全部请求的生成帧。
+当时的工具每进程 40 对帧，前 8 对预热，其后统计 32 对；每场景每版本启动 3 次独立进程，并交替执行顺序。D3D12 调试层关闭，实际 CUDA launch 非零，fallback 均为零。GPU 时间戳包括输入捕获、XeFG Execute 和本对请求的输出复制；排除输入上传、图像读回、磁盘写入与 DLL/上下文初始化。每对帧使用 fence 等待完成后读时间戳，统计全部请求的生成帧。
 
 CPU 合成输入、逐对提交和同步等待不等同于游戏队列负载，没有锁定 GPU 时钟。各轮 GPU 均值的范围明显重叠，因此这些数据不能证明稳定的整体性能改善，也不能把耗时倒数称为游戏 FPS。
 
@@ -52,57 +54,46 @@ CPU 合成输入、逐对提交和同步等待不等同于游戏队列负载，�
 | --- | --- | --- |
 | 普通全图，前/后相同 | 0.0004274 | 77.8404 dB |
 | atlas，清理前 | 0.3065723 | 34.2828 dB |
-| atlas，当前 | 0.0004274 | 77.8404 dB |
+| atlas，修复后 | 0.0004274 | 77.8404 dB |
 
 普通全图在 2x 与 6x 下的前后对比，变化的 RGB 通道数均为 0。atlas 的前后对比有 188865 个通道变化，新版与正确全图输出逐字节相同。测试只证明修复在该构造场景有效。
 
 原始数据与图像在 build/xmx-pipeline，汇总为 summary.json；640×360 的预览为 atlas-comparison.png。每轮目录中保存 metrics.json、generated.ppm、reference.ppm；旁边的同名 .log 保留实际加载路径与 CUDA 日志。
 
-## 复现
+## 当前工具与复测
 
 ```powershell
 # 在已配置 Visual Studio 编译环境中
-cmake --build C:/GITC-Uplift/build/release --target uplift_xmx_pipeline_benchmark
-& C:/GITC-Uplift/build/release/uplift_xmx_pipeline_benchmark.exe C:/Optiscaler C:/GITC-Uplift/build/xmx-pipeline/recheck 1920 1080 1 1
+cmake --build build/release --target uplift_xmx_pipeline_benchmark
+$runtime = 'C:/path/to/user-provided-runtimes'
+& .\build\release\uplift_xmx_pipeline_benchmark.exe $runtime build/xmx-pipeline/recheck 1920 1080 1 1
 ```
 
 最后四个参数是输出宽、高、生成帧数（1 表示 2x，5 表示 6x）、是否使用 atlas。工具仅供本地测试，不加入默认 release 构建。比较旧版时用 CMake 的 UPLIFT_XMX_BASELINE_HEADER 指定本地旧生成器头，并构建 uplift_xmx_pipeline_baseline；旧头必须配套自己的 policy，不能混用两版枚举。快照不是仓库依赖，重新 checkout 后需要自行准备。
 
-## prepare_xemfg_inputs.py 的作用与删除条件
+当前工具可选的末三个参数为 pairs、warmup、batch-size，必须一起指定，默认分别为 40、8、1。最后一对用于读回所有生成图，排除计时，因此默认只有 31 个计时帧对，与上面的早期 32 对记录不同。可在三参数后追加 --resize 执行上下文尺寸切换检查。
 
-以下记录这轮对比使用的 v1.6.0 基线。当前构建已改为获取最新稳定版并验证匹配源码的调用约定，见 [最新输入说明](xmx-input-upgrade-20261207.md)。
+```powershell
+& .\build\release\uplift_xmx_pipeline_benchmark.exe $runtime build/xmx-pipeline/batched 1920 1080 5 1 128 64 128
+```
 
-它是构建工具，不是游戏运行时模块。这轮对比时 tools/fetch_deps.cmd 获取固定的 dashdogy/MFG-Unlocker v1.6.0 包；脚本读取其中 MFGUnlocker.dll 的 PE RCDATA 资源，不加载或执行该 DLL，然后：
+## 后续流程优化实验
 
-1. 校验整个 DLL 的 SHA-256 为 161b9e1245a3736dc462ee83f4ad51e6125d8e7e73ce3eedde89d2eed60c69fa。
-2. 按固定清单提取 54 个 DXIL 程序、7 个替换 shader、1 个含 16 个内核符号的 CUDA fatbin。
-3. 生成 embedded_*.generated.h 与 .rc，让这些资源编进 addon。
-4. 写出 input-provenance.json。运行时读取资源还会再次校验其大小和哈希。
+同日后续实验复用输入纹理，上传在计时外；128 对帧在一个命令列表中连续执行，前 64 对预热，最后一对读回不计时，其余 63 对计时。每场景、每版本三次独立进程，交替顺序；读回先等待 fence。它与上述逐对创建/提交的早期实验负载不同，不能跨轮计算优化比例。
 
-已经构建的 addon 不需要该 Python 文件；干净构建仍需要它。直接删除会破坏 CMake 的生成步骤。若要移除这项外部包依赖，需要替换完整资源获取/生成流程，包含 DXIL 程序、shader 编译、CUDA fatbin 和校验；仅删除脚本或仅重新编译 .cu 不足以完成迁移。本轮保留脚本。
+保留每 16 对帧采样诊断、将计时结束推迟到最后请求输出之后，以及只在 requestedIndex=1 复制 OutputReal。把有效区域压入更小历史纹理的方案已撤回：atlas 分配虽从 70 MiB 降为 63.875 MiB、测试图保持一致，但 6x 五轮中位数慢约 6.3%，只对单帧模型启用后 2x 三轮也从 0.698 ms 升到 0.974 ms。显存节省不属于保留实现。
 
-该轮 release 实际嵌入的 CUDA fatbin SHA-256 是 2ffae52e7878ae7e374ff953b864204f079c3199dc904b2ce7ecf8b37ee130f7，来源为该 v1.6.0 发布 DLL。后续验证的 v1.7.3 资源仍包含同一 fatbin。模型权重来自用户的 Intel libxess_fg.dll。src/xmx/vendor/cuda/xefg_cuda_layers.cu 与 generate_cuda_layers.py 是本地源码/离线重建入口，正常 release 不调用 nvcc 编译它们。
+最终连续负载的 GPU pair 毫秒数（中位数，括号为三轮范围）：
 
-## 前几轮项目来源汇总
-
-截至 2026-12-07，直接相关的项目如下；“有源码”不代表 Intel/NVIDIA 的原始模型与内核也已开源。
-
-| 项目 | 本地采用或参考的部分 | 定位 |
+| 场景 | 修改前 | 修改后 |
 | --- | --- | --- |
-| mavismmg/MFGAdaUnlock-RenoDx | 生成器、DLSS-G 内执行 XeFG 的衔接与输入策略；本地有既定移植基线，不自动跟随上游最新功能 | 桥接/调度实现来源。上游已将 XMX 名称改为 XeMFG DLSS-G，区别在生成与呈现分别由谁负责。 |
-| dashdogy/MFG-Unlocker | 多帧模型移植、程序资源、CUDA 路由/卷积实现；该轮基线为 v1.6.0，当前构建跟随最新稳定版 | 当前随包内核二进制的直接来源；模型本体仍来自 Intel DLL。 |
-| realdody/dlssg-to-xefg-xmx | Execute 调用者列表接管与已知包装层支持，参考提交 7d9c0db6476613cfc40b0c96e7a25a708e66fd84 | 对修复“识别了 PSO 却没有 launch”有直接借鉴价值。其 README 同样说明从固定 MFG-Unlocker 发布包提取 fatbin。 |
-| sdli1995/dlssg_for_sm86 | 本地未采用其二进制或内核 | 另外一套 DLSS-G 包装/后端/内核部署。公开树本次检查未找到 CUDA/XeFG 内核源码，不是可直接替换本项目的源码内核供应方。 |
-| intel/xess | SDK 头文件与用户提供的官方 XeFG/XeLL DLL | 官方接口/运行时及模型来源；不是本地 CUDA 卷积移植的来源。 |
+| full-2x | 1.003（0.771–1.049） | 0.730（0.684–1.068） |
+| atlas-2x | 0.717（0.700–0.961） | 0.834（0.779–1.009） |
+| full-6x | 2.665（2.485–2.712） | 2.702（2.485–2.714） |
+| atlas-6x | 2.713（2.705–2.724） | 2.620（2.483–2.760） |
 
-sdli1995/dlssg_for_sm86 本次公开树提交为 cb1d61005d26d69d525da5f8d639ec9157a28d5c，包含 dlssg_sm86/backend/sm86_backend.dll 与 dlssg_sm86/xefg/xefg_kernels.dll。README 明确宣称 XeSS-FG 使用 model 15 与自研 CUDA Tensor Core 后端，并有 RTX 50 优化；不能把它描述成只有 DP4A。其通知把 xe_graph.inc 与 xe_graph15.inc 标为 private，并说明资源 DLL 混合了 Intel 的 XeSS-FG 资产与 MFG-Unlocker 1.6.0 的 model 15 程序。其中 Intel 资产与 port 程序的许可来源不同，不能笼统说整个 DLL 都由 host glue 的 MIT 许可覆盖或全部排除。本次公开主树没找到 CUDA 内核与 runner 的可移植源码；这不是对其他未检查分支或未来发布的断言。
+最后一对所有生成图逐字节一致；2x 完成 64/64 请求，6x 为 320/320，重复和 CUDA fallback 均为零。范围明显重叠且 atlas 2x 更慢，未证明普遍提速、画质改善、游戏 FPS 或端到端延迟改善。
 
-当前路由期待的是 NvAPI_LaunchCubinShader 可加载的 fatbin、16 个固定内核符号、104 字节 XefgCudaParams 以及逐层 hash/descriptor 布局。对方提供的是整套 backend DLL 与 kernel DLL，没有找到公开的兼容入口或等价约定。因此不能把 xefg_kernels.dll 重命名为 .fatbin 或复制到当前模块就替换成功。可以另做整后端适配实验，但那涉及入口、模型布局、输入输出、状态、调度和许可来源的重新核对，且没有证据表明它在本机比当前 Tensor Core 路径更快或画质更好。本轮没有替换它。
+构建曾因本地化 MSVC 头文件依赖漏跟踪而运行到旧捕获布局，该轮被排除。后续强制重编译消费者并核对 full/atlas 分配分别为 66977792 / 73400320 字节。共享头文件改动后的构建注意事项见 [贡献指南](../CONTRIBUTING.md#building-from-source)。
 
-核对依据为各仓库 README、源码树/构建脚本与来源通知：
-
-- github.com/mavismmg/MFGAdaUnlock-RenoDx
-- github.com/dashdogy/MFG-Unlocker
-- github.com/realdody/dlssg-to-xefg-xmx
-- github.com/sdli1995/dlssg_for_sm86（含 THIRD_PARTY_NOTICES.txt）
-- github.com/intel/xess
+最终数据原存于本机 build/xmx-opt-final，紧凑候选为 build/xmx-compact-experiment.hpp，生成器基线为 build/xmx-opt-baseline.hpp；这些文件不随仓库分发。已完成的本机部署和备份路径不作为当前安装说明。资源升级兼容验证见 [构建输入](xmx-build-inputs.md)，来源与采用边界见 [移植决策](xmx-runtime.md#移植来源与维护决策)。

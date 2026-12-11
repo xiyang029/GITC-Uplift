@@ -299,7 +299,7 @@ class DeviceContext {
   [[nodiscard]] const CoreShutdownHold& CoreHold() const { return core_hold_; }
   void SeedCoreHold(const CoreShutdownHold& hold) { core_hold_ = hold; }
   // The texture the add-on copies the effect's UPLIFT_MASK into at the end
-  // of ReShade's effects. Null, with the copy released, unless NR is running with Mask = Auto and `mask` is readable.
+  // of ReShade's effects. Null, with the copy released, unless NR is running and `mask` is readable.
   ID3D12Resource* PrepareMaskCopy(const D3D12_RESOURCE_DESC* mask);
   void NoteMaskCopied() { present_source_->Pipeline().NoteMaskCopied(); }
   // "Retry now". Never after a removal or a teardown.

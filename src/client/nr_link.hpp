@@ -14,13 +14,11 @@ namespace uplift::client {
 
 inline constexpr std::chrono::seconds RUN_REPLY_CAP{2};  // RUN and SHARE_* use the same capped reply wait.
 
-// CopyMask's result, for every API's client (D3D11Bridge::MaskCopy's, without the D3D10 relay).
+// D3D11 CopyMask's result. D3D10 uses it to stop retrying failed shares.
 struct MaskCopy {
   std::optional<nr::Size> size;  // copied: the next RUN hands it to NR
   bool unsupported = false;      // NR cannot read this format, or this transport shares no mask; any other failure is a share that failed
   bool busy = false;             // the helper still works on an earlier frame: nothing was touched, try again next frame
-  bool relay_failed = false;     // that share was the Direct3D 10 relay's own keyed one (D3D10Client), not the helper's
-  uint32_t d3d9_format = 0u;     // the D3DFORMAT `unsupported` names (a Direct3D 9 mask); 0 elsewhere
 };
 
 // The bitness of the add-on this client is built into, for the texts both add-ons show. gitc-uplift.addon32 keeps its texts byte for byte

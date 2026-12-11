@@ -663,7 +663,6 @@ void NrPipeline::RecordMeter(ID3D12GraphicsCommandList* list, uint32_t slot, col
 }
 
 NrPipeline::MaskBinding NrPipeline::BoundMask(uint32_t slot, ID3D12Resource* shared) {
-  if (!config_.mask) return {};
   if (shared != nullptr) {
     const auto format = color::DescribeMaskFormat(shared->GetDesc().Format);
     if (format) return {shared, format->view_format};

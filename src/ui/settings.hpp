@@ -180,9 +180,6 @@ enum class VulkanNrMode : uint32_t {
   HELPER = 2u,
 };
 
-// Auto binds an enabled effect's UPLIFT_MASK; Off ignores it.
-enum class MaskMode : uint32_t { AUTO = 0u, OFF = 1u };
-
 // Forwards DLSSNR.UICorrection on the Present path only, when On.
 enum class UiCorrection : uint32_t {
   // Keep the persisted IDs; legacy Auto (0) loads as Off.
@@ -329,7 +326,6 @@ struct Settings {
   bool pre_upscale = false;  // Before upscaling (pre-SR), off by default
   std::array<PassSettings, MAX_PASSES - 1u> passes = {};  // passes 2..10
   look::LookSettings look;                                // Shape result and its rows
-  MaskMode mask = MaskMode::AUTO;
   UiCorrection ui_correction = UiCorrection::OFF;
   color::InputExposure input_exposure = color::DEFAULT_INPUT_EXPOSURE;
   float auto_exposure_blend = color::DEFAULT_AUTO_EXPOSURE_BLEND;  // 0 the game's, 1 the meter's

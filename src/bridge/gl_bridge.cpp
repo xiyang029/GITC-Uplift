@@ -410,19 +410,19 @@ bool GlBridge::RunCpuOrdered(gl::GameHost& host, const gl::ImageInfo& frame, con
   return true;
 }
 
-MaskCopy GlBridge::CopyMask(gl::GameHost& host, const gl::ImageInfo& mask) {
-  if (!latch_.empty()) return {};
+void GlBridge::CopyMask(gl::GameHost& host, const gl::ImageInfo& mask) {
+  if (!latch_.empty()) return;
   const std::optional<color::MaskFormatInfo> format = color::DescribeMaskFormat(mask.format);
   if (!format || mask.samples != 1u || gl::InternalFormatOf(format->view_format) == 0u) {
     ReleaseMask(host);
-    return {.unsupported = true};
+    return;
   }
-  if (mask.handle == 0u || !host.Valid()) return {};
+  if (mask.handle == 0u || !host.Valid()) return;
   // Shared in the typed view format; the source keeps its own (a sRGB RGBA8 mask copies as raw texels).
   if (!mask_.d3d12 || mask_.size != mask.size || mask_.format != format->view_format) {
     Retire(host, &mask_);
     mask_fresh_ = false;
-    if (mask_failure_ && mask_failure_->Matches(mask.size, format->view_format)) return {};
+    if (mask_failure_ && mask_failure_->Matches(mask.size, format->view_format)) return;
     std::string failure;
     if (!CreateShared(mask.size, format->view_format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
                       format->bytes_per_pixel, L"Uplift shared mask", &mask_, &failure)) {
@@ -430,13 +430,12 @@ MaskCopy GlBridge::CopyMask(gl::GameHost& host, const gl::ImageInfo& mask) {
       mask_failure_ = ShareFailure{.size = mask.size, .format = format->view_format, .cause = failure};
       nr::Logf(nr::LogLevel::WARN, "UPLIFT_MASK could not be shared with the private Direct3D 12 device (DXGI_FORMAT {}, {})",
                static_cast<int>(format->view_format), failure);
-      return {};
+      return;
     }
     mask_failure_.reset();
   }
   host.Copy(mask, mask_.Image());
   mask_fresh_ = true;
-  return {.size = mask.size};
 }
 
 void GlBridge::ReleaseMask(gl::GameHost& host) {

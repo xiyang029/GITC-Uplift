@@ -383,7 +383,7 @@ void SkinAvailability() {
 void MaskAndPassStrengths() {
   Store store;
   auto settings = ui::LoadSettings(store, nullptr);
-  Check(ui::FindSetting("Mask") && addon::BuildFrameSettings({.settings = &settings}).look.mask
+  Check(!ui::FindSetting("Mask")
         && settings.mask_blend_mode == 1u && settings.performance == 3u, "upstream mask/create defaults changed");
   const auto* mask_mode = ui::FindSetting("MaskBlendMode");
   const auto* performance = ui::FindSetting("Performance");
@@ -410,8 +410,8 @@ void MaskAndPassStrengths() {
   std::vector<std::string> warnings;
   settings = ui::LoadSettings(store, &warnings);
   auto frame = addon::BuildFrameSettings({.settings = &settings});
-  Check(warnings.empty() && !frame.look.mask && frame.controls.mask_blend_mode == 2u && frame.session.performance == 5u,
-        "upstream mask/create settings did not reach the frame");
+  Check(warnings.empty() && frame.controls.mask_blend_mode == 2u && frame.session.performance == 5u,
+        "retired Mask key disabled automatic masking or create settings did not reach the frame");
   for (uint32_t index = 0; index < settings.passes.size(); ++index) {
     const auto strength = frame.look.later_strengths[index];
     Check(frame.look.later_controls[index] && frame.look.later_controls[index]->mask_blend_mode == 2u,
@@ -424,14 +424,12 @@ void MaskAndPassStrengths() {
   Store fresh;
   ui::SaveSettings(settings, &fresh);
   auto restored = ui::LoadSettings(fresh, nullptr);
-  Check(fresh.Get("Mask") == "1" && !addon::BuildFrameSettings({.settings = &restored}).look.mask
+  Check(!fresh.Get("Mask").has_value()
         && restored.mask_blend_mode == 2u && restored.performance == 5u, "mask/create settings changed after reload");
-  ui::FindSetting("Mask")->set(restored, 0.);
-  Check(addon::BuildFrameSettings({.settings = &restored}).look.mask, "Mask Auto failed to restore effect binding");
   settings.passes[0].follow_pass1 = true;
   frame = addon::BuildFrameSettings({.settings = &settings});
   Check(frame.look.later_strengths[0] == sources::PassStrengths{}, "shared pass applied its dormant strengths");
-  std::cout << "PASS mask Auto/Off, native mask modes, hidden Performance, persistence and all nine per-pass strengths\n";
+  std::cout << "PASS automatic mask, retired Mask key ignored, native mask modes, hidden Performance, persistence and all nine per-pass strengths\n";
 }
 
 void ResetMerging() {

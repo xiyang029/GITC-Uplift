@@ -496,28 +496,28 @@ bool D3D12Client::RunFenced(D3D12Host& host, ID3D12Resource* back_buffer, D3D12U
   return frame.wrote;
 }
 
-MaskCopy D3D12Client::CopyMask(D3D12Host& host, ID3D12Resource* mask, NrLink& link) {
-  if (!latch_.empty() || to11_ == nullptr) return {};
-  if (in_flight_ || (pending_out_ != 0u && to11_->GetCompletedValue() < pending_out_)) return {.busy = true};
+void D3D12Client::CopyMask(D3D12Host& host, ID3D12Resource* mask, NrLink& link) {
+  if (!latch_.empty() || to11_ == nullptr) return;
+  if (in_flight_ || (pending_out_ != 0u && to11_->GetCompletedValue() < pending_out_)) return;
   const D3D12_RESOURCE_DESC description = (mask != nullptr ? mask->GetDesc() : D3D12_RESOURCE_DESC{});
   const std::optional<color::MaskFormatInfo> format =
       ((mask != nullptr && description.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) ? color::DescribeMaskFormat(description.Format) : std::nullopt);
   if (!format || description.SampleDesc.Count != 1u) {
     ReleaseMask(host);
-    return {.unsupported = true};
+    return;
   }
-  if (!host.Valid()) return {};
+  if (!host.Valid()) return;
   const nr::Size size = {static_cast<uint32_t>(description.Width), description.Height};
   // Shared in the typed view format: D3D12 copies between members of one typeless group (a typeless RGBA8 mask too).
   if (!mask_.resource || mask_.size != size || mask_.format != format->view_format) {
     ReleaseMask(host);
-    if (mask_failure_ && mask_failure_->Matches(size, format->view_format)) return {};
+    if (mask_failure_ && mask_failure_->Matches(size, format->view_format)) return;
     const ipc::Share share = {.width = size.width, .height = size.height, .dxgi_format = static_cast<uint32_t>(format->view_format)};
     mask_ask_ = {.size = size, .format = format->view_format};
     const std::optional<ipc::Reply> shared = link.Share(ipc::RequestKind::SHARE_MASK, share);
     if (!shared) {
       in_flight_ = true;  // late: the handle arrives with a later reply
-      return {.busy = true};
+      return;
     }
     HANDLE handle = nullptr;
     HRESULT result = E_FAIL;
@@ -530,7 +530,7 @@ MaskCopy D3D12Client::CopyMask(D3D12Host& host, ID3D12Resource* mask, NrLink& li
       mask_failure_ = ShareFailure{.size = size, .format = format->view_format, .cause = result};
       nr::Logf(nr::LogLevel::WARN, "UPLIFT_MASK could not be shared with Uplift's helper (DXGI_FORMAT {}, HRESULT {:#010x})", static_cast<int>(format->view_format),
                static_cast<uint32_t>(result));
-      return {};
+      return;
     }
     mask_failure_.reset();
   }
@@ -541,7 +541,6 @@ MaskCopy D3D12Client::CopyMask(D3D12Host& host, ID3D12Resource* mask, NrLink& li
   host.Barrier(mask_.resource.Get(), D3D12Usage::COPY_DEST, D3D12Usage::GENERAL);
   host.Barrier(mask, D3D12Usage::COPY_SOURCE, D3D12Usage::SHADER_RESOURCE);
   mask_fresh_ = true;
-  return {.size = size};
 }
 
 std::string D3D12Client::Line() const {

@@ -1,4 +1,4 @@
-# Contributing translations
+# Contributing
 
 Uplift's English and Simplified Chinese interface is maintained in one source catalogue: [src/ui/localization.cpp](src/ui/localization.cpp), in the `CHINESE` table. Translations are compiled into the addons, so there are no language packs or extra runtime files.
 
@@ -8,7 +8,7 @@ Uplift's English and Simplified Chinese interface is maintained in one source ca
 2. Search the catalogue for `TODO(zh-CN)`. From the repository root, run:
 
    ```sh
-   git grep -n -F 'TODO(zh-CN)' -- src/ui/localization.cpp
+   rg -n -F 'TODO(zh-CN)' src/ui/localization.cpp
    ```
 
 3. Each marked entry contains the exact English interface text on the left and an English placeholder on the right:
@@ -37,9 +37,9 @@ Existing translations can also be corrected directly in the right-hand string. N
 
 ## Check and submit
 
-Follow the [build instructions](#building-from-source), select Chinese in Uplift and inspect the affected controls, tooltips, warnings and readouts. Check for clipped text and confirm that numbers and model names are still correct. If Chinese characters appear as boxes, select a Chinese-capable **Global font** in ReShade's Settings, such as Microsoft YaHei when installed.
+Follow the [build instructions](#building-from-source), select Chinese in Uplift and inspect the affected controls, tooltips, warnings and readouts. Check for clipped text and confirm that numbers and model names are still correct. Uplift uses a private ImGui context and loads Microsoft YaHei (`msyh.ttc` and `msyhbd.ttc`) from the Windows Fonts directory. ReShade's Global font does not configure this panel; if Chinese glyphs are missing, check those fonts and `src/ui/panel_font.cpp`.
 
-Open a pull request against `main` with the translation changes. For wording that is unclear without context, mention the control or attach a screenshot in the pull request. Maintainers bring accepted translations into the development repository and run its localization checks before exporting a release. Those checks cover catalogue integrity and the translated settings labels, tooltips, choices and enable warnings; other interface text also needs review.
+Open a pull request against `main` with the translation changes. For wording that is unclear without context, mention the control or attach a screenshot in the pull request. The catalogue has a compile-time key-order check. Run `uplift_panel_smoke` to exercise all six tabs in English and Chinese; inspect translated wording and layout separately.
 
 ## Process for UI changes
 
@@ -48,7 +48,7 @@ Every change that adds or rewords user-facing interface text must update the cat
 - Supply the Chinese translation when it has been reviewed. Otherwise, add the English text to both fields and mark the entry with `// TODO(zh-CN): translate`.
 - When English wording changes, review its Chinese translation too. Until it has been reviewed, replace that translation with the new English text and mark it as pending. Retain an old English entry only if that wording is still used elsewhere.
 - Keep placeholders and ordering correct, and check the pending list during review. The marker is a source-maintenance convention, not an automatic string extractor or a missing-translation report.
-- Maintainers run the private localization and schema-coverage checks before release. Pending setting translations are reported by the coverage checks and need resolution before those checks pass.
+- Build the catalogue and run the panel smoke test after changing text. Resolve pending translations before release; the smoke test checks drawing and interaction, not translation completeness.
 
 ## Building from source
 
@@ -57,20 +57,33 @@ You need:
 - **Visual Studio 2026** or **2022** (17.14), any edition, with the **Desktop development with C++** workload (it includes CMake, Ninja
   and the Windows SDK, whose `dxc.exe` compiles the Direct3D shaders);
 - the **Vulkan SDK** (it sets `VULKAN_SDK`), for its headers and the `dxc.exe` that compiles the SPIR-V shaders;
+- **Python 3** available as `python` on PATH, for XeMFG input acquisition and extraction;
 - **Git**, and an internet connection for the first build.
 
-Then, from a command prompt (in PowerShell, type `.\build.cmd` and `.\tools\fetch_deps.cmd`):
+Then, from a command prompt (in PowerShell, type `.\build.cmd`):
 
 ```bat
 git clone https://github.com/ghostinthecamera/GITC-Uplift.git
 cd GITC-Uplift
-tools\fetch_deps.cmd
 build.cmd release
 build.cmd release-x86
 ```
 
-- `tools\fetch_deps.cmd` downloads the headers the build needs into `third_party\_deps` (NVIDIA's NGX SDK headers, no NVIDIA binaries;
-  the ReShade 6.0.0 add-on headers and Dear ImGui; MinHook).
+- `build.cmd` runs `tools\fetch_deps.cmd` before configuring. The dependency script fetches the pinned NGX, Streamline, ReShade, Dear ImGui, MinHook and XeSS dependencies into `third_party\_deps`, and checks the XeMFG release inputs. It does not supply the NVIDIA NR runtime or custom model weights. See [XeMFG input acquisition](docs/xmx-build-inputs.md) for verification, cache and offline behavior.
 - `build.cmd release` makes `build\release\gitc-uplift.addon64` and `build\release\gitc-uplift-helper64.exe`.
 - `build.cmd release-x86` makes `build\release-x86\gitc-uplift.addon32`.
 - The add-ons and the helper check each other's build id, so always use the ones from the same build.
+
+From a Visual Studio x64 developer shell, build and run the basic panel/configuration checks:
+
+```bat
+cmake --build build/release --target uplift_panel_smoke uplift_deploy_features_regression
+build\release\uplift_panel_smoke.exe
+build\release\uplift_deploy_features_regression.exe
+```
+
+On systems where localized MSVC include output prevents Ninja from tracking header dependencies, use `cmake --build build/release --clean-first` after changing shared structures. An incremental link alone does not verify that every consumer was rebuilt.
+
+For a standalone panel preview, run `.\Preview-UI.ps1` from PowerShell. Use `.\Preview-UI.ps1 -Rebuild` after editing the UI; close any existing preview window first. The preview exercises the panel without a game and does not validate NR or frame generation.
+
+Feature-specific regression targets and their scope are listed in [the deployment guide](docs/deploy-feature-port.md#构建和回归). XeMFG acquisition checks run with `python -m unittest discover -s tools -p test_xemfg_inputs.py`.

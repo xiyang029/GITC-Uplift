@@ -30,6 +30,7 @@ class RetireQueue {
     entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const Entry& entry) { return entry.due <= pair; }),
                   entries.end());
   }
+  size_t Size() const { return entries.size(); }
 };
 
 struct ContextShape {

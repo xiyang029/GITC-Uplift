@@ -479,26 +479,26 @@ bool GlClient::RunCpuOrdered(gl::GameHost& host, const gl::ImageInfo& frame, con
   return true;
 }
 
-MaskCopy GlClient::CopyMask(gl::GameHost& host, const gl::ImageInfo& mask, NrLink& link) {
-  if (!latch_.empty()) return {};
-  if (fenced_ && to11_gl_ == 0u) return {};
-  if (in_flight_ || (fenced_ && pending_out_ != 0u && helper_to11_ < pending_out_)) return {.busy = true};
+void GlClient::CopyMask(gl::GameHost& host, const gl::ImageInfo& mask, NrLink& link) {
+  if (!latch_.empty()) return;
+  if (fenced_ && to11_gl_ == 0u) return;
+  if (in_flight_ || (fenced_ && pending_out_ != 0u && helper_to11_ < pending_out_)) return;
   const std::optional<color::MaskFormatInfo> format = color::DescribeMaskFormat(mask.format);
   if (!format || mask.samples != 1u || gl::InternalFormatOf(format->view_format) == 0u) {
     ReleaseMask(host);
-    return {.unsupported = true};
+    return;
   }
-  if (mask.handle == 0u || !host.Valid()) return {};
+  if (mask.handle == 0u || !host.Valid()) return;
   // Shared in the typed view format; the source keeps its own (a sRGB RGBA8 mask copies as raw texels).
   if (mask_.gl.texture == 0u || mask_.size != mask.size || mask_.format != format->view_format) {
     ReleaseMask(host);
-    if (mask_failure_ && mask_failure_->Matches(mask.size, format->view_format)) return {};
+    if (mask_failure_ && mask_failure_->Matches(mask.size, format->view_format)) return;
     const ipc::Share share = {.width = mask.size.width, .height = mask.size.height, .dxgi_format = static_cast<uint32_t>(format->view_format)};
     mask_ask_ = {.size = mask.size, .format = format->view_format};
     const std::optional<ipc::Reply> shared = link.Share(ipc::RequestKind::SHARE_MASK, share);
     if (!shared) {
       in_flight_ = true;  // late: the handle arrives with a later reply
-      return {.busy = true};
+      return;
     }
     HANDLE handle = nullptr;
     std::string failure = "the helper refused";
@@ -511,13 +511,12 @@ MaskCopy GlClient::CopyMask(gl::GameHost& host, const gl::ImageInfo& mask, NrLin
       // Logged once: not retried for this size and format.
       mask_failure_ = ShareFailure{.size = mask.size, .format = format->view_format, .cause = failure};
       nr::Logf(nr::LogLevel::WARN, "UPLIFT_MASK could not be shared with Uplift's helper (DXGI_FORMAT {}, {})", static_cast<int>(format->view_format), failure);
-      return {};
+      return;
     }
     mask_failure_.reset();
   }
   host.Copy(mask, mask_.Image());
   mask_fresh_ = true;
-  return {.size = mask.size};
 }
 
 std::string GlClient::Line() const {

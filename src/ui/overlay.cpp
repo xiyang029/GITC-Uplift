@@ -188,7 +188,7 @@ bool DrawRow(const SettingDescriptor& descriptor, const OverlayView& view, Setti
   const ImVec2 row_top = gui::GetCursorScreenPos();  // the row's own top: its tooltip is asked for over the whole row
   // On the press frame the control can start blocking window hover: sample before submitting it as well.
   const bool mouse_in_column = descriptor.kind != SettingKind::CHOICE && gui::IsWindowHovered();
-  // ui-review.md §3 rule 1 / §2 finding 5: Game state after NR only matters once NR can run inside the
+  // Game state after NR only matters once NR can run inside the
   // game's frame; while no DLSS placement can run this session, it is greyed and says why.
   // The Direct3D 9Ex row is greyed the same way where it does nothing (every game but a Direct3D 9 one).
   // The VulkanNr row likewise, everywhere but a 64-bit Vulkan game.
@@ -725,7 +725,7 @@ inline constexpr std::array<const char*, COUNT> kNames{"General", "Look", "Layer
 inline constexpr std::array<const char*, COUNT> kBlurb{
     "Turns NR on, sets hotkeys and the language, and shows the current status.",
     "Where the passes run, the size they work at, and the look of pass 1 and of every additional pass.",
-    "Result shaping, NR change stabilisation, and mask and HUD settings.",
+    "Result shaping, NR change stabilisation, and HUD settings.",
     "Colour, exposure and motion repair.",
     "DLSS and Reflex overrides, frame generation, and their current runtime status.",
     "Routing, memory, logging, and recorded passes."};
@@ -1089,8 +1089,8 @@ bool DrawLayersTab(const OverlayView& view, Settings* settings, OverlayState* st
   }
   widgets::GroupHeading("NR change", nullptr, true);
   changed |= DrawRows(view, settings, state, {"StabilizeChange"});
-  widgets::GroupHeading("Mask and HUD", nullptr, true);
-  changed |= DrawRows(view, settings, state, {"Mask", "UICorrection"});
+  widgets::GroupHeading("HUD", nullptr, true);
+  changed |= DrawRows(view, settings, state, {"UICorrection"});
   return changed;
 }
 

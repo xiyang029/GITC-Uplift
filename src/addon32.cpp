@@ -250,7 +250,7 @@ void OnFinishEffects(api::effect_runtime* runtime, api::command_list* cmd_list, 
     const std::unique_lock lock(g_state->mutex);
     DeviceEntry32* const entry = FindFrameEntry(g_state, runtime, cmd_list);
     if (entry == nullptr) return;
-    g_state->front->FinishEffects(entry->helper, runtime, g_state->settings);
+    g_state->front->FinishEffects(entry->helper, runtime);
   }
   UPLIFT_CATCH("finish_effects", )
 }

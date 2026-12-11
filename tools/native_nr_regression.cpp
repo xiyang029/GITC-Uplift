@@ -38,6 +38,110 @@ using Microsoft::WRL::ComPtr;
 using namespace uplift;
 using namespace uplift::native_nr_test;
 namespace {
+struct XmxResetProbe {
+  int result = -4;
+  uint32_t calls{}, previousReset{}, nextReset{};
+};
+int XmxResetExecute(void* context, void*, void* arguments) {
+  auto& probe = *static_cast<XmxResetProbe*>(context);
+  const auto& execute = *static_cast<const xmx::generator::ExecuteParams*>(arguments);
+  ++probe.calls;
+  probe.previousReset = execute.previous.reset;
+  probe.nextReset = execute.next.reset;
+  return probe.result;
+}
+
+void XmxBackendSwitch(Gpu& gpu) {
+  namespace generator = uplift::xmx::generator;
+  auto& state = generator::Get();
+  auto saved = std::move(state);
+  state = {};
+  const bool enabled = uplift::xmx::Enabled();
+  Parameters params;
+  uplift::xmx::SetEnabled(true);
+  generator::ObserveBackend(uplift::xmx::ReadMode(), &params);
+  state.frames[0].backbuffer = gpu.Texture(2, 2, DXGI_FORMAT_R32_UINT, nullptr, 0u);
+  state.outputs[0] = gpu.Texture(2, 2, DXGI_FORMAT_R32_UINT, nullptr, 0u);
+  state.frames[0].valid = true;
+  state.frames[0].data.reset = 1u;
+  state.current = 1u;
+  state.lastCaptureMs = 123u;
+  state.lastGenerated = true;
+  state.batchPair = 7u;
+  state.batchFrames = 3u;
+  state.stampPendingPair = 7u;
+  state.stampPair[0] = 6u;
+  state.contextResetOwed = false;  // the previous successful Execute consumed its reset
+  uplift::xmx::SetEnabled(false);
+  uplift::xmx::SetEnabled(true);
+  generator::ObserveBackend(uplift::xmx::ReadMode(), &params);
+  Check(state.contextResetOwed, "XMX re-enable did not reset the retained XeFG context");
+  Check(!state.frames[0].valid && state.frames[0].data.reset == 0u && state.current == 0u &&
+            state.lastCaptureMs == 0u && !state.lastGenerated && state.batchPair == 0u &&
+            state.batchFrames == 0u && state.stampPendingPair == 0u && state.stampPair[0] == 0u,
+        "XMX re-enable retained the previous frame or timing history");
+
+  Check(state.frames[0].backbuffer && state.outputs[0] && state.retired.Size() == 0u,
+        "XMX off/on round trip unnecessarily retired reusable buffers");
+  uplift::xmx::SetEnabled(false);
+  generator::ObserveBackend(uplift::xmx::ReadMode(), &params);
+  Check(!state.frames[0].backbuffer && !state.outputs[0] && state.retired.Size() == 2u,
+        "XMX disable did not move its frame buffers into deferred retirement");
+  params.Set("DLSSG.MultiFrameCount", 2u);
+  params.Set("DLSSG.MultiFrameIndex", 2u);
+  generator::ObserveBackend(uplift::xmx::ReadMode(), &params);
+  Check(state.retirePairs == 1u, "XMX retirement counted a generated frame as a real pair");
+  params.Set("DLSSG.MultiFrameIndex", 1u);
+  for (uint64_t pair = 1; pair < xmx::policy::kRetireAfterPairs - 1u; ++pair)
+    generator::ObserveBackend(uplift::xmx::ReadMode(), &params);
+  Check(state.retired.Size() == 2u, "XMX switch released buffers before the in-flight margin");
+  generator::ObserveBackend(uplift::xmx::ReadMode(), &params);
+  Check(state.retired.Size() == 0u, "XMX switch kept buffers after the in-flight margin");
+  // Reuse the prepared context and inspect production Execute arguments without loading XeFG.
+  // A refusal must retain the reset until a successful generation consumes it.
+  XmxResetProbe probe;
+  state.device = gpu.device;
+  state.context = &probe;
+  state.fg = reinterpret_cast<HMODULE>(reinterpret_cast<uintptr_t>(&XmxResetExecute) - generator::kExecuteRva);
+  state.preparedList = gpu.list.Get();
+  state.width = state.height = 2u;
+  state.format = DXGI_FORMAT_R32_UINT;
+  state.stampFailed = true;
+  const std::array<uint32_t, 4> pixels{1, 2, 3, 4};
+  auto color = gpu.Texture(2, 2, state.format, pixels.data(), 4);
+  auto depth = gpu.Texture(2, 2, state.format, pixels.data(), 4, generator::kInputState);
+  auto motion = gpu.Texture(2, 2, state.format, pixels.data(), 4, generator::kInputState);
+  auto output = gpu.Texture(2, 2, state.format, pixels.data(), 4, UAV);
+  state.outputDesc = output->GetDesc();
+  params.Set("DLSSG.Backbuffer", color.Get());
+  params.Set("DLSSG.Depth", depth.Get());
+  params.Set("DLSSG.MVecs", motion.Get());
+  params.Set("DLSSG.OutputInterpolated", output.Get());
+  params.Set("DLSSG.MultiFrameCount", 1u);
+  uplift::xmx::SetEnabled(true);
+  generator::ObserveBackend(uplift::xmx::ReadMode(), &params);
+  const auto generate = [&] {
+    bool written = false;
+    Check(generator::Generate(gpu.list.Get(), &params, written), "XMX reset probe generation failed");
+  };
+  generate();
+  Check(probe.calls == 0u && state.contextResetOwed, "XMX warmup consumed the context reset");
+  generate();
+  Check(probe.calls == 1u && probe.previousReset == 1u && probe.nextReset == 1u && state.contextResetOwed,
+        "XMX refused Execute lost its context reset");
+  probe.result = 0;
+  generate();
+  Check(probe.calls == 2u && probe.previousReset == 1u && probe.nextReset == 1u && !state.contextResetOwed,
+        "XMX successful Execute did not consume its context reset");
+  generate();
+  Check(probe.calls == 3u && probe.previousReset == 0u && probe.nextReset == 0u,
+        "XMX kept resetting after successful generation");
+  gpu.Submit();  // finish commands before restoring the saved resources
+  uplift::xmx::SetEnabled(enabled);
+  state = std::move(saved);
+  std::cout << "PASS XMX backend switch, deferred retirement and Execute history reset/retry\n";
+}
+
 void XmxReuse(Gpu& gpu) {
   namespace generator = uplift::xmx::generator;
   auto& state = generator::Get();
@@ -1441,5 +1545,5 @@ void Pixels(Gpu& gpu) {
 int main(int argc, char** argv) { try {
   if (argc == 2 && std::string_view(argv[1]) == "--xmx-copy-bench") { Gpu gpu(true); XmxCopyBenchmark(gpu); return 0; }
   if (argc == 4 && std::string_view(argv[1]) == "--xmx-layout") { XmxLayout(argv[2], argv[3]); return 0; }
-  NativeModes(); OrdinaryDepthDirection(); ViewportLifetime(); PresetRestoreRetry(); FrameReservation(); Gpu gpu; XmxReuse(gpu); XmxRefusedContext(gpu); XmxCachedShapes(gpu); XmxInputs(gpu); XmxPairCopies(gpu); CaptureAndPolicy(gpu); NativeRoutingAndOwnership(gpu); NativeBridgeDispatch(gpu); NativeReplacementBridgeDispatch(gpu); AllocationMetadata(gpu); DirectPixels(gpu); Pixels(gpu); std::cout << "PASS native NR strict three-input regression\n"; return 0; }
+  NativeModes(); OrdinaryDepthDirection(); ViewportLifetime(); PresetRestoreRetry(); FrameReservation(); Gpu gpu; XmxBackendSwitch(gpu); XmxReuse(gpu); XmxRefusedContext(gpu); XmxCachedShapes(gpu); XmxInputs(gpu); XmxPairCopies(gpu); CaptureAndPolicy(gpu); NativeRoutingAndOwnership(gpu); NativeBridgeDispatch(gpu); NativeReplacementBridgeDispatch(gpu); AllocationMetadata(gpu); DirectPixels(gpu); Pixels(gpu); std::cout << "PASS native NR strict three-input regression\n"; return 0; }
   catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; } }

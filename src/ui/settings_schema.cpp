@@ -63,7 +63,6 @@ constexpr std::array<std::string_view, 2> UPSAMPLING_MODES = {"Classic", "Edge-a
 // Split chain: a pass's Runs at after its first choice, "Same as pass n-1" (PassStageChoices), in stored-index order.
 constexpr std::array<std::string_view, 3> PASS_STAGES = {NR_STAGE_NAMES[0], NR_STAGE_NAMES[1], NR_STAGE_NAMES[3]};
 constexpr std::array<std::string_view, 2> UI_CORRECTION_MODES = {"Off", "On"};
-constexpr std::array<std::string_view, 2> MASK_MODES = {"Auto (UPLIFT_MASK)", "Off"};
 constexpr std::array<std::string_view, 3> STABILIZE_MODES = {"Off", "Static", "Motion"};
 constexpr std::array<std::string_view, 4> INPUT_EXPOSURES = {"Auto", "Game", "Metered", "Manual"};
 constexpr std::array<std::string_view, 2> ADAPT_MODES = {"Off", "Smooth"};
@@ -405,16 +404,6 @@ const auto BASE_ROWS = std::to_array<SettingDescriptor>({
         .get = [](const Settings& s) { return static_cast<double>(s.lighting_scale); },
         .set = [](Settings& s, double v) { s.lighting_scale = static_cast<float>(v); },
         .hidden = KeepFacesOff,
-    },
-    {
-        .key = "Mask",
-        .kind = SettingKind::CHOICE,
-        .section = SettingSection::HUD,
-        .label = "NR mask",
-        .tooltip = "Auto uses an enabled UpliftMask.fx effect to mask NR output. Off ignores the effect's mask.",
-        .choices = MASK_MODES,
-        .get = [](const Settings& s) { return Index(s.mask); },
-        .set = [](Settings& s, double v) { s.mask = FromIndex<MaskMode>(v); },
     },
     {
         .key = "MaskBlendMode",

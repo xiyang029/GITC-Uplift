@@ -33,14 +33,16 @@ Your add-on folder is usually the game's folder, unless you changed `AddonPath` 
 
 ## Switch it on
 
-1. Start the game and press **Home** to open ReShade.
-2. Open **GITC Uplift** and tick **Enable**.
+1. Start the game and press **Insert** to open the Uplift panel (the default hotkey).
+2. Tick **Enable**. **F7** toggles NR by default; both hotkeys can be changed in General.
 
 That's it.
 
 Adjust **Look** to taste. Enable **Keep faces** to help preserve facial detail, or lower **Resolution** for better performance and lower memory use.
 
-The status card tells you whether Uplift is working and what to do if something needs attention. For more control, see the [illustrated guide](https://github.com/ghostinthecamera/GITC-Uplift/wiki/Guide).
+The status card tells you whether Uplift is working and what to do if something needs attention. The panel has General, Look, Layers, Fixes, DLSS / Reflex and Advanced tabs; its default language is Simplified Chinese and can be changed in General. See the [local documentation](docs/README.md) for implementation and validation guides. The upstream [illustrated guide](https://github.com/ghostinthecamera/GITC-Uplift/wiki/Guide) may show a different interface.
+
+For an external NR mask, enable the technique in `UpliftMask.fx`. Uplift automatically uses its `UPLIFT_MASK` texture; there is no separate NR mask switch. Disabling the effect restores unmasked processing.
 
 ## What works where
 
@@ -49,9 +51,11 @@ The status card tells you whether Uplift is working and what to do if something 
 | **64-bit** | ✓ + DLSS | ✓ + DLSS | ✓ | ✓ | ✓ + DLSS | ✓ |
 | **32-bit** | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 
+XMX is a separate D3D12 frame-generation option. It requires user-supplied `libxess_fg.dll` **1.3.1.78** and compatible `libxell.dll` beside `gitc-uplift.addon64`; an unsupported XeFG build is refused. Custom NVFP4 / FP8 NR models also require separately supplied weights and the D3D12 processing path. See [XMX requirements](docs/xmx-runtime.md) and [model configuration](docs/deploy-feature-port.md#配置与模型).
+
 ## If something's wrong
 
-The card at the top of the Uplift tab tells you what's wrong. The usual ones:
+The card at the top of the Uplift panel tells you what's wrong. The usual ones:
 
 | The card says | What to do |
 |---|---|
@@ -73,7 +77,7 @@ The card at the top of the Uplift tab tells you what's wrong. The usual ones:
 Still stuck? [Open an issue](https://github.com/ghostinthecamera/GITC-Uplift/issues) and include:
 
 - `ReShade.log` (it's next to `ReShade.ini`, usually in the game's folder);
-- what the card says, and its **Details** lines;
+- what the status card says, and the runtime diagnostics in **Advanced**;
 - your graphics card, driver and ReShade version;
 - the game.
 

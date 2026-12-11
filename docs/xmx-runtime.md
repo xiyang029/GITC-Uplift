@@ -1,6 +1,12 @@
-# XMX：运行路径、输入参数与清理记录
+# XMX：运行路径与输入参数
 
-更新日期：2026-12-07。本文描述本仓库当前实现，不把官方 DLSS-G 的全部接口当成 XMX 已支持的功能。
+维护日期：2026-12-11。本文描述当前本地实现；外部版本和性能结果按各次实验日期记录。移植决策和输入尺寸说明见下文，离线测量见 [基准](xmx-benchmark-20261207.md)。
+
+## 运行要求
+
+XMX 在 x64 D3D12 的 NGX DLSS-G Evaluate 内工作，呈现仍由 NGX 管理。将用户提供的 libxess_fg.dll 1.3.1.78 和兼容的 libxell.dll 放在 gitc-uplift.addon64 旁；不会随插件提供这些运行库。Preflight 校验 XeFG 的 PE 时间戳，加载后还校验私有布局；其他 XeFG 构建会被拒绝。libxell 的实际加载来源以日志为准。
+
+构建时嵌入的程序与 CUDA fatbin 不能替代运行时 DLL。CUDA 接管失败时保留原 DXIL Dispatch；启用开关或识别到 PSO 本身不能证明 Tensor Core 已实际执行。
 
 ## 几个硬件术语
 
@@ -49,48 +55,129 @@ Tensor Core 是张量/矩阵运算加速硬件，但不能把“整个 XeFG”�
 
 参数源码：src/xmx/generator.hpp 的 Generate、Prepare、CaptureInputs、RawArea。SDK 键定义位于 third_party/_deps/dlss/include/nvsdk_ngx_defs_dlssg.h；XeFG 帧常量定义位于 third_party/_deps/xess/inc/xess_fg/xefg_swapchain.h。
 
-## 本次修改
+## 批量生成与历史寿命
 
-- 删除 port/port_support.h；两个 port 自己包含依赖并直接使用现有日志接口，消除全局类型别名和日志转发。
-- 删除从未注册的 EntryRedirectFilter、HostReplaced 及相关不可达分支；保留原本生效的完整指令见证校验。
-- 删除未使用的 implementationChain、chainQueue、chainNative、chainPresenter、Layout.family、Family.name 与 Fields 包装，只保留实际修改的 overrideCount；生成的指令见证字节和绑定数据保持一致。
-- 删除 Assets/ShaderAssets 的公开转发方法、ShaderPort.base 持久字段和空的 Unlock 对象；解锁改为直接 Apply，保留失败回滚。
-- 删除 ModelPort/ShaderPort 中在构造完成后始终为真的 active 标志；ModelPort 的恢复逻辑直接放入析构函数，保留部分应用失败时的回滚。目录恰有三项且逐项验证为模型 15/18/17，删除其后不可能命中的模型 16 检查。
-- 合并 shader 替换的分配、边界检查与写入；合并程序和 shader 的资源文件/表生成，保留全部资源编号、逻辑名称、哈希和内容；下载 ZIP 改为直接读取内存，删除临时文件往返。Evaluate 复用同一次时钟读取。
-- 所有复制统一走 CopyBatch，删除重复的逐张 Copy/Barrier 实现及重复的源/目标存储。相依复制先 Flush，保证写后读与读后写的顺序；同资源复制直接跳过。
-- 复制兼容性检查包含维度、mip、数组与采样参数；不再仅凭宽高和格式就调用 CopyResource。失败不再虚报输出已写入。
-- 提取 CaptureInputs，修复等尺寸纹理的有效子区域丢失、HUD-less 共享转独立时的别名覆盖；深度/运动区域或格式变化时跳过一对历史。
-- 对可裁剪的单 mip、单层、非 MSAA、非深度模板纹理，只复制有效深度/运动区域，保留原 atlas 坐标；深度模板等受限资源仍整张复制。没有有效子区域的游戏不获得这项带宽节省。
-- 参数形状诊断改为每对真实帧一次，删除可能因资源地址复用而返回旧描述的裸指针缓存；复用已有上下文时刷新命令列表快路径。
+同一真实帧对请求多张生成帧时，首次 Evaluate 尝试一次 Execute 生成整批，后续 Evaluate 只复制对应输出；整批拒绝后不标记复用，后续按单张尝试。超过模型容量时重复最后可用生成帧；若本对没有成功生成，则复制真实帧。OutputReal 只在 requestedIndex=1 写入。
 
-保留 cuda/xefg_cuda_layers.cu、generate_cuda_layers.py、port/*.hlsl：它们是实际二进制内核的源码及离线重建材料，并非无用业务代码。普通 release 构建检查 MFG-Unlocker 的最新稳定版，从校验后的 DLL 静态提取 fatbin/DXIL，不会因修改这些源码就自动重新编译内核。CUDA/DP4A 两条运行路径、包装层解包、驱动拒绝处理及其他支持的运行时布局均保留。获取方式与版本记录见 [最新输入说明](xmx-input-upgrade-20261207.md)。
+输入深度/运动的有效区域、格式，或 HUDLess 的有无发生变化时，不跨布局使用前一帧；游戏 Reset 与长暂停也阻止不连续帧配对。切换 XMX 会清除帧历史，重新启用后下一次成功 Execute 携带上下文 reset，失败时保留该标记；关闭时把旧帧缓冲移入延迟退休队列。退休采用真实帧对龄估计，不能视为 fence 完成证明。
 
-## 38 个文件 diff 复核，2026-12-07
+输出形状变化时缓存并复用兼容上下文，最多保留 16 个；达到上限后拒绝未见形状，已缓存形状仍可恢复。切换上下文后下一次成功 Execute 携带 reset。此上限与复用策略不等于可无限创建新分辨率；需要时返回已用尺寸或重启游戏。
 
-- 修复 Init 失败后仍保留非空上下文的问题：尺寸切换失败再切回旧尺寸时，同列表快速复用曾错误返回成功。现在失效上下文与列表缓存都会清空；新增工厂/Init 桩回归，修复前可复现失败，修复后验证重新初始化与拒绝缓存。
-- 修复 CUDA 首次故障原因可能被后续异常码覆盖的问题：SEH 异常码改为线程本地，首次调用位置与异常码一起原子发布。回归用不同的后续异常验证首次诊断保持不变。
-- 加强更新兼容校验：除层表与参数外，比较 Layer 字段顺序、Family 枚举和派发/网格计算函数体，防止仅层表相同就接受已变化的启动约定。新增检查在修复前失败，修复后及实际缓存 v1.7.3 校验通过。
-- 修复离线基准将模型容量以外的缓存重复帧算作新生成帧的问题；修复 warmup + 1 无符号溢出可绕过样本数检查的问题，UINT_MAX 输入现在立即拒绝。
-- 合并程序与替换 shader 的 DXBC 容器读取/校验，非候选大小的原生 shader 不再复制并计算哈希；对应空数据分支随之删除。修正旧基准文档将 v1.6.0 基线描述为当前构建的过期文字。未发现可再删除的独立死文件，保留累计已删除的三个头文件、ABI 布局、回退分支与离线重建材料。
+## 验证入口
 
-Release 无编译警告；12 项 Python 测试、CUDA/DP4A 与 native NR 回归、真实 NVAPI 卷积、实际 XeFG/XeLL 只读布局检查通过。所有指令见证数组和绑定不变，63 项嵌入资源与表不变。1080p 普通/atlas 的 2x、6x 四个场景共 12 张最终生成图与复核前逐字节相同，每场景分别完成 64 或 320 张生成帧，重复帧与 CUDA 回退均为 0。记录在 build/xmx-diff-review/；不据此宣称游戏 FPS 或端到端延迟提升。
+在 Visual Studio x64 开发者命令行中，先完成常规 release 构建，再显式构建测试目标：
 
-## 验证与耗时
-
-- Release 构建；uplift_xmx_cuda_regression；uplift_native_nr_regression。新增 GPU 像素检查覆盖复制依赖顺序、共享源、自复制、区域坐标及 HUD-less 别名切换；新增布局/历史与复制兼容性检查。
-- RTX 5070 Ti：真实 NVAPI、包装层 heap/list 和随包 9481d452 INT8 Tensor Core 内核通过 1024 字节标量卷积结果对照。它不等同于完整模型或整场游戏的画质验证。
-- 2026-12-07 冗余清理后：11 项输入提取测试、CUDA/DP4A 与 native NR 回归通过；63 项嵌入资源的编号、名称、哈希和大小不变。1920×1080 普通/atlas 输入各跑 2x、6x（128 对、64 对预热），12 张最终生成帧与清理前逐字节一致，CUDA 回退与重复帧均为 0。记录位于 build/xmx-diff-cleanup/validation/summary.json；此项验证不证明游戏帧率或延迟改善。
-- 只读加载 C:/Optiscaler 中的实际 XeFG/XeLL，校验精简后的布局发现与完整指令见证，不安装补丁。
-- 同一 GPU 队列、有 fence 等待的复制微基准：2560×1440 RG32F 整张复制的中位数约 29.38 μs，复制其中 1920×1080 区域约 11.31 μs。每样本 32 次复制，预热后 6 组样本并交替测量顺序，差约 61.5%。仅反映这个合成复制场景，不是完整 XeFG 加速比例。
-
-复现命令：
-
-```powershell
-& C:/GITC-Uplift/build.cmd release
-& C:/GITC-Uplift/build/run-cuda-regression.cmd
-& C:/GITC-Uplift/build/release/uplift_native_nr_regression.exe --xmx-copy-bench
-& C:/GITC-Uplift/build/release/uplift_native_nr_regression.exe --xmx-layout C:/Optiscaler/libxess_fg.dll C:/Optiscaler/libxell.dll
-& C:/GITC-Uplift/build/release/uplift_xmx_cuda_regression.exe --driver C:/GITC-Uplift/build/release/xmx-inputs/xefg_cuda_layers.fatbin
+```bat
+cmake --build build/release --target uplift_xmx_cuda_regression uplift_native_nr_regression uplift_xmx_pipeline_benchmark
+build\release\uplift_xmx_cuda_regression.exe
+build\release\uplift_native_nr_regression.exe
 ```
 
-游戏日志仍用 cuda_first_launch、持续增长的 launch 计数和 fallback 计数确认实际卷积接管；gpu pair 为完整生成工作的参考耗时。游戏内时间戳读取与资源退休仍按帧龄估计完成状态，未增加队列 fence，因此日志数据不具备微基准同样的同步验证条件。
+实际 NVAPI 内核验证使用 uplift_xmx_cuda_regression 的 --driver 参数，指向 build/release/xmx-inputs/xefg_cuda_layers.fatbin。实际 XeFG/XeLL 布局检查使用 uplift_native_nr_regression 的 --xmx-layout 参数，后接用户提供的 libxess_fg.dll 与 libxell.dll 路径；复制微基准为 --xmx-copy-bench。完整模型基准的参数见 [离线对比](xmx-benchmark-20261207.md#当前工具与复测)。这些 DLL、历史快照和 build/ 日志不随仓库分发。
+
+构建输入的校验和离线行为见 [输入获取](xmx-build-inputs.md)。改动共享头文件后按 [构建注意事项](../CONTRIBUTING.md#building-from-source) 确保所有消费者重新编译。
+
+游戏日志使用 cuda_first_launch、持续增长的 launch 与 fallback 计数确认卷积接管。gpu pair 是生成工作的参考耗时；游戏内读回和资源退休按帧龄估计完成状态，不具备离线 fence 测量同样的同步条件，也不能用它证明游戏 FPS 或端到端延迟改善。
+
+## 输入尺寸与拒绝诊断
+
+XeFG (the `libxess_fg.dll` 1.3.1.78 this add-on drives) validates every input's shape before generating and
+refuses the frame with `-4` when a rule is broken. The refusal is per frame and silent: the tell is the
+`xmx rates` log line, where `refused` climbs with `asked` while `generated` stays at zero, and the picture
+stutters because the hook then copies the back buffer (the frame rate even goes *up*). A `-4` alone is not a
+symptom; the mode is expected to survive it.
+
+### The rule that bit us: depth and motion vectors must be the same size
+
+Intel's developer guide: depth's "buffer size must be the same as the motion vectors buffer", and the tagged
+resources of a group share a `resourceSize`. Measured 2026-11-03 at a 2048x1152 swap chain: settings whose
+two sizes agree generated everything; quality 0.67 -- depth 1368x772 against motion vectors **1367x769** --
+refused every frame for a whole session. One column and three rows are enough: the check is exact.
+
+### Two explanations that were measured and are wrong
+
+Do not reintroduce either.
+
+- **An odd row or column.** Trimming 1367x769 to 1366x768 changed nothing: depth stayed 1368x772, the mode
+  stayed 100% refused, the tensor-core launch counter stayed flat.
+- **An integer ratio to the swap chain.** 0.67's 1367x769 is 1.5:1 and works as soon as the two agree; 0.5's
+  exact 1:2 was never the reason it worked. Low-res motion vectors at any upscaler ratio are supported.
+
+### Capture policy
+
+The parameter rules above are implemented by MatchDepthAndMotion, InputArea and SharedArea. Captures retain allocation size and atlas origin; eligible single-mip, single-layer, non-MSAA, non-depth/stencil inputs copy only the declared region, while restricted resources keep a full copy.
+
+### Open: the short-lived 1368x1024 depth
+
+One session (2026-11-03, 09:57:05-09:57:19) logged 24 frames whose depth was 1368x1024 against 1367x769
+motion vectors: 40 refused frames inside a 2s window that otherwise generated everything. Unexplained; it
+looks like a pass resolving depth at another geometry (1024 = 1152 x 8/9) rather than a mip of the 1368x772
+buffer. Whoever picks it up should first find what the player was doing in those seconds.
+
+### Reading it out of a log
+
+Read the game's `ReShade.log`, written through `xess_mod::WriteLog`. Three lines answer "is XMX generating, and if
+not why": `xmx arguments` (every distinct resource set handed to XeFG, one line per change), `xmx refused
+execute refused: ... previous ... | next ...` (what XeFG said no to), and `xmx rates over 2000ms asked N ...
+generated N ... refused N | pairs N ... | execute Nus avg` (the per-2s truth, unaffected by the 48-line cap on
+the generator's own log). For large files, inspect a bounded tail or narrow the search to these prefixes.
+
+### Historical video-memory observation
+
+A player saw XMX use nearly twice NVIDIA's frame generation memory. Upstream measured it on the Streamline
+Sample at 2560x1440 4x (RTX 4070 SUPER, Windows' per-process dedicated counter): no FG 1267 MiB, NVIDIA's
+DLSS-G +580 MiB, XMX +975 MiB, of which XMX's own copies are 160 MiB in 11 resources. Creating XeFG's context
+for 3 generated frames instead of 5 changed nothing. That measurement did not show a capacity-related saving, so no
+capacity option was added (upstream 1.10.0, `603a4fa`). The 160 MiB is the copies' own allocations; this port's
+generator retains input allocations at their own shapes (above), so the number is a historical reference,
+not a local measurement. The maintenance decisions below retain the reason for omitting the capacity option.
+
+
+## 移植来源与维护决策
+
+### 来源与比较基线
+
+生成器来自 mavismmg/MFGAdaUnlock-RenoDx，初始移植提交为 0d55206。历史比较从 3b8889f 经 efc1fe7（1.8.4）、2928eeb（1.8.6）、1226d4f（1.9.0）、c25358c（1.10.0）、395ed32（1.10.1）至 8b854ff（2026-11-22）。这些是已记录的比较基线，不表示上游当前版本。
+
+CUDA 路由和内核来自 dashdogy/MFG-Unlocker；Execute 调用者列表接管参考 realdody/dlssg-to-xefg-xmx 提交 7d9c0db6476613cfc40b0c96e7a25a708e66fd84。构建资源来源和摘要由 [输入获取流程](xmx-build-inputs.md) 记录；许可归属见 [第三方通知](../THIRD_PARTY_NOTICES.md)。
+
+### 保留的实现
+
+| 范围 | 本地行为及依据 |
+| --- | --- |
+| 运行库 ABI | 仅接受 libxess_fg.dll 1.3.1.78 对应的身份和布局；私有结构尺寸、偏移及零初始化保留。拒绝不匹配版本。 |
+| 输入尺寸 | 深度和运动矢量保留各自分配及 atlas 原点；有效区域先解析再匹配。无裁剪声明时保留 1% 舍入门槛，避免把明显不同几何强行裁齐。详见 [输入尺寸](xmx-runtime.md#输入尺寸与拒绝诊断)。 |
+| 资源状态与复制 | 计算列表的图形专用状态降为非像素着色器状态；直接列表使用调用方声明的状态。副本合并共享源查找，HUDLess 与 Backbuffer 同资源时共享捕获。 |
+| 运行库生命周期 | 初始化、版本验证、模型发布及 CUDA 安装只执行一次；重建上下文复用模块。拒绝形状被记忆，成功形状清除失败状态。 |
+| 模型兼容 | 保留 JitterStrip 和 2x 模型回退；超出模型容量的请求重复最后一张已生成帧。此项不保证新增帧质量。 |
+| 崩溃保护 | 连续三次未正常退出触发一次会话的 XMX 禁用，保持用户 INI 选择；日志记录原因。 |
+| CUDA 接管 | 每次实际 XeFG Execute 前采用调用者命令列表；每线程保留八个列表的录制状态并跟踪嵌套转发。已知包装层通过公开 QueryInterface 解包原生设备、heap/list，校验边界和引用寿命。 |
+| CUDA 失败 | 未知列表、绑定不完整、描述符不合法和 launch 失败保留原 DXIL Dispatch；驱动异常关闭本会话 CUDA 路由。 |
+| 诊断 | 保留 cuda_first_launch、launch/fallback 计数、2 秒生成速率，以及每 16 对帧采样的 GPU pair 时间。OutputReal 只在请求索引 1 复制，多帧计时覆盖最后输出。 |
+
+### 没有采用的上游功能
+
+- 提供程序模块多槽安装、预 Ada NVIDIA 内核重定向、自动早期加载及其面板：本地在 NGX Evaluate 内生成，不能直接套用上游提供程序安装模型。
+- XeFG 自持交换链的 Present/Sleep/延迟控制器：当前呈现由 NGX 管理，单换资源包不会带入这些控制器。
+- 上游 HUD 重合成与 HudGuard：会改变交给 XeFG 的输入和输出合成策略；本地未加入该通路。Uplift NR 的 [UI 校正](fg-off-ui-correction.md) 是另一条处理链。
+- 取消无声明输入的 1% 尺寸门槛：曾观察到 1368×1024 深度对 1367×769 运动矢量，强行匹配会掩盖几何错误。
+- 以生成帧容量换显存的设置：历史上游测量未显示收益。显存数据不能代替本地当前分配测量。
+- 紧凑历史纹理：2026-12-07 的实验虽节省分配并保持测试图一致，耗时回退不稳定，已撤回；当前仍保留原分配和 atlas 坐标。
+
+### 已记录验证的边界
+
+2026-12-07 的受控验证覆盖包装层解包、CUDA/DP4A 回退、真实 NVAPI INT8 卷积的 1024 字节参考输出，以及完整 XeFG 的 1080p 2x/6x、全图/atlas 输入。Naraka 的一段日志记录 191331 次 CUDA launch、零 fallback。这些记录分别证明当时的测试和会话，不证明当前所有游戏、所有模型或端到端延迟。
+
+MFG-Unlocker v1.7.3（提交 753953773d4925bece82f92f191d0747b9973105）的已核对资源与上一轮提取的 63 个 payload 文件逐字节一致；更新插件版本不等于更新卷积内核或画质算法。
+
+### 再次比较上游
+
+在仓库根目录执行：
+
+~~~sh
+git clone --filter=blob:none --sparse https://github.com/mavismmg/MFGAdaUnlock-RenoDx.git build/upstream-reference
+git -C build/upstream-reference sparse-checkout set src/addons/mfgunlock tests
+git -C build/upstream-reference log --oneline
+~~~
+
+选定明确的 base/head 提交并记录日期；先确认该版本的目录布局。比较 ABI、调用约定、资源状态和 NGX 层等价实现，再决定是否移植。构建输入需通过本地源码契约校验；复测命令与限制见运行说明和离线实验。

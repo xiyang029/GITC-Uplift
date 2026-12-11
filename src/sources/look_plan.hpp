@@ -56,7 +56,6 @@ struct LookConfig {
   float color_strength = 1.f;
   std::array<std::optional<nr::Controls>, LATER_PASSES> later_controls = {};  // pass n at [n - 2]; nullopt follows pass 1
   std::array<PassStrengths, LATER_PASSES> later_strengths = {};              // pass n's own; (1, 1) resolves nothing
-  bool mask = false;                   // Mask = Auto: bind the mask copy once the add-on has copied into it
   bool present_ui_correction = false;  // UICorrection = On: forwarded on the Present path only (no effect without a Backbuffer)
   float frame_seconds = 1.f / 60.f;    // Δt since this placement's last recording: the stabiliser and the governor
   KeepFacesConfig keep_faces;

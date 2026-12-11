@@ -27,7 +27,6 @@ sources::LookConfig LookConfigFrom(const ui::Settings& settings) {
       .diffuse_white_nits = settings.diffuse_white_nits,
       .transfer_strength = settings.transfer_strength,
       .color_strength = settings.color_strength,
-      .mask = (settings.mask == ui::MaskMode::AUTO),
       .present_ui_correction = (settings.ui_correction == ui::UiCorrection::ON),
       .keep_faces = {.enabled = settings.keep_faces, .protection = settings.face_protection, .lighting_scale = settings.lighting_scale,
                      .show_mask = settings.show_face_mask, .tuning = settings.face_tuning},

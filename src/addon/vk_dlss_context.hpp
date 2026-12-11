@@ -191,7 +191,7 @@ class VkDlssContext {
   // The detour could not swap the private colour in (the game's block had no Color): DLSS read its own, so the status must not say NR applied.
   void OnColorSwapRejected();
   // Uplift's copy of UPLIFT_MASK on the game's device (VkNrPipeline::PrepareMaskCopy), which the add-on copies the effect's texture into
-  // at the end of ReShade's effects. VK_NULL_HANDLE, with the copy released, unless NR is ACTIVE at a DLSS placement with Mask = Auto and `format` is one the
+  // at the end of ReShade's effects. VK_NULL_HANDLE, with the copy released, unless NR is ACTIVE at a supported placement and `format` is one the
   // decode samples. `*first`: the image's layout is still UNDEFINED. NoteMaskCopied after the copy is recorded; ReleaseMask when the effect stops.
   VkImage PrepareMaskCopy(VkFormat format, nr::Size size, bool* first);
   void NoteMaskCopied();

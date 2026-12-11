@@ -77,7 +77,7 @@ class VkBridge final : public PrivateDeviceBridge {
   bool Run(vk::GameHost& host, const VkImageInfo& back_buffer, vk::Usage entry_state, const VkImageInfo& motion, const Recorder& record,
            vk::GameHost* present_host = nullptr, bool motion_is_dlss = false);
   // At the end of the effects: UPLIFT_MASK into the shared mask, for the next Run's targets.mask.
-  MaskCopy CopyMask(vk::GameHost& host, const VkImageInfo& mask);
+  void CopyMask(vk::GameHost& host, const VkImageInfo& mask);
   void ReleaseMask(vk::GameHost& host);
   // As D3D11Bridge::Stop: no new wait is ever queued again, and both fences are signalled from the CPU up to the highest value a
   // wait was queued for (which also releases a Vulkan wait on the imported semaphore, the same kernel object). Before DeviceContext::Teardown.

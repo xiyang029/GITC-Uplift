@@ -14,7 +14,7 @@
 namespace uplift::addon::slnr {
 namespace {
 // Verified against Naraka's sl.dlss_nr.dll, not a declaration of a public NR SDK.
-// See docs/native-nr-streamline-abi.md for the option->NGX data flow and version sizes.
+// See docs/native-nr-replacement-testing.md (Streamline ABI section) for the option->NGX data flow and version sizes.
 constexpr sl::StructType OPTIONS_TYPE{0x29dfdfe0, 0x273a, 0x4e72, {0xb4, 0x92, 0x2d, 0xc8, 0x23, 0xd5, 0xb1, 0xad}};
 constexpr uint32_t PROVIDER_TIMESTAMP = 0x6ac513ccu;
 constexpr uint32_t PROVIDER_IMAGE_SIZE = 0x63000u;

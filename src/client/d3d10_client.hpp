@@ -59,7 +59,7 @@ class D3D10Client {
   [[nodiscard]] bool LastRunSent() const { return run_sent_; }  // the last Run put a RUN on the wire
   // At the end of the effects: UPLIFT_MASK through a keyed mask into the D3D11 client's shared mask (FENCED only). A mask the helper could
   // not share is not handed over again until NR is re-enabled.
-  MaskCopy CopyMask(ID3D10Resource* mask, NrLink& link);
+  void CopyMask(ID3D10Resource* mask, NrLink& link);
   void ReleaseMask();
   void ReleaseAll();  // destroy_device, the helper gone
   // VRAM this side made: the keyed textures (the helper's transport counts the shared ones) plus D3D11Client's own.
@@ -79,7 +79,6 @@ class D3D10Client {
   // Why a keyed texture could not be made.
   struct RelayShareCause {
     HRESULT result = S_OK;
-    bool helper = false;  // the mask only: the helper could not share it (D3D11Client::CopyMask), not the relay's own keyed texture
   };
   // A keyed texture that could not be made: retried only for another size or format, or after a re-enable.
   using ShareFailure = bridge::ShareFailureOf<RelayShareCause>;

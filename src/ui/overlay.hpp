@@ -44,7 +44,6 @@ struct OverlayView {
   void AddBeforeFgNote(const text::BeforeFgMessage& note) {
     if (details_note.empty() && note.Severity() == text::BeforeFgSeverity::UNAVAILABLE) details_note = note.Text();
   }
-  std::string mask_note;
   color::ColorSpace output_space = color::ColorSpace::UNKNOWN;
   bool lumenite_motion = false;
   bool hudless_on_card = false;  // the working card shows hudless_line too: NR changed what frame generation reads

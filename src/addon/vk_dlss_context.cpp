@@ -367,11 +367,6 @@ TriggerPoint VkDlssContext::PrepareFrame(void* queue, const FrameSettings& setti
       RefuseNvfp4("the 4-bit models need the D3D12 processing path (this game runs NR on Vulkan)");
     }
   }
-  // The look stage, the colour fixes and passes 2..10 reach the pipeline at each recording (ApplyLookConfig, with its frame time); the mask copy goes
-  // as soon as Mask is off.
-  if (!settings.look.mask) {
-    pipeline_->ReleaseMaskCopy();
-  }
   // The Present path's copies of DLSS's motion vectors exist while the add-on asks for them. Their pipeline is built here, in the
   // present event, so its first compile stays out of the game's evaluate; they are released (at their marks) as soon as the add-on stops asking.
   if (facts.present_motion_copy) {
@@ -1316,7 +1311,7 @@ VkImage VkDlssContext::PrepareMaskCopy(VkFormat format, nr::Size size, bool* fir
   if (torn_down_ || dropped_ || core_shut_down_ || !pipeline_) return VK_NULL_HANDLE;
   const bool dlss_placement = (placement_.placement == Placement::AFTER_DLSS || placement_.placement == Placement::BEFORE_UPSCALING);
   // At a DLSS placement, and at native Present (split chain: a later group's too).
-  const bool wanted = (settings_.look.mask && (dlss_placement || PresentGroupNative()) && session_->State() == nr::SessionState::ACTIVE);
+  const bool wanted = ((dlss_placement || PresentGroupNative()) && session_->State() == nr::SessionState::ACTIVE);
   return pipeline_->PrepareMaskCopy((wanted ? format : VK_FORMAT_UNDEFINED), size, first);
 }
 

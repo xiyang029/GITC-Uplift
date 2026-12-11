@@ -39,7 +39,7 @@ for inspection and offline rebuilding.
 
 These programs remain subject to Intel's licence terms for the XeSS SDK.
 They are never committed: `tools/fetch_deps.cmd` checks and downloads the latest stable
-MFG Unlocker ASI into `third_party/_deps/mfgunlocker/` (ignored by git), and
+MFG Unlocker DLL into `third_party/_deps/mfgunlocker/` (ignored by git), and
 `tools/prepare_xemfg_inputs.py` reads the programs out of its RCDATA section at build time, verifying
 the DLL against published SHA-256 checksums and every program against that release's manifest.
 The matching source contracts validate CUDA parameters, layer geometry and kernel identities.

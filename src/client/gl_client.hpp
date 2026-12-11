@@ -68,7 +68,7 @@ class GlClient {
   bool Run(gl::GameHost& host, const gl::ImageInfo& frame, const gl::ImageInfo& motion, addon::TriggerPoint point, NrLink& link);
   [[nodiscard]] bool LastRunSent() const { return run_sent_; }  // the last Run put a RUN on the wire
   // At the end of the effects: UPLIFT_MASK into the shared mask, for the next Run.
-  MaskCopy CopyMask(gl::GameHost& host, const gl::ImageInfo& mask, NrLink& link);
+  void CopyMask(gl::GameHost& host, const gl::ImageInfo& mask, NrLink& link);
   void ReleaseMask(gl::GameHost& host);
   // The helper is gone (or this transport is): every shared surface and imported fence goes (deleted now, or at the next valid frame). True when it held any.
   bool ReleaseAll(gl::GameHost& host);

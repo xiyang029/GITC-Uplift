@@ -192,7 +192,6 @@ struct DeviceEntry {
   addon::HudSettle hud_settle;
   std::string hud_note;  // Latest HUD correction result, including ordinary inputs-only execution.
   color::ColorSpace output_space = color::ColorSpace::UNKNOWN;
-  std::string mask_note;
   std::string message;                                   // why this device has no context
   bool rejected = false;                                 // not NVIDIA, or the context failed to start: decided once
   std::filesystem::path snippet_path;                    // resolved once at context creation; empty when not found
@@ -2176,8 +2175,8 @@ void BeforeFgDestroyChain(api::swapchain* chain, bool /*resize*/) noexcept {
 
 void BeforeFgInitChain(api::swapchain* chain, bool /*resize*/) { addon::streamline::NoteReshadeSwapchain(chain); }
 
-bool BeforeFgMaskConflicts(DeviceEntry& entry, const ui::Settings& settings) {
-  if (settings.mask == ui::MaskMode::AUTO && entry.runtime && entry.runtime->get_effects_state()) {
+bool BeforeFgMaskConflicts(DeviceEntry& entry) {
+  if (entry.runtime && entry.runtime->get_effects_state()) {
     const auto variable = entry.runtime->find_texture_variable(nullptr, uplift::text::UPLIFT_MASK_TEXTURE);
     return variable.handle && MaskEffectRunning(entry.runtime, variable);
   }
@@ -2205,7 +2204,7 @@ addon::BeforeFgDecision DecideBeforeFgFor(AddonState& state, DeviceEntry& entry,
       inputs.upscaler_live = state.bridge.Registry().UpscalerLive(
           device, route == addon::BeforeFgRoute::DX12 ? ngx_hooks::NgxApi::D3D12 : ngx_hooks::NgxApi::VULKAN);
     }
-    inputs.mask_conflicts = BeforeFgMaskConflicts(entry, state.settings);
+    inputs.mask_conflicts = BeforeFgMaskConflicts(entry);
   }
   return addon::DecideBeforeFg(inputs);
 }
@@ -2290,17 +2289,13 @@ std::string BlockedReason(AddonState& state, DeviceEntry& entry) {
 
 // Whether an UPLIFT_MASK is running on this device. Looked up once per present, by the first path
 // that needs it. A declared UPLIFT_MASK variable also needs a technique of its effect still enabled.
-bool MaskRunning(DeviceEntry& entry, const ui::Settings& settings, std::optional<bool>& mask_lookup) {
+bool MaskRunning(DeviceEntry& entry, std::optional<bool>& mask_lookup) {
   if (!mask_lookup) {
     const api::effect_texture_variable variable =
-        (settings.mask == ui::MaskMode::AUTO && entry.runtime != nullptr && entry.runtime->get_effects_state())
+        (entry.runtime != nullptr && entry.runtime->get_effects_state())
             ? entry.runtime->find_texture_variable(nullptr, uplift::text::UPLIFT_MASK_TEXTURE)
             : api::effect_texture_variable{0u};
     mask_lookup = variable.handle != 0u && MaskEffectRunning(entry.runtime, variable);
-    if (!*mask_lookup) {
-      entry.mask_note = settings.mask != ui::MaskMode::AUTO ? "NR mask: Off"
-          : variable.handle != 0u ? "NR mask: the UPLIFT_MASK effect is off" : "NR mask: no effect writes UPLIFT_MASK";
-    }
   }
   return *mask_lookup;
 }
@@ -2784,7 +2779,7 @@ bool VkDeviceRouter::RunNativeContext() {
                                                                    native_settings, native_facts, native_allowed, state.claim.Owner() == device, now, present_frame);
   ClearNativePresentMarker(device, native.NrState());
   NoteLatchIfTripped(&state, &native);
-  if (!MaskRunning(entry, state.settings, mask_lookup)) {
+  if (!MaskRunning(entry, mask_lookup)) {
     // The native mask copy goes here too. The bridged context's branch below, which releases it as well, is never reached while that
     // context (or its bridge) could not start, nor when native NR alone runs the device.
     native.ReleaseMask();
@@ -3324,7 +3319,7 @@ void OnPresent(api::command_queue* queue, api::swapchain* swapchain, const api::
         state.claim.Update(device, settings.enabled, before.dlss_seen, before.session.state != nr::SessionState::OFF);
     // Without a running UPLIFT_MASK there is no mask to bind; the copy is released (and the native context's too, in the Vulkan block
     // above, which a device whose bridge never started reaches alone).
-    if (!MaskRunning(entry, settings, mask_lookup)) {
+    if (!MaskRunning(entry, mask_lookup)) {
       entry.context->PrepareMaskCopy(nullptr);
       ReleaseBridgeMask(entry, device);
       if (entry.vk_dlss) {
@@ -3633,13 +3628,12 @@ void OnFinishEffects(api::effect_runtime* runtime, api::command_list* cmd_list, 
     if (entry == nullptr && native == nullptr) return;
     if (entry != nullptr && entry->helper.HasClient() && native == nullptr) {
       // A Direct3D 9 device. A Vulkan device on the helper route, unless its native context runs NR at a DLSS placement (the helper yields).
-      g_state->front->FinishEffects(entry->helper, runtime, g_state->settings);
+      g_state->front->FinishEffects(entry->helper, runtime);
       return;
     }
     if (const auto found = g_state->devices.find(runtime->get_device()); found != g_state->devices.end() && found->second.before_fg.outer_owns_frame) return;
     // This frame's UPLIFT_MASK, copied now that the effects have run, on this same list,
     // into Uplift's own texture; every placement binds that copy from the next recording on.
-    if (g_state->settings.mask != ui::MaskMode::AUTO) return;
     const api::effect_texture_variable variable = runtime->find_texture_variable(nullptr, uplift::text::UPLIFT_MASK_TEXTURE);
     if (variable.handle == 0u) return;
     DeviceEntry& masked = (native != nullptr ? *native : *entry);
@@ -3653,7 +3647,6 @@ void OnFinishEffects(api::effect_runtime* runtime, api::command_list* cmd_list, 
         masked.vk_dlss->ReleaseMask();
       }
       ReleaseBridgeMask(masked, runtime->get_device());
-      masked.mask_note = "NR mask: the UPLIFT_MASK effect is off";
       return;
     }
     api::resource_view view = {0u};
@@ -3672,7 +3665,6 @@ void OnFinishEffects(api::effect_runtime* runtime, api::command_list* cmd_list, 
       const VkImage copy = native->vk_dlss->PrepareMaskCopy((readable ? vk::VkFormatOf(format->view_format) : VK_FORMAT_UNDEFINED),
                                                             {description.texture.width, description.texture.height}, &first);
       if (copy == VK_NULL_HANDLE) {
-        native->mask_note = readable ? "NR mask: waiting for NR to run" : "NR mask: UPLIFT_MASK's format is not supported";
         return;
       }
       const api::resource target = {addon::ReshadeHandleOf(copy)};
@@ -3682,7 +3674,6 @@ void OnFinishEffects(api::effect_runtime* runtime, api::command_list* cmd_list, 
       cmd_list->barrier(target, api::resource_usage::copy_dest, api::resource_usage::shader_resource);
       cmd_list->barrier(mask, api::resource_usage::copy_source, api::resource_usage::shader_resource);
       native->vk_dlss->NoteMaskCopied();
-      native->mask_note = std::format("NR mask: UPLIFT_MASK ({}x{})", description.texture.width, description.texture.height);
       return;
     }
     if (!entry->context) return;  // native Present whose context stopped (a loss): no copy anywhere
@@ -3690,38 +3681,24 @@ void OnFinishEffects(api::effect_runtime* runtime, api::command_list* cmd_list, 
       // UPLIFT_MASK crosses in the bridge's shared mask; the next bridged recording copies it
       // into NR's own. Only while NR runs, as PrepareMaskCopy gates the D3D12 copy.
       if (entry->context->NrState() != nr::SessionState::ACTIVE) {
-        entry->mask_note = "NR mask: waiting for NR to run";
         return;
       }
-      bridge::MaskCopy copied;
       if (entry->vk_bridge) {
         addon::ReshadeVkHost host(runtime->get_device(), entry->queue, entry->vk_bridge->VulkanDevice().vkQueueSubmit);
-        copied = entry->vk_bridge->CopyMask(host, VulkanImageInfo(runtime->get_device(), mask));
+        entry->vk_bridge->CopyMask(host, VulkanImageInfo(runtime->get_device(), mask));
       } else if (entry->gl_bridge) {
         addon::ReshadeGlHost host(entry->gl_bridge->Gl(), entry->queue);
-        copied = entry->gl_bridge->CopyMask(host, addon::GlImageInfo(runtime->get_device(), mask));
+        entry->gl_bridge->CopyMask(host, addon::GlImageInfo(runtime->get_device(), mask));
       } else if (entry->d3d10_bridge) {
-        copied = entry->d3d10_bridge->CopyMask(reinterpret_cast<ID3D10Resource*>(mask.handle));
+        entry->d3d10_bridge->CopyMask(reinterpret_cast<ID3D10Resource*>(mask.handle));
       } else {
-        copied = entry->d3d11_bridge->CopyMask(reinterpret_cast<ID3D11Resource*>(mask.handle));
-      }
-      if (copied.size) {
-        entry->mask_note = std::format("NR mask: UPLIFT_MASK ({}x{})", copied.size->width, copied.size->height);
-      } else if (copied.unsupported) {
-        entry->mask_note = "NR mask: UPLIFT_MASK's format is not supported";
-      } else if (copied.relay_failed) {
-        entry->mask_note = "NR mask: UPLIFT_MASK could not be shared with Uplift's relay device";
-      } else {
-        entry->mask_note = "NR mask: UPLIFT_MASK could not be shared with the private Direct3D 12 device";
+        entry->d3d11_bridge->CopyMask(reinterpret_cast<ID3D11Resource*>(mask.handle));
       }
       return;
     }
     const D3D12_RESOURCE_DESC description = reinterpret_cast<ID3D12Resource*>(mask.handle)->GetDesc();
     ID3D12Resource* const copy = entry->context->PrepareMaskCopy(&description);
     if (copy == nullptr) {
-      const bool readable = color::DescribeMaskFormat(description.Format).has_value()
-          && description.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && description.SampleDesc.Count == 1u;
-      entry->mask_note = readable ? "NR mask: waiting for NR to run" : "NR mask: UPLIFT_MASK's format is not supported";
       return;
     }
     const api::resource target = {reinterpret_cast<uint64_t>(copy)};
@@ -3731,7 +3708,6 @@ void OnFinishEffects(api::effect_runtime* runtime, api::command_list* cmd_list, 
     cmd_list->barrier(target, api::resource_usage::copy_dest, api::resource_usage::shader_resource);
     cmd_list->barrier(mask, api::resource_usage::copy_source, api::resource_usage::shader_resource);
     entry->context->NoteMaskCopied();
-    entry->mask_note = std::format("NR mask: UPLIFT_MASK ({}x{})", description.Width, description.Height);
     // ReShade keeps effect textures in shader_resource between techniques (its runtime.cpp, read-only), so the
     // barriers above name its real state.
   }
@@ -4050,7 +4026,6 @@ void OnReshadeOverlay(api::effect_runtime* runtime) {
             .grace_remaining = status.session.grace_remaining,
         });
         view.details_backend = facts.api;
-        view.mask_note = entry.mask_note;
         view.lumenite_motion = entry.uplift_mv_lumenite;
         if (Bridged(entry) && !entry.vulkan) view.details_backend = std::format("{} (Direct3D 12 bridge)", facts.api);
         // Split chain: the chain's groups while it is split, and why a stored "Runs at" does not run as stored (the working card's note too).

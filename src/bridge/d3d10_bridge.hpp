@@ -59,7 +59,7 @@ class D3D10Bridge final : public PrivateDeviceBridge {
   // (RG16F); null without LaunchPad.
   bool Run(ID3D10Resource* back_buffer, ID3D10Resource* motion, const Recorder& record);
   // At the end of the effects: UPLIFT_MASK through a keyed mask into the D3D11 bridge's shared mask.
-  MaskCopy CopyMask(ID3D10Resource* mask);
+  void CopyMask(ID3D10Resource* mask);
   void ReleaseMask();
   // Stops the bridge for the session and releases every queued fence wait (D3D11Bridge::Stop).
   void Stop(std::string reason) override;
@@ -77,7 +77,6 @@ class D3D10Bridge final : public PrivateDeviceBridge {
   // Why a keyed texture could not be made or opened.
   struct RelayShareCause {
     HRESULT result = S_OK;
-    bool bridge = false;  // the mask only: the D3D11 bridge's share with the private device failed, not the relay's own
   };
   // A keyed texture that could not be made or opened: retried only for another size or format, or after a re-enable.
   using ShareFailure = ShareFailureOf<RelayShareCause>;

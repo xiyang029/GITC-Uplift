@@ -387,30 +387,28 @@ D3D9Client::Ensure D3D9Client::EnsureImage(Image* image, ipc::RequestKind kind, 
   return Ensure::READY;
 }
 
-MaskCopy D3D9Client::CopyMask(IDirect3DTexture9* mask, NrLink& link) {
-  if (in_flight_) return {.busy = true};  // the helper may still read the shared twin (KMT) or the mask block (BLOCK)
+void D3D9Client::CopyMask(IDirect3DTexture9* mask, NrLink& link) {
+  if (in_flight_) return;  // the helper may still read the shared twin (KMT) or the mask block (BLOCK)
   D3DSURFACE_DESC description = {};
   const FormatMap* const map = ((mask != nullptr && mask->GetType() == D3DRTYPE_TEXTURE && SUCCEEDED(mask->GetLevelDesc(0u, &description)))
                                     ? FindFormat(MASK_FORMATS, description.Format)
                                     : nullptr);
   if (map == nullptr) {
     ReleaseMask();
-    return {.unsupported = true, .d3d9_format = static_cast<uint32_t>(description.Format)};
+    return;
   }
   const Ensure ensured = EnsureImage(&mask_, ipc::RequestKind::SHARE_MASK, *map, description.Width, description.Height, &mask_failure_, link);
-  if (ensured == Ensure::LATE) return {.busy = true};
   Microsoft::WRL::ComPtr<IDirect3DSurface9> source;
-  if (ensured != Ensure::READY || FAILED(mask->GetSurfaceLevel(0u, &source))) return {};
+  if (ensured != Ensure::READY || FAILED(mask->GetSurfaceLevel(0u, &source))) return;
   // KMT: StretchRect into the twin (X8 becomes A8, exactly); the next RUN's event query, issued later on this device, covers it. BLOCK:
   // an asynchronous readback, collected by the next Run after its own query.
   if (ex_) {
-    if (FAILED(device_->StretchRect(source.Get(), nullptr, mask_.surface.Get(), nullptr, D3DTEXF_NONE))) return {};
+    if (FAILED(device_->StretchRect(source.Get(), nullptr, mask_.surface.Get(), nullptr, D3DTEXF_NONE))) return;
     mask_.fresh = true;
   } else {
-    if (FAILED(device_->GetRenderTargetData(source.Get(), mask_.sysmem.Get()))) return {};
+    if (FAILED(device_->GetRenderTargetData(source.Get(), mask_.sysmem.Get()))) return;
     mask_.pending = true;
   }
-  return {.size = nr::Size{description.Width, description.Height}};
 }
 
 bool D3D9Client::Run(IDirect3DSurface9* source, IDirect3DTexture9* motion, addon::TriggerPoint point, NrLink& link) {

@@ -1,5 +1,7 @@
 # FG multiplier Off with UI correction
 
+Implementation checked against the local source on 2026-12-11. Historical timing observations below apply only to the measured sessions.
+
 The **FG multiplier** choice **Off** submits `DLSSGMode::eOff` to Streamline.
 It has priority over fixed multipliers, Dynamic MFG, XMX and FG-preset draining.
 The game's latest original request remains tracked for restoration.
@@ -64,7 +66,7 @@ Present latency.
 
 ## GPU summaries and Reflex interpretation
 
-GPU stage timing is enabled by default and records timestamps per frame. A
+GPU stage timing is enabled by default and samples the first recording, then one in sixteen for each stage. A
 16-slot asynchronous query/readback ring polls completed work without waiting;
 full rings drop measurements. Only completed query pairs are resolved, combining
 contiguous pairs. Failed/skipped recordings issue no query resolves and do not enter report
@@ -89,7 +91,7 @@ stages print zero without implying that an executed pass costs zero.
 HUD total ends after composition and N restoration. Ordinary total ends at
 RecordPresent's exit, before the host restores its final target state. Neither
 includes the earlier host flush, CPU work, Present/FG queue or Reflex latency.
-Native After/Replace, pre-SR and Vulkan do not gain these stage summaries.
+The ordinary D3D12 pipeline also keeps independent per-stage NR/total timing and stage labels; this is separate from the detailed HUD split/fused summary. Do not interpret these timers as CPU, presentation or end-to-end latency measurements.
 
 RTSS Reflex queue/total latency is not per-pass GPU time. Compare common stages
 and complete totals with fixed scene, resolution, work size, NR passes, Reflex
@@ -108,7 +110,4 @@ restoration, refusal/retry, unknown ABI and persistence. NR regressions check
 ordinary timing, throttling and report-window/ring reuse. Timer tests supply real
 owner completion or a controlled Timeline; no test-only submission mode exists.
 
-Detailed CPU/submission and NVAPI marker/Sleep/latency observers were removed;
-the actual Reflex override and limiter remain. Comparison executables were
-removed along with obsolete comparison instructions. Current regressions validate
-production routes directly and do not retain the former H-to-N reference chain.
+Build prerequisites and command conventions are in [the contribution guide](../CONTRIBUTING.md#building-from-source). The retained regression tools exercise production routes directly; they do not measure end-to-end latency.

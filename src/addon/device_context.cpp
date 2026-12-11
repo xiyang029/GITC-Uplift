@@ -748,7 +748,7 @@ bool DeviceContext::BeforeUpscaling() const {
 }
 
 ID3D12Resource* DeviceContext::PrepareMaskCopy(const D3D12_RESOURCE_DESC* mask) {
-  const bool wanted = (!torn_down_ && !device_lost_ && settings_.look.mask && session_->State() == nr::SessionState::ACTIVE);
+  const bool wanted = (!torn_down_ && !device_lost_ && session_->State() == nr::SessionState::ACTIVE);
   return present_source_->Pipeline().PrepareMaskCopy(wanted ? mask : nullptr);
 }
 

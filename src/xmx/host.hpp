@@ -6,6 +6,7 @@
 #include <Windows.h>
 
 #include <filesystem>
+#include <cstdint>
 #include <string>
 
 namespace xess_mod {
@@ -18,11 +19,17 @@ void WriteLog(const char* stage, const std::string& fields) noexcept;
 
 namespace uplift::xmx {
 
+struct ModeSnapshot {
+  bool enabled{};
+  uint64_t generation{};
+};
+
 // The mode the panel asked for, pushed by the add-on at every settings change. Live: the
 // evaluate path reads it per call, so switching takes effect on the next frame and the core's own
 // generation is never touched.
 void SetEnabled(bool enabled) noexcept;
 bool Enabled() noexcept;
+ModeSnapshot ReadMode() noexcept;
 
 // Upstream 1.8.6 (e4d4aad): the ported multi-frame model refuses the jittered-motion flag, so it
 // is started without that flag (the game's jitter survives in the motion vectors, about a render

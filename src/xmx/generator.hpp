@@ -3,7 +3,7 @@
 // The XMX mode's generator: XeFG's own context replaces NVIDIA's generation inside
 // NVSDK_NGX_D3D12_EvaluateFeature, while NGX keeps owning presentation. Off unless the add-on's
 // own XMX setting is on (host.hpp's SetEnabled). Ported from MFGAdaUnlock-RenoDx 1.8
-// (docs/research/xemfg-modo-xmx-2026-11-01.md); offsets are libxess_fg.dll 1.3.1.78 and any
+// (docs/xmx-runtime.md (porting decisions section)); offsets are libxess_fg.dll 1.3.1.78 and any
 // other build is refused by Preflight before a byte is written.
 #include <d3d12.h>
 #include <windows.h>
@@ -122,6 +122,9 @@ struct State {
   // EvaluateFeature has no queue to wait on.
   policy::RetireQueue<ComPtr<ID3D12Resource>> retired;
   uint64_t pairs{};
+  // Resource retirement also advances while NVIDIA owns frame generation.
+  uint64_t retirePairs{};
+  uint64_t modeGeneration{};
   uint64_t lastCaptureMs{};
   bool lastGenerated{};
   // The pair whose frames one Execute call generated, and how many of them are in outputs: a later
@@ -585,6 +588,54 @@ inline T Value(const NVSDK_NGX_Parameter* params, const char* name, T fallback) 
   T value{};
   return params->Get(name, &value) == NVSDK_NGX_Result_Success ? value : fallback;
 }
+inline void ResetFrameHistory(State& state) {
+  for (auto& frame : state.frames) {
+    frame.valid = false;
+    frame.data = {};
+  }
+  state.current = 0;
+  state.lastCaptureMs = 0;
+  state.lastGenerated = false;
+  state.batchPair = 0;
+  state.batchFrames = 0;
+  state.stampPendingPair = 0;
+  for (auto& stamp : state.stampPair) stamp = 0;
+}
+inline void RetireFrameBuffers(State& state) {
+  const auto retire = [&](ComPtr<ID3D12Resource>& resource) {
+    if (resource) state.retired.Push(std::move(resource), state.retirePairs);
+  };
+  for (auto& frame : state.frames) {
+    retire(frame.backbuffer);
+    retire(frame.depth);
+    retire(frame.motion);
+    retire(frame.hudless);
+  }
+  for (auto& output : state.outputs) retire(output);
+  ResetFrameHistory(state);
+}
+inline void ObserveBackend(ModeSnapshot mode, const NVSDK_NGX_Parameter* params) {
+  auto& state = Get();
+  // The generation also catches an off/on round trip between evaluations.
+  if (state.modeGeneration != mode.generation) {
+    if (mode.enabled) {
+      ResetFrameHistory(state);
+      // The retained XeFG context has its own history beyond the input copies.
+      state.contextResetOwed = true;
+    } else {
+      RetireFrameBuffers(state);
+    }
+    state.modeGeneration = mode.generation;
+  }
+
+  // The original NGX evaluation runs immediately after this hook. Counting its first index gives
+  // the retired resources the same 16-real-pair safety margin used while XeFG is active.
+  if (!mode.enabled && params != nullptr) {
+    const uint32_t requested = (std::max)(Value<uint32_t>(params, "DLSSG.MultiFrameCount", 1u), 1u);
+    const uint32_t index = std::clamp(Value<uint32_t>(params, "DLSSG.MultiFrameIndex", 1u), 1u, requested);
+    if (index == 1u) state.retired.Collect(++state.retirePairs);
+  }
+}
 // Each copy has a shape to follow. The old one may still be in a command list on the GPU (dynamic
 // resolution, a DLSS mode change), so it is retired, not released. The copy is recorded into
 // `batch`, which the caller flushes once for the frame.
@@ -592,8 +643,7 @@ inline bool Capture(ID3D12Device* device, CopyBatch& batch, ComPtr<ID3D12Resourc
                     D3D12_RESOURCE_STATES sourceState, policy::Area area = {}) {
   auto& state = Get();
   if (source == nullptr) {
-    if (copy) state.retired.Push(std::move(copy), state.pairs);
-    copy.Reset();
+    if (copy) state.retired.Push(std::move(copy), state.retirePairs);
     return true;
   }
   const auto shape = source->GetDesc();
@@ -602,7 +652,7 @@ inline bool Capture(ID3D12Device* device, CopyBatch& batch, ComPtr<ID3D12Resourc
   if (copy) {
     const auto existing = copy->GetDesc();
     if (existing.Width != shape.Width || existing.Height != shape.Height || existing.Format != shape.Format)
-      state.retired.Push(std::move(copy), state.pairs);
+      state.retired.Push(std::move(copy), state.retirePairs);
   }
   if (!copy) copy = Texture(device, shape, kXefgInputState, D3D12_RESOURCE_FLAG_NONE);
   if (!copy) return false;
@@ -688,7 +738,7 @@ inline bool CaptureInputs(ID3D12Device* device, CopyBatch& batch, Copies& next,
   const bool sharedHudless = hudless != nullptr && hudless == backbuffer;
   // A previously shared capture must become independent before either destination is written.
   if (!sharedHudless && next.hudless && next.hudless.Get() == next.backbuffer.Get())
-    state.retired.Push(std::move(next.hudless), state.pairs);
+    state.retired.Push(std::move(next.hudless), state.retirePairs);
   auto& data = next.data;
   data = {};
   data.depth = Describe(depth);
@@ -704,7 +754,7 @@ inline bool CaptureInputs(ID3D12Device* device, CopyBatch& batch, Copies& next,
   }
   if (sharedHudless) {
     if (next.hudless && next.hudless.Get() != next.backbuffer.Get())
-      state.retired.Push(std::move(next.hudless), state.pairs);
+      state.retired.Push(std::move(next.hudless), state.retirePairs);
     next.hudless = next.backbuffer;
   }
   data.backbuffer = Describe(next.backbuffer.Get());
@@ -937,24 +987,8 @@ inline bool Prepare(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* 
   if (state.context != nullptr) {
     state.cachedContexts.push_back({state.context, state.device,
         {state.device.Get(), state.width, state.height, static_cast<uint32_t>(state.format), state.flags, state.maxFrames}});
-    const auto retire = [&](ComPtr<ID3D12Resource>& resource) {
-      if (resource) state.retired.Push(std::move(resource), state.pairs);
-    };
-    for (auto& frame : state.frames) {
-      retire(frame.backbuffer);
-      retire(frame.depth);
-      retire(frame.motion);
-      retire(frame.hudless);
-      frame = {};
-    }
-    for (auto& texture : state.outputs) retire(texture);
-    // The pair's generated frames went with the old context: no evaluate of it may reuse them.
-    state.batchFrames = 0;
-    state.batchPair = 0;
-    state.lastCaptureMs = 0;
-    state.stampPendingPair = 0;
+    RetireFrameBuffers(state);
     state.context = nullptr;
-    state.lastGenerated = false;
   }
   state.device = device;
   state.preparedList = list;
@@ -1110,7 +1144,8 @@ inline bool Generate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter*
   auto* device = state.device.Get();
   // The real frame is captured once per pair; each generated frame only reads it.
   if (requestedIndex == 1) {
-    state.retired.Collect(++state.pairs);
+    ++state.pairs;
+    state.retired.Collect(++state.retirePairs);
     const bool sample = (state.pairs - 1) % kStampPeriodPairs == 0;
     if (sample) ReadStamps();
     const auto now = GetTickCount64();
